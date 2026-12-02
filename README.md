@@ -9,8 +9,13 @@ SSAFY 1학기 관통 프로젝트. 공급 AGV(JETANK)가 블록을 집어 놓기
 | `supplier/` | 공급 AGV 코드 (`jetank_dispatch`, 관리 화면 :8890) | 젯봇 |
 | `central/` | 통합 서버 (`agv-central`, 운영 화면 :8900) + 젯봇 연결 프로그램 | 라즈베리파이 |
 | `collector/` | 쌓기 로봇 코드 (쌓기팀) | 쌓기 로봇 |
+| `sim/` | 통합 시뮬레이터: 위 실제 코드를 그대로 돌리고 바퀴·서보·카메라만 가상 (이 브랜치에만 있음) | PC |
+| `docs/` | 실물 실행 가이드, 맵 규격(cm), 젯봇 변경 내역, 시나리오 기록 | |
 
-실행 방법: [RUN_GUIDE.md](RUN_GUIDE.md)
+- 실물 실행: [docs/RUN_GUIDE.md](docs/RUN_GUIDE.md)
+- 시뮬레이터: [sim/README.md](sim/README.md) (처음 한 번 `sim\setup.bat`, 실행은 `sim\run_sim.bat`)
+- 변경 내역: 서버 [central/CHANGES.md](central/CHANGES.md), 젯봇 [docs/CHANGES.md](docs/CHANGES.md)
+- 맵 규격(cm): [docs/map_final_cm.png](docs/map_final_cm.png)
 
 ## 브랜치
 
@@ -33,7 +38,7 @@ git checkout supplier   # 젯봇 작업 / 시뮬레이터
 ## 저장소에 올리지 않는 것
 
 - 관리자 키·연결 키 (`*key*.txt`, `credentials.json`): 첫 실행 때 생성됩니다. 실물 키는 팀 안에서 따로 전달합니다.
-- 실행 데이터: DB, 주행 사진·기록 (`supplier/jetank_dispatch/data/`, `central/agv-central/data/`)
+- 실행 데이터: DB, 주행 사진·기록 (`supplier/jetank_dispatch/data/`, `central/agv-central/data/`), 시뮬레이터 로그 (`sim/logs/`)
 
 ## 줄바꿈
 
