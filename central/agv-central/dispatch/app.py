@@ -1,0 +1,136 @@
+import hmac
+import json
+import secrets
+from pathlib import Path
+
+from fastapi import Body, Depends, FastAPI, Header, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from .domain import Conflict, Store, require
+
+
+def credentials(data_dir):
+    path = Path(data_dir)/'credentials.json'
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('x', encoding='utf-8') as f:
+            json.dump({r: secrets.token_urlsafe(32) for r in ('operator','supplier','collector')}, f)
+        path.chmod(0o600)
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def create_app(data_dir='data', max_age=15, tokens=None, clock=None):
+    data_dir = Path(data_dir)
+    store = Store(data_dir/'central.sqlite3', max_age=max_age, **({'clock': clock} if clock else {}))
+    tokens = tokens or credentials(data_dir)
+    app = FastAPI(title='AGV 공통 관제 API', version='1.0.0', docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.store = store
+
+    @app.exception_handler(Conflict)
+    async def conflict(_request, exc):
+        return JSONResponse(status_code=exc.status, content=dict(error=exc.code, message=exc.message, detail=exc.detail))
+
+    @app.middleware('http')
+    async def limits(request: Request, call_next):
+        length = request.headers.get('content-length', '0')
+        if not length.isdigit() or int(length) > 65536:
+            return JSONResponse(status_code=413, content={'message':'요청이 너무 큽니다.'})
+        response = await call_next(request)
+        response.headers['X-Content-Type-Options'] = 'nosniff'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    def actor(authorization: str = Header(default='')):
+        token = authorization.removeprefix('Bearer ')
+        require(token.isascii(), '연결 키를 확인하세요.', 'unauthorized', status=401)
+        for role, expected in tokens.items():
+            if hmac.compare_digest(token, expected):
+                return role
+        raise Conflict('연결 키를 확인하세요.', 'unauthorized', status=401)
+
+    def operator(role=Depends(actor)):
+        require(role == 'operator', '운영자 권한이 필요합니다.', status=403)
+        return role
+
+    def robot(role=Depends(actor)):
+        require(role in ('supplier','collector'), '로봇 권한이 필요합니다.', status=403)
+        return role
+
+    def supplier(role=Depends(robot)):
+        require(role == 'supplier', '공급 측 권한이 필요합니다.', status=403)
+        return role
+
+    @app.get('/health')
+    def health():
+        return {'status':'ok', 'api_version':'1', 'hardware_control':False}
+
+    @app.get('/api/v1/state')
+    def state(_=Depends(actor)):
+        return store.snapshot()
+
+    @app.post('/api/v1/requests/validate')
+    def validate(body: dict = Body(...), _=Depends(operator)):
+        return store.validate(body.get('layout'))
+
+    @app.post('/api/v1/requests')
+    def register(body: dict = Body(...), idempotency_key: str = Header(default=''), _=Depends(operator)):
+        return store.create_job(body, idempotency_key)
+
+    @app.post('/api/v1/requests/{jid}/{action}')
+    def action(jid: str, action: str, body: dict = Body(...), _=Depends(operator)):
+        return store.operator(jid, action, body)
+
+    @app.post('/api/v1/robots/me/session')
+    def session(role=Depends(robot)):
+        return store.new_session(role)
+
+    @app.put('/api/v1/robots/me/status')
+    def ready(body: dict = Body(...), role=Depends(robot)):
+        return store.heartbeat(role, body)
+
+    @app.post('/api/v1/supplier/delete-ack')
+    def delete_ack(body: dict = Body(...), _=Depends(supplier)):
+        return store.delete_ack(body)
+
+    @app.put('/api/v1/supplier/stock')
+    def stock(body: dict = Body(...), role=Depends(supplier)):
+        return store.stock_update(role, body)
+
+    @app.put('/api/v1/supplier/config')
+    def config(body: dict = Body(...), _=Depends(supplier)):
+        return store.supplier_config(body)
+
+    @app.get('/api/v1/robots/me/commands')
+    def commands(role=Depends(robot)):
+        return store.commands(role)
+
+    @app.post('/api/v1/robots/me/zone/{action}')
+    def zone(action: str, body: dict = Body(...), role=Depends(robot)):
+        return store.zone(role, action, body)
+
+    @app.post('/api/v1/robots/me/reserve')
+    def reserve(body: dict = Body(...), role=Depends(robot)):
+        return store.reserve(role, body.get('job_id'), body.get('slot'), body.get('attempt'))
+
+    @app.post('/api/v1/robots/me/supply-cycle')
+    def cycle(body:dict=Body(...),role=Depends(robot)):
+        return store.supply_cycle(role,body)
+
+    @app.post('/api/v1/robots/me/fault')
+    def fault(body:dict=Body(...),role=Depends(robot)):
+        return store.robot_fault(role,body)
+
+    @app.post('/api/v1/robots/me/events')
+    def event(body: dict = Body(...), role=Depends(robot)):
+        return store.report(role, body)
+
+    static = Path(__file__).resolve().parents[1]/'static'
+    app.mount('/static', StaticFiles(directory=static), name='static')
+
+    @app.get('/')
+    def index():
+        return FileResponse(static/'index.html')
+
+    return app

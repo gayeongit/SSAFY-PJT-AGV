@@ -1,0 +1,14 @@
+[Unit]
+Description=agv-central (real supplier / simulated collector)
+
+[Service]
+WorkingDirectory=/home/pi/agv-central
+ExecStart=/home/pi/agv-central/.venv/bin/python /home/pi/agv-central/server.py --host 0.0.0.0 --port 8900 --data-dir /home/pi/agv-central/data/live
+Restart=on-failure
+RestartSec=3
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+Environment=LC_ALL=C.UTF-8
+
+[Install]
+WantedBy=default.target

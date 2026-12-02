@@ -1,0 +1,164 @@
+{
+  "calib": {
+    "pan_center": -14
+  },
+  "drive_pose": {
+    "pan": 0,
+    "arm_x": 100,
+    "arm_y": 0,
+    "tilt": 25
+  },
+  "camera": {
+    "width": 320,
+    "height": 240
+  },
+  "vision": {
+    "roi_top": 0.55,
+    "roi_bottom": 1,
+    "map_s_max": 60,
+    "map_v_min": 130,
+    "map_v_rel": 0.75,
+    "map_min_area": 0.02,
+    "map_bridge_px": 15,
+    "line_ratio": 0.72,
+    "bg_kernel": 51,
+    "line_v_max": 150,
+    "line_s_max": 100,
+    "bands": [
+      0.95,
+      0.82,
+      0.68
+    ],
+    "band_h": 0.06,
+    "min_blob_px": 25,
+    "merge_gap_px": 6,
+    "preview_band": 0.45
+  },
+  "colors": {
+    "orange": {
+      "lower": [
+        10,
+        63,
+        132
+      ],
+      "upper": [
+        18,
+        255,
+        255
+      ],
+      "median": [
+        15,
+        110,
+        181
+      ]
+    },
+    "red": {
+      "lower": [
+        177,
+        93,
+        126
+      ],
+      "upper": [
+        9,
+        255,
+        255
+      ],
+      "median": [
+        6,
+        138,
+        173
+      ]
+    },
+    "blue": {
+      "lower": [
+        97,
+        110,
+        118
+      ],
+      "upper": [
+        112,
+        255,
+        255
+      ],
+      "median": [
+        106,
+        167,
+        166
+      ]
+    },
+    "purple": {
+      "lower": [
+        113,
+        48,
+        82
+      ],
+      "upper": [
+        135,
+        255,
+        255
+      ],
+      "median": [
+        123,
+        96,
+        127
+      ]
+    },
+    "green": {
+      "lower": [
+        63,
+        41,
+        108
+      ],
+      "upper": [
+        83,
+        255,
+        255
+      ],
+      "median": [
+        73,
+        91,
+        154
+      ]
+    },
+    "yellow": {
+      "lower": [
+        19,
+        81,
+        143
+      ],
+      "upper": [
+        36,
+        255,
+        255
+      ],
+      "median": [
+        27,
+        126,
+        191
+      ]
+    }
+  },
+  "stop": {
+    "hold_s": 2,
+    "approach_speed": 0.22,
+    "min_frac": 0.015,
+    "confirm": 3,
+    "gone_frames": 5,
+    "extra_s": 1,
+    "cooldown_s": 2,
+    "min_progress": 0.35,
+    "ramp_to": 0.6
+  },
+  "controller": {
+    "base": 0.3,
+    "kp": 0.5,
+    "kd": 0.05,
+    "lost_s": 0.5,
+    "hz": 20,
+    "band_weights": [
+      0.45,
+      0.4,
+      0.15
+    ]
+  }
+}

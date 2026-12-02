@@ -1,0 +1,193 @@
+"""Real supplier bridge. Motion starts only after an operator starts a central job.
+
+Uses the existing JetBot vision, grasp and road controller; no simulated successes.
+Local commits create durable events before any arm/road recovery can fail.
+"""
+import argparse
+import json
+import time
+import uuid
+from pathlib import Path
+from dispatch.client import APIError,Client
+
+COLORS=('red','blue','green')
+
+
+class SupplierBridge:
+    def __init__(self,central,jetbot,state_path,destination):
+        self.central,self.jet,self.path,self.destination=central,jetbot,Path(state_path),destination
+        self.state=json.loads(self.path.read_text()) if self.path.exists() else dict(session=None,seq=0,cycle=None)
+
+    def save(self):
+        self.path.parent.mkdir(parents=True,exist_ok=True)
+        tmp=self.path.with_suffix('.tmp');tmp.write_text(json.dumps(self.state),encoding='utf-8');tmp.replace(self.path)
+
+    def connect(self):
+        if not self.state['session']:
+            self.state['session']=self.central.call('/robots/me/session',{})['session'];self.save()
+        snap=self.central.call('/state')
+        if snap['destination']!=self.destination:
+            self.central.call('/supplier/config',dict(destination=self.destination),'PUT')
+
+    def stop_owned(self,local):
+        cycle=self.state['cycle']
+        if cycle and local.get('busy') and ((local.get('mission') or {}).get('external') or {}).get('cycle_id')==cycle['id']:
+            self.jet.call('/stop',{})
+
+    def tick(self):
+        local=self.jet.call('/state')
+        try:
+            snap=self.central.call('/state')
+        except (OSError,APIError):
+            self.stop_owned(local)
+            raise
+        self.jet.call('/dispatch-status',dict(jobs=[{k:j[k] for k in ('id','status','layout','placed','supplied','reason')} for j in [j for j in snap['jobs'] if not j.get('deleted')][:10]]))
+        destination=local.get('dispatch_destination')
+        if destination and destination!=self.destination and not self.state['cycle']:
+            self.central.call('/supplier/config',dict(destination=destination),'PUT')
+            self.destination=destination
+        self.state['seq']+=1;self.save()
+        cycle=self.state['cycle']
+        mission=local.get('mission') or {};ext=mission.get('external') or {}
+        own=bool(cycle and ext.get('cycle_id')==cycle['id'])
+        sources=[v for k,v in local['stations'].items() if v['role']=='pickup' and k!=self.destination]
+        counts={c:sum(v['inventory'][c] for v in sources) for c in COLORS}
+        stock_check=any(v.get('needs_check') and any(v['inventory'].values()) for v in sources)
+        can_rearm=bool(ext and local.get('dispatch_capabilities',{}).get('continuation_ready') and
+                       local.get('phase')=='completed' and local.get('location_source')=='detected')
+        registered=local.get('preparation',{}).get('border_registered')
+        capability=local.get('dispatch_capabilities',{}).get('durable_events')
+        # The local controller deliberately marks grip state uncertain while closing,
+        # opening or verifying the gripper. Its running worker owns that transition
+        # and its retry policy. Do not turn the transient flag into an external stop.
+        local_transition=bool(own and local.get('busy') and local.get('phase') in
+                              ('preparing','searching','picking','transporting','placing','recovering_transport'))
+        review_required=bool(local.get('needs_robot_review') and not local_transition)
+        ready=bool(local.get('mode')=='hardware' and capability and local.get('initialized') and registered and
+                   not review_required and
+                   (local.get('preparation',{}).get('start_confirmed') or own or can_rearm) and
+                   (not local.get('busy') or own))
+        if own and local.get('phase') in ('error','stopped') and not local.get('carrying') and not local.get('preparation',{}).get('start_confirmed'):
+            ready=False;reasons_pending='공급 실패 후 출발 위치·준비 재확인 필요'
+        else:reasons_pending=''
+        reasons=[]
+        if reasons_pending:reasons.append(reasons_pending)
+        if not local.get('initialized'):reasons.append('공급 UI에서 자세 초기화 필요')
+        if not registered:reasons.append('테두리 등록 필요')
+        if not local.get('preparation',{}).get('start_confirmed') and not own and not can_rearm:reasons.append('공급 UI에서 실제 출발 칸 적용 필요')
+        if local.get('busy') and not own:reasons.append('공급 UI의 독립 작업 실행 중')
+        if not capability:reasons.append('실물 연동 확장 미설치')
+        if review_required:reasons.append('실제 물건 상태 확인 필요')
+        self.central.call('/robots/me/status',dict(session=self.state['session'],seq=self.state['seq'],
+                          ready=ready,mode='hardware',reason=' · '.join(reasons) or '실제 JetBot 연결'),'PUT')
+        # Sync authoritative hardware inventory every tick, but never before its
+        # durable physical pick/drop outbox has reached the central ledger.
+        if not local.get('dispatch_events'):
+            self.central.call('/supplier/stock',dict(session=self.state['session'],seq=self.state['seq'],counts=counts,
+                              needs_check=stock_check,events_drained=True),'PUT')
+        if not local.get('busy') and not local.get('dispatch_events'):
+            for deleted in [j for j in snap['jobs'] if j.get('deleted')==1]:
+                self.jet.call('/dispatch-delete',dict(job_id=deleted['id']))
+                if cycle and cycle['job_id']==deleted['id']:
+                    self.state['cycle']=None;self.save();cycle=None;own=False
+                self.central.call('/supplier/delete-ack',dict(job_id=deleted['id'],session=self.state['session'],
+                    empty_confirmed=bool(local.get('initialized') and not local.get('carrying') and not local.get('needs_robot_review'))))
+            local_mission=local.get('mission') or {}
+            if cycle and any(j['id']==cycle['job_id'] and j['status']=='ended' for j in snap['jobs']) and not local.get('carrying'):
+                self.jet.call('/dispatch-delete',dict(job_id=cycle['job_id']))
+                if snap['zone']['owner']=='supplier' and snap['zone']['state']=='granted':
+                    self.central.call('/robots/me/zone/cancel',dict(token=cycle['token']))
+                self.state['cycle']=None;self.save();return
+        if cycle:
+            job=next((j for j in snap['jobs'] if j['id']==cycle['job_id']),None)
+            if not own and job and job['status']=='running' and ready and not local.get('busy'):
+                self.jet.call('/dispatch-start',cycle['body'])
+                return
+            if own and local.get('busy'):
+                if not job or job['status']!='running':
+                    self.stop_owned(local)
+                else:
+                    self.jet.call('/dispatch-heartbeat',dict(cycle_id=cycle['id']))
+            # Only physically confirmed, unacknowledged local records are forwarded.
+            for event in local.get('dispatch_events',[]):
+                if event['cycle_id']!=cycle['id']:continue
+                payload=dict(event_id=event['event_id'],session=self.state['session'],kind=event['kind'],
+                             cycle_id=cycle['id'],job_id=event['job_id'],slot=event['slot'],attempt=event['attempt'])
+                if event['kind']=='drop':payload['zone_token']=cycle['token']
+                self.central.call('/robots/me/events',payload)
+                if event['kind']=='drop':cycle['delivered']=True;self.save()
+                self.jet.call('/dispatch-ack',dict(event_ids=[event['event_id']]))
+            if own and not local.get('busy'):
+                if cycle.get('delivered') and local['phase']=='completed':
+                    # A time gate for the simulated collector, not a claim that the chassis left.
+                    if snap['zone']['owner']=='supplier':
+                        self.central.call('/robots/me/zone/simulation-handoff',dict(token=cycle['token'],arm_clear_confirmed=True))
+                    self.state['cycle']=None;self.save()
+                elif local['phase'] in ('error','stopped','carrying_recovery'):
+                    if job and job['status'] in ('paused','waiting_stock'):
+                        cycle['fault_sent']=True;self.save()
+                    if job and job['status']=='running' and cycle.get('fault_sent'):
+                        if local.get('carrying'):
+                            self.jet.call('/resume-transport',{})
+                            cycle['fault_sent']=False;self.save()
+                        elif ready:
+                            if snap['zone']['owner']=='supplier':
+                                self.central.call('/robots/me/zone/cancel',dict(token=cycle['token']))
+                            self.state['cycle']=None;self.save()
+                    elif job and job['status']=='running':
+                        self.central.call('/robots/me/fault',dict(job_id=job['id'],reason=local.get('alert') or '공급 작업 중단'))
+                        cycle['fault_sent']=True;self.save()
+            return
+        # Real supplier owns the stock snapshot. Failed/missing events cannot silently
+        # overwrite the central running ledger: the server rejects mismatching totals.
+        command=self.central.call('/robots/me/commands')
+        if not ready or not command['job'] or not command['candidates']:return
+        job=command['job']
+        candidates=[u for u in command['candidates'] if u['state']=='demand']
+        if not candidates:return
+        zone=self.central.call('/robots/me/zone/acquire',dict(job_id=job['id']))
+        cid=uuid.uuid4().hex
+        accepted=self.central.call('/robots/me/supply-cycle',dict(cycle_id=cid,job_id=job['id'],
+                    session=self.state['session'],zone_token=zone['token']))
+        items=[dict(color=c,quantity=sum(u['color']==c for u in accepted['units'])) for c in COLORS if any(u['color']==c for u in accepted['units'])]
+        body=dict(destination=self.destination,direction=local['settings']['physical_heading'],items=items,
+                  external=dict(cycle_id=cid,job_id=job['id'],units=accepted['units']))
+        self.state['cycle']=dict(id=cid,job_id=job['id'],token=zone['token'],body=body,delivered=False)
+        self.save()  # Persist exact request before sending; a lost start ACK must not repeat motion.
+        self.jet.call('/dispatch-start',body)
+
+
+class JetBotClient(Client):
+    def call(self,path,body=None,method=None):
+        # Reuse stdlib API client while the existing JetBot routes have no v1 prefix.
+        import urllib.request,urllib.error
+        headers={'Authorization':'Bearer '+self.key}
+        if body is not None:headers['Content-Type']='application/json'
+        r=urllib.request.Request(self.url+'/api'+path,data=None if body is None else json.dumps(body).encode('utf-8'),headers=headers,method=method or ('GET' if body is None else 'POST'))
+        try:
+            with urllib.request.urlopen(r,timeout=self.timeout) as res:return json.load(res)
+        except urllib.error.HTTPError as exc:
+            data=json.load(exc);raise APIError(exc.code,dict(message=data.get('error') or data.get('message') or str(exc.code)))
+
+
+def main():
+    p=argparse.ArgumentParser()
+    p.add_argument('--jetbot-url',default='http://70.12.230.131:8890')
+    p.add_argument('--central-url',default='http://127.0.0.1:8900')
+    p.add_argument('--data-dir',required=True)
+    p.add_argument('--destination',required=True)
+    p.add_argument('--jetbot-key-file',required=True)
+    args=p.parse_args();data=Path(args.data_dir)
+    keys=json.loads((data/'credentials.json').read_text())
+    bridge=SupplierBridge(Client(args.central_url,keys['supplier']),JetBotClient(args.jetbot_url,Path(args.jetbot_key_file).read_text().strip()),data/'real-supplier.json',args.destination)
+    bridge.connect()
+    print('Real supplier bridge connected; waiting for central operator start.',flush=True)
+    try:
+        while True:
+            try:bridge.tick()
+            except (OSError,ValueError,KeyError,APIError) as exc:print('동기화/동작 대기: '+str(exc),flush=True)
+            time.sleep(1)
+    except KeyboardInterrupt:pass
+
+
+if __name__=='__main__':main()

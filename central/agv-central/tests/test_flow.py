@@ -1,0 +1,283 @@
+import json
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi.testclient import TestClient
+
+from dispatch.app import create_app
+from dispatch.domain import Conflict, Store, parse_layout
+
+LAYOUT = [['red','blue',None],['green',None,None],[None,None,None]]
+
+
+class Rig:
+    def __init__(self, path, counts=None):
+        self.now = 1000
+        self.s = Store(path, clock=lambda:self.now)
+        self.sessions = {}
+        for role in ('supplier','collector'):
+            self.sessions[role] = self.s.new_session(role)['session']
+            self.beat(role)
+        self.s.supplier_config({'destination':'handoff-orange'})
+        self.s.stock_update('supplier', dict(counts=counts or dict(red=3,blue=3,green=2),
+            needs_check=False, session=self.sessions['supplier'], seq=0))
+
+    def beat(self, role, ready=True, seq=0):
+        self.s.heartbeat(role, dict(session=self.sessions[role],seq=seq,ready=ready,mode='simulation'))
+
+    def create(self, layout=LAYOUT, key=None):
+        return self.s.create_job(dict(layout=layout,destination='handoff-orange'),key or uuid.uuid4().hex)
+
+    def j(self, jid):
+        return next(j for j in self.s.snapshot()['jobs'] if j['id']==jid)
+
+    def action(self, jid, action, **kw):
+        return self.s.operator(jid, action, dict(version=self.j(jid)['version'],**kw))
+
+    def event(self, role, kind, jid=None, slot=0, attempt=1, **kw):
+        body=dict(session=self.sessions[role],event_id=uuid.uuid4().hex,kind=kind,
+                  job_id=jid,slot=slot,attempt=attempt,**kw)
+        self.s.report(role, body)
+        return body
+
+    def zone(self, role, jid):
+        z=self.s.zone(role,'acquire',dict(job_id=jid))
+        self.s.zone(role,'enter',dict(token=z['token']))
+        return z['token']
+
+    def exit(self, role, token):
+        self.s.zone(role,'exit',dict(token=token,exit_confirmed=True))
+
+    def supply(self, jid, slot=0, attempt=1):
+        self.event('supplier','pick',jid,slot,attempt)
+        token=self.zone('supplier',jid)
+        self.event('supplier','drop',jid,slot,attempt,zone_token=token)
+        self.exit('supplier',token)
+        self.now+=3
+
+    def collect(self, jid, slot=0, attempt=1):
+        self.s.reserve('collector',jid,slot,attempt)
+        token=self.zone('collector',jid)
+        self.event('collector','collect',jid,slot,attempt,zone_token=token)
+        self.exit('collector',token)
+
+    def finish(self, jid, slot=0, attempt=1):
+        self.supply(jid,slot,attempt)
+        self.collect(jid,slot,attempt)
+        self.event('collector','stack',jid,slot,attempt,stable_confirmed=True)
+
+
+@pytest.fixture
+def rig(tmp_path):
+    return Rig(tmp_path/'state.sqlite3')
+
+
+def test_layout_compiles_from_bottom():
+    cells,stages=parse_layout(LAYOUT)
+    assert len(cells)==3
+    assert stages==[dict(priority=1,items=[dict(color='red',quantity=1),dict(color='blue',quantity=1)]),
+                    dict(priority=2,items=[dict(color='green',quantity=1)])]
+
+
+@pytest.mark.parametrize('layout', [[], [[None]*4]*3, [[None]*3]*3,
+    [['red',None,None],[None,'green',None],[None]*3], [['purple',None,None],[None]*3,[None]*3]])
+def test_invalid_layouts(layout):
+    with pytest.raises(Conflict): parse_layout(layout)
+
+
+def test_source_not_initialized_blocks(tmp_path):
+    s=Store(tmp_path/'state.sqlite3')
+    s.supplier_config({'destination':'x'})
+    with pytest.raises(Conflict,match='최신'):s.create_job(dict(layout=LAYOUT,destination='x'),uuid.uuid4().hex)
+    assert not s.snapshot()['jobs']
+
+
+def test_all_layers_count_stock_shortage(tmp_path):
+    r=Rig(tmp_path/'s.sqlite3',dict(red=1,blue=0,green=0))
+    with pytest.raises(Conflict) as ex:r.create([['red',None,None],['red',None,None],[None]*3])
+    assert ex.value.code=='stock_shortage'
+    assert not r.s.snapshot()['jobs']
+
+
+def test_atomic_allocation_prevents_concurrent_requests(tmp_path):
+    r=Rig(tmp_path/'s.sqlite3',dict(red=1,blue=0,green=0))
+    layout=[['red',None,None],[None]*3,[None]*3]
+    def create(_):
+        try:r.create(layout);return True
+        except Conflict:return False
+    with ThreadPoolExecutor(2) as pool:assert sum(pool.map(create,range(2)))==1
+    snap=r.s.snapshot();assert snap['stock']['counts']['red']==1
+    assert snap['stock']['available']['red']==0
+
+
+def test_registration_idempotency(rig):
+    a=rig.create(key='same-key-1234');b=rig.create(key='same-key-1234');assert a['id']==b['id']
+    with pytest.raises(Conflict):rig.create([['red',None,None],[None]*3,[None]*3],key='same-key-1234')
+
+
+def test_no_departure_on_registration(rig):
+    j=rig.create();assert j['status']=='queued';assert not rig.s.commands('supplier')['candidates']
+
+
+def test_one_active_job_and_both_prepared(rig):
+    a,b=rig.create(),rig.create()
+    rig.beat('collector',False,seq=1)
+    with pytest.raises(Conflict):rig.action(a['id'],'start')
+    rig.beat('collector',True,seq=2);rig.action(a['id'],'start')
+    with pytest.raises(Conflict):rig.action(b['id'],'start')
+
+
+def test_stale_connection_blocks_start_and_commands(rig):
+    j=rig.create();rig.now+=16
+    with pytest.raises(Conflict):rig.action(j['id'],'start')
+    rig.beat('supplier',seq=1);rig.beat('collector',seq=1);rig.action(j['id'],'start')
+    rig.now+=16;assert not rig.s.commands('supplier')['candidates']
+    assert rig.j(j['id'])['status']=='paused'
+    rig.beat('supplier',seq=2);rig.beat('collector',seq=2)
+    assert not rig.s.commands('supplier')['candidates']
+
+
+def test_full_flow_waits_for_lower_assembly(rig):
+    jid=rig.create()['id'];rig.action(jid,'start')
+    rig.supply(jid,0);rig.supply(jid,1)
+    assert rig.j(jid)['supplied']==2 and rig.j(jid)['placed']==0
+    assert not rig.s.commands('supplier')['candidates']
+    with pytest.raises(Conflict):rig.event('supplier','pick',jid,3)
+    for slot in (0,1):
+        rig.collect(jid,slot);rig.event('collector','stack',jid,slot,stable_confirmed=True)
+    rig.finish(jid,3)
+    assert rig.j(jid)['status']=='completed' and rig.j(jid)['supplied']==3
+
+
+def test_zone_exclusion_and_explicit_exit(rig):
+    jid=rig.create()['id'];rig.action(jid,'start')
+    token=rig.zone('supplier',jid)
+    with pytest.raises(Conflict):rig.zone('collector',jid)
+    with pytest.raises(Conflict):rig.s.zone('supplier','exit',dict(token=token))
+    rig.event('supplier','pick',jid,0)
+    rig.event('supplier','drop',jid,0,zone_token=token)
+    assert rig.s.snapshot()['zone']['owner']=='supplier'
+    rig.exit('supplier',token);rig.zone('collector',jid)
+
+
+def test_zone_does_not_expire_on_disconnect(rig):
+    jid=rig.create()['id'];rig.action(jid,'start');rig.zone('supplier',jid)
+    rig.now+=1000
+    assert rig.s.snapshot()['zone']['owner']=='supplier'
+    with pytest.raises(Conflict):rig.zone('collector',jid)
+
+
+def test_duplicate_pick_not_double_decrement(rig):
+    jid=rig.create()['id'];rig.action(jid,'start');event=rig.event('supplier','pick',jid)
+    assert rig.s.report('supplier',event)['duplicate']
+    assert rig.s.snapshot()['stock']['counts']['red']==2
+    event['slot']=1
+    with pytest.raises(Conflict):rig.s.report('supplier',event)
+
+
+def test_collection_needs_reservation_and_zone(rig):
+    jid=rig.create()['id'];rig.action(jid,'start');rig.supply(jid)
+    with pytest.raises(Conflict):rig.event('collector','collect',jid)
+    token=rig.zone('collector',jid)
+    with pytest.raises(Conflict):rig.event('collector','collect',jid,zone_token=token)
+
+
+def test_loss_restock_resume_only_missing_unit(tmp_path):
+    r=Rig(tmp_path/'s.sqlite3',dict(red=1,blue=0,green=0))
+    jid=r.create([['red',None,None],[None]*3,[None]*3])['id'];r.action(jid,'start')
+    r.supply(jid);r.collect(jid);event=r.event('collector','loss',jid)
+    assert r.j(jid)['status']=='waiting_stock'
+    r.s.report('collector',event)
+    assert len(r.j(jid)['replenishments'])==1 and r.j(jid)['losses']==1
+    r.action(jid,'ack');assert r.j(jid)['status']=='waiting_stock'
+    with pytest.raises(Conflict):r.action(jid,'resume',scene_confirmed=True)
+    r.event('supplier','restock',color='red',quantity=1)
+    assert r.j(jid)['status']=='waiting_stock'
+    with pytest.raises(Conflict):r.action(jid,'resume',scene_confirmed=False)
+    r.action(jid,'resume',scene_confirmed=True);assert r.j(jid)['units'][0]['attempt']==2
+    with pytest.raises(Conflict):r.event('collector','stack',jid,attempt=1,stable_confirmed=True)
+    r.finish(jid,attempt=2)
+    j=r.j(jid);assert j['status']=='completed' and j['placed']==1 and j['supplied']==2 and j['losses']==1
+
+
+def test_cancellation_keeps_carrying(rig):
+    jid=rig.create()['id'];rig.action(jid,'start');rig.event('supplier','pick',jid)
+    rig.action(jid,'end');snap=rig.s.snapshot()
+    assert snap['jobs'][0]['units'][0]['state']=='supplier_carry'
+    assert snap['stock']['counts']['red']==2
+    assert snap['stock']['allocated']==dict(red=0,blue=0,green=0)
+
+
+def test_restart_keeps_carry_stock_and_zone_needs_review(rig):
+    jid=rig.create()['id'];rig.action(jid,'start');rig.event('supplier','pick',jid);rig.zone('supplier',jid)
+    s=Store(rig.s.path,clock=lambda:rig.now);snap=s.snapshot()
+    assert snap['jobs'][0]['status']=='paused'
+    assert snap['zone']['owner']=='supplier' and snap['zone']['review']
+    assert not any(r['ready'] for r in snap['robots'])
+    assert snap['stock']['counts']['red']==2
+
+
+def test_full_stock_snapshot_cannot_overwrite_inflight_change(rig):
+    jid=rig.create()['id'];rig.action(jid,'start');rig.event('supplier','pick',jid)
+    with pytest.raises(Conflict):rig.s.stock_update('supplier',dict(counts=dict(red=3,blue=3,green=2),
+        session=rig.sessions['supplier'],seq=1,needs_check=False))
+
+
+def test_stale_status_and_old_session_rejected(rig):
+    with pytest.raises(Conflict):rig.beat('supplier',seq=0)
+    rig.s.new_session('supplier')
+    with pytest.raises(Conflict):rig.beat('supplier',seq=1)
+
+
+def test_api_auth_roles_and_static(tmp_path):
+    app=create_app(tmp_path,tokens={x:x+'-test-token' for x in ('operator','supplier','collector')})
+    with TestClient(app) as c:
+        assert c.get('/health').status_code==200
+        assert c.get('/').status_code==200
+        assert c.get('/api/v1/state').status_code==401
+        assert c.post('/api/v1/robots/me/session',json={},headers={'Authorization':'Bearer operator-test-token'}).status_code==403
+        assert c.post('/api/v1/requests',json={},headers={'Authorization':'Bearer collector-test-token'}).status_code==403
+
+
+def test_real_source_drop_waits_three_seconds_for_simulated_collector(rig):
+    rig.s.heartbeat('supplier',dict(session=rig.sessions['supplier'],seq=1,ready=True,mode='hardware'))
+    jid=rig.create()['id'];rig.action(jid,'start')
+    zone=rig.s.zone('supplier','acquire',dict(job_id=jid))
+    cycle=rig.s.supply_cycle('supplier',dict(cycle_id='physical-cycle',job_id=jid,
+        session=rig.sessions['supplier'],zone_token=zone['token']))
+    assert cycle['units'][0]['slot']==0
+    rig.event('supplier','pick',jid,cycle_id='physical-cycle')
+    rig.event('supplier','drop',jid,cycle_id='physical-cycle',zone_token=zone['token'])
+    assert not rig.s.commands('collector')['candidates']
+    with pytest.raises(Conflict):rig.s.zone('supplier','simulation-handoff',dict(token=zone['token'],arm_clear_confirmed=True))
+    rig.now+=3
+    rig.s.zone('supplier','simulation-handoff',dict(token=zone['token'],arm_clear_confirmed=True))
+    assert rig.s.commands('collector')['candidates'][0]['slot']==0
+
+
+def test_actual_pick_result_after_pause_is_not_lost(rig):
+    rig.s.heartbeat('supplier',dict(session=rig.sessions['supplier'],seq=1,ready=True,mode='hardware'))
+    jid=rig.create()['id'];rig.action(jid,'start')
+    z=rig.s.zone('supplier','acquire',dict(job_id=jid))
+    rig.s.supply_cycle('supplier',dict(cycle_id='physical-cycle',job_id=jid,
+        session=rig.sessions['supplier'],zone_token=z['token']))
+    rig.action(jid,'pause')
+    rig.event('supplier','pick',jid,cycle_id='physical-cycle')
+    rig.event('supplier','drop',jid,cycle_id='physical-cycle',zone_token=z['token'])
+    assert rig.j(jid)['status']=='paused'
+    assert rig.j(jid)['units'][0]['state']=='handoff'
+    assert rig.s.snapshot()['stock']['counts']['red']==2
+
+
+def test_late_real_pick_after_end_keeps_the_load_without_restarting(rig):
+    rig.s.heartbeat('supplier',dict(session=rig.sessions['supplier'],seq=1,ready=True,mode='hardware'))
+    jid=rig.create()['id'];rig.action(jid,'start')
+    z=rig.s.zone('supplier','acquire',dict(job_id=jid))
+    rig.s.supply_cycle('supplier',dict(cycle_id='physical-cycle',job_id=jid,
+        session=rig.sessions['supplier'],zone_token=z['token']))
+    rig.action(jid,'end')
+    rig.event('supplier','pick',jid,cycle_id='physical-cycle')
+    assert rig.j(jid)['status']=='ended'
+    assert rig.j(jid)['units'][0]['state']=='supplier_carry'
+    assert rig.s.snapshot()['stock']['counts']['red']==2

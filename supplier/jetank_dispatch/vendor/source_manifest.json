@@ -1,0 +1,51 @@
+[
+  {
+    "file": "road.source.ipynb",
+    "sha256": "8b547efd0b3fc6c4b1eac4e726457b9df493292bc923103774dc175ca04b7613",
+    "definitions": [
+      "_band_weights",
+      "pick_x",
+      "find_box",
+      "BoxHold"
+    ]
+  },
+  {
+    "file": "pick.source.ipynb",
+    "sha256": "84ed6dd8f97f5f8c064defd83e65d1258172ca972fbd4acc4989f5a7ed57e15f",
+    "definitions": [
+      "set_tilt",
+      "set_pan",
+      "set_drive_pose",
+      "wait_camera_pose",
+      "color_mask",
+      "pixel_ray",
+      "pixel_azimuth",
+      "ground_dist",
+      "reach_of",
+      "cube_roi",
+      "_solidity",
+      "find_cubes",
+      "draw_cubes",
+      "pan_limits",
+      "move_camera",
+      "_pick_track",
+      "aim_at",
+      "read_raw",
+      "arm_safe",
+      "arm_cmd",
+      "grip_deg",
+      "Gripper",
+      "_pan_off",
+      "reach_from_info",
+      "grasp_target",
+      "reachable",
+      "_approach",
+      "_vote",
+      "_reaim",
+      "_reach_fit",
+      "_reach_cad",
+      "reach_raw",
+      "CAD_GEOM"
+    ]
+  }
+]

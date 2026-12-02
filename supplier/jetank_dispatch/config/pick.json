@@ -1,0 +1,937 @@
+{
+  "calib": {
+    "pan_center": -14,
+    "pan_cmd_limit": 104,
+    "pan_min": -90,
+    "pan_max": 95
+  },
+  "drive_pose": {
+    "pan": 0,
+    "arm_x": 100,
+    "arm_y": 0,
+    "tilt": 25
+  },
+  "camera": {
+    "width": 320,
+    "height": 240
+  },
+  "vision": {
+    "roi_top": 0.55,
+    "roi_bottom": 1,
+    "map_s_max": 60,
+    "map_v_min": 130,
+    "map_v_rel": 0.75,
+    "map_min_area": 0.02,
+    "map_bridge_px": 15,
+    "line_ratio": 0.72,
+    "bg_kernel": 51,
+    "line_v_max": 150,
+    "line_s_max": 100,
+    "bands": [
+      0.95,
+      0.82,
+      0.68
+    ],
+    "band_h": 0.06,
+    "min_blob_px": 25,
+    "merge_gap_px": 6,
+    "preview_band": 0.45
+  },
+  "colors": {
+    "orange": {
+      "lower": [
+        6,
+        63,
+        132
+      ],
+      "upper": [
+        25,
+        255,
+        255
+      ],
+      "median": [
+        15,
+        110,
+        181
+      ]
+    },
+    "red": {
+      "lower": [
+        177,
+        93,
+        126
+      ],
+      "upper": [
+        15,
+        255,
+        255
+      ],
+      "median": [
+        6,
+        138,
+        173
+      ]
+    },
+    "blue": {
+      "lower": [
+        97,
+        110,
+        118
+      ],
+      "upper": [
+        116,
+        255,
+        255
+      ],
+      "median": [
+        106,
+        167,
+        166
+      ]
+    },
+    "purple": {
+      "lower": [
+        113,
+        48,
+        82
+      ],
+      "upper": [
+        135,
+        255,
+        255
+      ],
+      "median": [
+        123,
+        96,
+        127
+      ]
+    },
+    "green": {
+      "lower": [
+        63,
+        41,
+        108
+      ],
+      "upper": [
+        83,
+        255,
+        255
+      ],
+      "median": [
+        73,
+        91,
+        154
+      ]
+    },
+    "yellow": {
+      "lower": [
+        18,
+        81,
+        143
+      ],
+      "upper": [
+        36,
+        255,
+        255
+      ],
+      "median": [
+        27,
+        126,
+        191
+      ]
+    }
+  },
+  "stop": {
+    "hold_s": 2,
+    "approach_speed": 0.22,
+    "min_frac": 0.015,
+    "confirm": 3,
+    "gone_frames": 5,
+    "extra_s": 1,
+    "cooldown_s": 2,
+    "min_progress": 0.35,
+    "ramp_to": 0.6,
+    "row": 159,
+    "rows": {
+      "blue": 217,
+      "green": 216,
+      "orange": 219,
+      "purple": 159,
+      "red": 215,
+      "yellow": 213
+    },
+    "lead": 8,
+    "settle_s": 0.5,
+    "trig_confirm": 2,
+    "lost_frames": 10,
+    "unlock_frames": 10,
+    "line_mm": 20,
+    "hfov_deg": 160,
+    "mm_per_px_y": {
+      "blue": 0.97,
+      "green": 0.98,
+      "orange": 0.96,
+      "purple": 2.18,
+      "red": 0.99,
+      "yellow": 1
+    },
+    "tilt_at_cal": 25
+  },
+  "scan": {
+    "left_deg": -60,
+    "right_deg": 60,
+    "tilt": 40,
+    "settle_s": 0.8,
+    "frames": 3,
+    "line_timeout_s": 3,
+    "aim_tol_px": 5,
+    "aim_gain": 0.85,
+    "aim_iters": 8,
+    "min_area": 60,
+    "min_aspect": 0.65,
+    "min_fill": 0.6,
+    "cube_mm": 40,
+    "cam_h_mm": 60,
+    "pitch0_deg": -26,
+    "hfov_deg": 160,
+    "reach_min_mm": 10,
+    "reach_max_mm": 450,
+    "sat_min": 60,
+    "val_min": 60,
+    "aim_max_step": 25,
+    "aim_tol_deg": 1,
+    "aim_target_u": 160,
+    "cam_fwd_mm": 98,
+    "cube_roi_top_pct": 30,
+    "cube_roi_bottom_pct": 100,
+    "cube_reach_max": 260,
+    "min_solidity": 0.8,
+    "min_fill_rot": 0.45,
+    "cube_px_150": 61,
+    "cad_model": {
+      "delta": -11.16,
+      "hfov": 83.7,
+      "bx": 1.26,
+      "by": -0.17,
+      "c": 10
+    },
+    "geom_mode": "cad",
+    "reach_corr": [
+      -1.61,
+      -0.347,
+      2.53
+    ],
+    "reach_corr_L": [
+      -0.319,
+      -0.221,
+      0.77
+    ],
+    "reach_corr_R": [
+      -3.004,
+      -0.695,
+      4.429
+    ],
+    "first_side": {
+      "clockwise": "left_deg",
+      "counterclockwise": "right_deg"
+    }
+  },
+  "stations": {
+    "yellow": {
+      "hue": 22.3,
+      "tol": 14,
+      "sat_min": 74,
+      "n": 346
+    },
+    "orange": {
+      "hue": 13.4,
+      "tol": 14,
+      "sat_min": 74,
+      "n": 697
+    },
+    "purple": {
+      "hue": 127.2,
+      "tol": 14,
+      "sat_min": 50,
+      "n": 381
+    },
+    "green": {
+      "hue": 72.8,
+      "tol": 10.7,
+      "sat_min": 50,
+      "n": 235
+    },
+    "blue": {
+      "hue": 112.4,
+      "tol": 14,
+      "sat_min": 67,
+      "n": 307
+    },
+    "red": {
+      "hue": 4.5,
+      "tol": 14,
+      "sat_min": 85,
+      "n": 572
+    }
+  },
+  "pick": {
+    "block_color": "block",
+    "roi_top": 0.25,
+    "roi_bottom": 1,
+    "min_area": 40,
+    "max_area": 6000,
+    "min_fill": 0.45,
+    "aspect_min": 0.5,
+    "aspect_max": 2,
+    "scan_tilt": 65,
+    "tilt_min": -48,
+    "tilt_max": 65,
+    "scan_pans": [
+      -60,
+      -30,
+      0,
+      30,
+      60
+    ],
+    "scan_dwell_s": 0.7,
+    "pan_gain": 0.3,
+    "center_tol_px": 5,
+    "center_iters": 8,
+    "center_damp": 0.7,
+    "pan_limit": 80,
+    "x_min": 85,
+    "x_margin": 15,
+    "reach_max": 245,
+    "y_up": null,
+    "y_down": null,
+    "reach_pts": [],
+    "grip_open": -10,
+    "grip_close": -90,
+    "grip_step": 5,
+    "grip_stall_deg": 6,
+    "grip_dwell_s": 0.15,
+    "line_step": 8,
+    "line_dt": 0.12,
+    "contact_deg": 6,
+    "hold_check_deg": 1,
+    "x_start": 130,
+    "search_dx": 10,
+    "search_n": 2,
+    "search_n_boot": 6,
+    "auto_learn": true,
+    "settle_s": 0.8,
+    "retries": 1,
+    "x_max": 225,
+    "y_min": -140,
+    "y_max": 120,
+    "x_near": 140,
+    "y_low": -50,
+    "grip_close_deg": -40,
+    "grip_open_deg": -1,
+    "grip_speed": 150,
+    "grip_torque": 500,
+    "grip_empty_deg": -36,
+    "dist_max_mm": 130,
+    "home_x": 100,
+    "home_y": 0,
+    "release_after_pick": true,
+    "approach_above": 30,
+    "approach_back": 15,
+    "model": {
+      "fit_x": [
+        190,
+        0
+      ],
+      "fit_y": [
+        -110,
+        0
+      ],
+      "reach": [
+        69,
+        99
+      ],
+      "pan_off": 0,
+      "approach": [
+        [
+          -90,
+          95
+        ],
+        [
+          -80,
+          95
+        ],
+        [
+          -80,
+          60
+        ],
+        [
+          -25,
+          60
+        ],
+        [
+          -25,
+          20
+        ],
+        [
+          0,
+          20
+        ]
+      ],
+      "carry": [
+        190,
+        -10
+      ],
+      "hold_raw": 370,
+      "c": 0,
+      "y": -125,
+      "fit_pan": [
+        -2.078,
+        -0.148
+      ],
+      "n_demos": "arm 18",
+      "fit_pan_L": [
+        -0.945,
+        -0.422
+      ],
+      "fit_pan_R": [
+        -3.212,
+        0.127
+      ]
+    },
+    "reach_max_mm": 210,
+    "arm_r_max": 240,
+    "grasp_c_default": -5,
+    "grasp_y_default": -115,
+    "tuned": {
+      "grip_open_deg": -1,
+      "grip_empty_deg": -36,
+      "grip_open_mm": 40,
+      "reach_max_mm": 210,
+      "grasp_x_cap": 200
+    },
+    "grip_open_mm": 40,
+    "grasp_x_cap": 200,
+    "base_approach": {
+      "enabled": true,
+      "speed": 0.22,
+      "yaw_pulse_s": 0.16,
+      "move_pulse_s": 0.12,
+      "max_steps": 4,
+      "max_yaw_s": 3.2,
+      "max_move_s": 6,
+      "align_deg": 10,
+      "target_min_mm": 145,
+      "target_max_mm": 185,
+      "detect_max_mm": 350,
+      "yaw_pulse_max_s": 0.5,
+      "move_pulse_max_s": 0.45,
+      "yaw_speed": 0.3,
+      "move_mm_per_s": 22
+    },
+    "place": {
+      "mode": "slots",
+      "slots": 1,
+      "lift_mm": 20,
+      "side_margin_mm": 10,
+      "depth_margin_mm": 5,
+      "row_mm": 10,
+      "slot_offsets": [
+        {
+          "pan": -7,
+          "x": -9
+        },
+        {
+          "pan": -4,
+          "x": -9
+        },
+        {
+          "pan": -7,
+          "x": -9
+        },
+        {
+          "pan": -4,
+          "x": -9
+        }
+      ],
+      "edge_margin_mm": 4,
+      "row_gap_mm": 6,
+      "far_lift_mm": 35,
+      "center_offset": {
+        "pan": -4,
+        "x": -9
+      },
+      "offsets_by_side": {
+        "right": {
+          "slot_offsets": [
+            {
+              "pan": -7,
+              "x": -9
+            },
+            {
+              "pan": -4,
+              "x": -9
+            },
+            {
+              "pan": -7,
+              "x": -9
+            },
+            {
+              "pan": -4,
+              "x": -9
+            }
+          ],
+          "center_offset": {
+            "pan": -4,
+            "x": -9
+          }
+        },
+        "left": {
+          "slot_offsets": [
+            {
+              "pan": 0,
+              "x": -9
+            },
+            {
+              "pan": 0,
+              "x": -9
+            },
+            {
+              "pan": 0,
+              "x": -9
+            },
+            {
+              "pan": 0,
+              "x": -9
+            }
+          ],
+          "center_offset": {
+            "pan": 0,
+            "x": -9
+          }
+        }
+      },
+      "align": {
+        "enabled": true,
+        "goal_pan_deg": 72,
+        "tolerance_deg": 6,
+        "lateral_max_mm": 215,
+        "max_moves": 2,
+        "max_s": 4,
+        "speed": 0.22,
+        "min_move_mm": 5,
+        "center_always": true
+      }
+    }
+  },
+  "dist_cal": {
+    "points": [
+      {
+        "real": 150,
+        "cx": 160,
+        "bottom_y": 214,
+        "tilt": 40,
+        "pan": -46.5,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -3.5,
+        "surface": "map",
+        "date": "1110",
+        "sat_min": 90
+      },
+      {
+        "real": 150,
+        "cx": 160,
+        "bottom_y": 213,
+        "tilt": 40,
+        "pan": -46.5,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -3.5,
+        "surface": "map",
+        "date": "1110",
+        "sat_min": 90
+      },
+      {
+        "real": 165,
+        "cx": 160,
+        "bottom_y": 196,
+        "tilt": 40,
+        "pan": -48.2,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -1.8,
+        "surface": "map",
+        "date": "1110",
+        "sat_min": 90
+      },
+      {
+        "real": 180,
+        "cx": 160,
+        "bottom_y": 178,
+        "tilt": 40,
+        "pan": -48,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2,
+        "surface": "map",
+        "date": "1110",
+        "sat_min": 90
+      },
+      {
+        "real": 195,
+        "cx": 160,
+        "bottom_y": 164,
+        "tilt": 40,
+        "pan": -47.8,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.2,
+        "surface": "map",
+        "date": "1110",
+        "sat_min": 90
+      },
+      {
+        "real": 150,
+        "cx": 159.7,
+        "bottom_y": 218,
+        "tilt": 40,
+        "pan": -75.8,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -4.2,
+        "surface": "map",
+        "date": "1111",
+        "sat_min": 90
+      },
+      {
+        "real": 175,
+        "cx": 163,
+        "bottom_y": 191,
+        "tilt": 40,
+        "pan": -76.1,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -3.9,
+        "surface": "map",
+        "date": "1111",
+        "sat_min": 90
+      },
+      {
+        "real": 200,
+        "cx": 164.5,
+        "bottom_y": 162,
+        "tilt": 40,
+        "pan": -77.3,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.7,
+        "surface": "map",
+        "date": "1111",
+        "sat_min": 90
+      },
+      {
+        "real": 150,
+        "cx": 163.7,
+        "bottom_y": 216,
+        "tilt": 40,
+        "pan": -57.8,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.2,
+        "surface": "map",
+        "date": "1111",
+        "sat_min": 90
+      },
+      {
+        "real": 175,
+        "cx": 162.2,
+        "bottom_y": 189,
+        "tilt": 40,
+        "pan": -56.9,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -3.1,
+        "surface": "map",
+        "date": "1111",
+        "sat_min": 90
+      },
+      {
+        "real": 200,
+        "cx": 152.9,
+        "bottom_y": 160,
+        "tilt": 40,
+        "pan": -55.7,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -4.3,
+        "surface": "map",
+        "date": "1111",
+        "sat_min": 90
+      },
+      {
+        "real": 150,
+        "cx": 161.4,
+        "bottom_y": 218,
+        "tilt": 40,
+        "pan": -76.5,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -3.5,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181309.png"
+      },
+      {
+        "real": 175,
+        "cx": 163.5,
+        "bottom_y": 191,
+        "tilt": 40,
+        "pan": -77.2,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.8,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181343.png"
+      },
+      {
+        "real": 200,
+        "cx": 153.1,
+        "bottom_y": 164,
+        "tilt": 40,
+        "pan": -75.8,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -4.2,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181421.png"
+      },
+      {
+        "real": 150,
+        "cx": 158.3,
+        "bottom_y": 221,
+        "tilt": 40,
+        "pan": -55.6,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -4.4,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181453.png"
+      },
+      {
+        "real": 175,
+        "cx": 165,
+        "bottom_y": 187,
+        "tilt": 40,
+        "pan": -57.5,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.5,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181528.png"
+      },
+      {
+        "real": 200,
+        "cx": 164,
+        "bottom_y": 161,
+        "tilt": 40,
+        "pan": -57.2,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.8,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181607.png"
+      },
+      {
+        "real": 150,
+        "cx": 159.9,
+        "bottom_y": 218,
+        "tilt": 40,
+        "pan": -36.6,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -3.4,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181639.png"
+      },
+      {
+        "real": 175,
+        "cx": 157.9,
+        "bottom_y": 185,
+        "tilt": 40,
+        "pan": -35.3,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -4.7,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181708.png"
+      },
+      {
+        "real": 200,
+        "cx": 163.4,
+        "bottom_y": 159,
+        "tilt": 40,
+        "pan": -37.8,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.2,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181749.png"
+      },
+      {
+        "real": 150,
+        "cx": 154.1,
+        "bottom_y": 218,
+        "tilt": 40,
+        "pan": 42.7,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.7,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181821.png"
+      },
+      {
+        "real": 175,
+        "cx": 159,
+        "bottom_y": 191,
+        "tilt": 40,
+        "pan": 42.8,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.8,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181853.png"
+      },
+      {
+        "real": 200,
+        "cx": 159.6,
+        "bottom_y": 161,
+        "tilt": 40,
+        "pan": 42.2,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.2,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_181927.png"
+      },
+      {
+        "real": 150,
+        "cx": 158.9,
+        "bottom_y": 220,
+        "tilt": 40,
+        "pan": 61.9,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -1.9,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_182005.png"
+      },
+      {
+        "real": 175,
+        "cx": 159.9,
+        "bottom_y": 192,
+        "tilt": 40,
+        "pan": 61.6,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -1.6,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_182042.png"
+      },
+      {
+        "real": 200,
+        "cx": 160,
+        "bottom_y": 163,
+        "tilt": 40,
+        "pan": 62.6,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.6,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_182118.png"
+      },
+      {
+        "real": 150,
+        "cx": 156.9,
+        "bottom_y": 220,
+        "tilt": 40,
+        "pan": 82.4,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.4,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_182157.png"
+      },
+      {
+        "real": 175,
+        "cx": 159,
+        "bottom_y": 193,
+        "tilt": 40,
+        "pan": 83.3,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -3.3,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_182235.png"
+      },
+      {
+        "real": 200,
+        "cx": 160.7,
+        "bottom_y": 162,
+        "tilt": 40,
+        "pan": 82.8,
+        "src": "arm",
+        "arm_y": -125,
+        "pan_diff": -2.8,
+        "sat_min": 60,
+        "date": "0128",
+        "surface": "map",
+        "raw": "drive_log/tuning/raw/0128_182315.png"
+      }
+    ]
+  },
+  "yaw": {
+    "face_pts": [
+      [
+        185.7,
+        47
+      ],
+      [
+        157.7,
+        59
+      ]
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+[Unit]
+Description=agv-sim-supplier (API simulation development)
+After=agv-central.service
+PartOf=agv-central.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/pi/agv-central
+ExecStart=/home/pi/agv-central/.venv/bin/python /home/pi/agv-central/simulator.py supplier --data-dir /home/pi/agv-central/data/demo --seed-stock
+Restart=on-failure
+RestartSec=3
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+Environment=LC_ALL=C.UTF-8
+
+[Install]
+WantedBy=default.target
