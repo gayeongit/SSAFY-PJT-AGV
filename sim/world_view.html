@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>AGV 시뮬레이터 · 월드</title>
+<style>
+  :root { --bg:#f6f6f4; --card:#fff; --ink:#1d1d1b; --mute:#6b6b66; --line:#e2e2dd; --accent:#c2410c; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui, "Malgun Gothic", sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; gap:16px; align-items:center; padding:10px 16px; border-bottom:1px solid var(--line); background:var(--card); }
+  header b { font-size:15px; }
+  header a { color:var(--accent); text-decoration:none; }
+  main { display:grid; grid-template-columns: minmax(300px, 420px) 1fr 320px; gap:12px; padding:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px; }
+  .card h3 { margin:0 0 8px; font-size:13px; color:var(--mute); font-weight:600; }
+  img { width:100%; display:block; border-radius:4px; background:#ddd; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  td { padding:2px 4px; border-bottom:1px solid var(--line); }
+  td:first-child { color:var(--mute); width:45%; }
+  .row { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0; align-items:center; }
+  select, button { font:inherit; padding:4px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  #events { height:260px; overflow:auto; font-size:12px; }
+  #events div { padding:2px 0; border-bottom:1px dashed var(--line); }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:middle; }
+  small { color:var(--mute); }
+</style>
+</head>
+<body>
+<header>
+  <b>AGV 통합 시뮬레이터 · 월드</b>
+  <a href="http://127.0.0.1:8890" target="_blank">젯봇 관리 화면 (8890)</a>
+  <a href="http://127.0.0.1:8900" target="_blank">라즈베리파이 운영 화면 (8900)</a>
+  <span id="keys"></span>
+  <small id="clock"></small>
+</header>
+<main>
+  <section class="card">
+    <h3>위에서 본 맵 · 빨간 화살표 = 진행 방향, 파란 선 = 카메라 방향, 파란 팔 끝 = 집게</h3>
+    <img id="top" alt="맵">
+  </section>
+  <section>
+    <div class="card">
+      <h3>가상 카메라 (젯봇 코드가 보는 화면, 320×240 확대)</h3>
+      <img id="cam" alt="카메라">
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h3>블록 위치</h3>
+      <div class="row">
+        <select id="cubemode"><option value="basic">기본 (잡히는 범위에서 무작위)</option><option value="hard">어려운 위치 섞기</option><option value="unreachable">못 잡는 위치 1개 포함</option></select>
+        <button onclick="post('/api/cube-mode',{mode:val('cubemode')})">이 방식으로 다시 놓기</button>
+        <small id="seed"></small>
+      </div>
+      <small>블록은 젯봇 화면의 칸별 역할·재고를 저장하면 자동으로 놓입니다. 로봇은 젯봇 화면에서 출발 칸을 적용하면 그 칸으로 옮겨지고, 테두리 자동 등록 때만 놓기 칸에 갔다가 돌아옵니다.</small>
+      <h3 style="margin-top:12px">통신 문제 만들기</h3>
+      <div class="row">쌓기 측
+        <select id="collector"><option value="normal">정상</option><option value="hold">수거 보류 (연결은 유지)</option><option value="offline">통신 끊김</option></select>
+        연결 프로그램
+        <select id="bridge"><option value="on">켜짐</option><option value="off">꺼짐</option></select>
+        <button onclick="post('/api/control',{collector:val('collector'),bridge:val('bridge')})">적용</button>
+      </div>
+      <small>쌓기 측(시뮬레이터)이 블록을 가져가면 놓기 칸은 자동으로 비워집니다.</small>
+    </div>
+  </section>
+  <section>
+    <div class="card">
+      <h3>로봇 상태</h3>
+      <table id="state"></table>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h3>블록</h3>
+      <table id="cubes"></table>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <h3>월드 이벤트</h3>
+      <div id="events"></div>
+    </div>
+  </section>
+</main>
+<script>
+const COLOR = {red:'#c62828', blue:'#1e4fa0', green:'#2e7d32'};
+const NAME = {red:'빨강', blue:'파랑', green:'초록', orange:'주황', yellow:'노랑', purple:'보라'};
+function copy(t){ navigator.clipboard.writeText(t).then(()=>{document.getElementById('clock').textContent='복사됨';}); }
+function val(id){ return document.getElementById(id).value; }
+async function post(url, body){
+  const r = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j = await r.json(); if(j.error) alert(j.error); else render(j);
+}
+let filled = false;
+function render(s){
+  if(!filled){
+    document.getElementById('cubemode').value = s.cube_mode || 'basic';
+    filled = true;
+  }
+  document.getElementById('seed').textContent = s.cube_seed ? `배치 번호 ${s.cube_seed}` : '';
+  if(s.control && document.activeElement.tagName!=='SELECT'){
+    document.getElementById('collector').value = s.control.collector||'normal';
+    document.getElementById('bridge').value = s.control.bridge||'on';
+  }
+  if(s.keys && s.keys.jetbot && !document.getElementById('keys').dataset.done){
+    document.getElementById('keys').innerHTML = `<button onclick="copy('${s.keys.jetbot}')">젯봇 키 복사</button> <button onclick="copy('${s.keys.operator}')">운영자 키 복사</button>`;
+    document.getElementById('keys').dataset.done = '1';
+  }
+  const rows = [
+    ['위치 (mm)', `${s.x}, ${s.y}`], ['방향', `${s.heading}°`],
+    ['바퀴 왼/오른', `${s.left} / ${s.right}`], ['팬 / 틸트', `${s.pan}° / ${s.tilt}°`],
+    ['팔 끝 x, y', `${s.arm[0]}, ${s.arm[1]}`], ['집게', `${s.gripper}°`],
+    ['잡은 블록', s.carrying ? NAME[s.carrying] : '없음'],
+  ];
+  document.getElementById('state').innerHTML = rows.map(r=>`<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join('');
+  document.getElementById('cubes').innerHTML = s.cubes.map((c,i)=>`<tr><td><span class="dot" style="background:${COLOR[c.color]}"></span>${NAME[c.color]}</td><td>${c.state=='held'?'잡힘':c.in_drop?'놓기 칸 안':(NAME[c.station]||'')+' 칸 옆'+(c.kind=='hard'?' · 어려운 위치':c.kind=='unreachable'?' · 못 잡는 위치':'')}</td></tr>`).join('') || '<tr><td>없음</td><td></td></tr>';
+  document.getElementById('events').innerHTML = s.events.slice().reverse().map(e=>`<div><small>${e.t}</small> ${e.msg}</div>`).join('');
+}
+async function tick(){
+  try { render(await (await fetch('/api/world')).json()); } catch(e) {}
+  document.getElementById('clock').textContent = new Date().toLocaleTimeString();
+}
+function loop(id, url, ms){
+  const el = document.getElementById(id);
+  const next = () => setTimeout(()=>{ el.src = url + '?t=' + Date.now(); }, ms);
+  el.onload = next; el.onerror = () => setTimeout(next, 1000);
+  el.src = url + '?t=' + Date.now();
+}
+loop('top','/top.jpg',150); loop('cam','/cam.jpg',80);
+setInterval(tick, 500); tick();
+</script>
+</body>
+</html>

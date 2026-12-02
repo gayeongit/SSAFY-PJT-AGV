@@ -1,0 +1,277 @@
+{
+  "_설명": "가상 세계 설정. 숫자만 바꾸고 run_sim.bat 다시 실행하면 적용됩니다. 실제 통합 맵 치수가 나오면 map_mm_per_px 와 drop_square_shift_mm 부터 맞추세요.",
+  "map_file": "map_final_cm_sim.png",
+  "map_mm_per_px": 0.5,
+  "loop_center_px": [
+    930,
+    1880
+  ],
+  "station_hue": {
+    "orange": [
+      8,
+      18
+    ],
+    "yellow": [
+      22,
+      34
+    ],
+    "green": [
+      60,
+      85
+    ],
+    "blue": [
+      96,
+      112
+    ],
+    "purple": [
+      120,
+      145
+    ],
+    "red": [
+      170,
+      7
+    ]
+  },
+  "station_bgr": {
+    "orange": [
+      103,
+      142,
+      181
+    ],
+    "red": [
+      79,
+      98,
+      173
+    ],
+    "blue": [
+      166,
+      108,
+      57
+    ],
+    "purple": [
+      127,
+      79,
+      84
+    ],
+    "green": [
+      123,
+      154,
+      99
+    ],
+    "yellow": [
+      97,
+      182,
+      191
+    ]
+  },
+  "line_bgr": [
+    40,
+    38,
+    38
+  ],
+  "paper_bgr": [
+    222,
+    226,
+    228
+  ],
+  "drop_square_px": [
+    758,
+    584,
+    1106,
+    932
+  ],
+  "drop_square_border_px": 24,
+  "_drop_square_메모": "맵 이미지(map_final_cm_sim.png)에 실물 크기로 그려 둠: 일반 칸(15x15cm) 외곽선 바깥쪽에 테이프 약 1.2cm -> 안쪽 15cm. 칸 사이 위치는 그림 기준",
+  "drop_square_shift_mm": 0,
+  "drop_square_shift_x_mm": 0,
+  "floor_margin_mm": 250,
+  "cube_bgr": {
+    "red": [
+      37,
+      46,
+      170
+    ],
+    "blue": [
+      150,
+      79,
+      32
+    ],
+    "green": [
+      53,
+      140,
+      47
+    ]
+  },
+  "camera_fps": 15,
+  "vignette": 0.25,
+  "brightness": 1.0,
+  "_brightness_메모": "조명 밝기. 12/01 조명 보정 전에는 0.7 에서 칸 색 인식이 무너졌음. 보정 후 0.6 까지 정상, 0.5 에서 블록 인식 실패. 자동 노출이 없어 실물보다 가혹함",
+  "pan_center": -14,
+  "robot": {
+    "mm_per_s_at_1": 160,
+    "track_mm": 145,
+    "body_len_mm": 190,
+    "body_w_mm": 92,
+    "pan_axis_fwd_mm": 40,
+    "tip_extra_mm": 10,
+    "grip_tol_mm": 18,
+    "grip_max_y": -90,
+    "hold_raw": 370,
+    "track_len_mm": 175,
+    "track_w_mm": 48,
+    "track_gap_mm": 145,
+    "body_fwd_mm": 0,
+    "_메모": "치수는 11/27 CAD 위에서 본 도면 기준: 궤도 길이 17.5cm·폭 4.8cm·좌우 중심 간격 14.5cm, 팬 축은 궤도 중심보다 4cm 앞"
+  },
+  "start": {
+    "station": "orange",
+    "direction": "clockwise",
+    "_메모": "시뮬레이터를 켰을 때 처음 놓는 곳. 이후에는 젯봇 화면의 출발 칸·방향을 따라감"
+  },
+  "arrival_default": {
+    "back_mm": 70
+  },
+  "arrival_poses": {
+    "orange": {
+      "clockwise": {
+        "back_mm": 74,
+        "right_mm": 78,
+        "yaw_deg": 17
+      },
+      "counterclockwise": {
+        "back_mm": 64,
+        "right_mm": -86,
+        "yaw_deg": -19
+      }
+    },
+    "_메모": "주행으로 칸에 도착해 섰을 때 자세(칸 중심 기준 뒤로/오른쪽으로 mm, 왼쪽으로 틀어진 각도). 테두리 자동 등록할 때 이 자세로 옮겨서 찍음"
+  },
+  "cube_mode": "basic",
+  "cube_seed": null,
+  "cube_spacing_mm": 60,
+  "cube_ranges": {
+    "basic": {
+      "dist_mm": [
+        150,
+        180
+      ],
+      "bearing_deg": [
+        52,
+        66
+      ],
+      "yaw_deg": [
+        0,
+        15
+      ]
+    },
+    "hard": {
+      "dist_mm": [
+        195,
+        225
+      ],
+      "bearing_deg": [
+        [
+          35,
+          44
+        ],
+        [
+          76,
+          88
+        ]
+      ],
+      "yaw_deg": [
+        25,
+        45
+      ]
+    },
+    "unreachable": {
+      "dist_mm": [
+        320,
+        360
+      ],
+      "bearing_deg": [
+        55,
+        65
+      ],
+      "yaw_deg": [
+        0,
+        10
+      ]
+    },
+    "_메모": "멈춘 로봇의 팬 축 기준: dist = 거리, bearing = 진행 방향에서 바깥쪽으로 돈 각도(집기 탐색 카메라가 60도 쪽을 봄), yaw = 기울기(좌우 무작위). basic 은 집기 코드가 바로 잡는 거리(145~185mm)·탐색 화면 안"
+  },
+  "auto_setup": {
+    "direction": "clockwise",
+    "station": "orange",
+    "place_slots": 4,
+    "inventory": {
+      "yellow": {
+        "red": 1
+      },
+      "blue": {
+        "red": 1
+      },
+      "green": {
+        "blue": 1
+      }
+    },
+    "_메모": "run_sim.bat --auto (시나리오 실행기)일 때만 사용. 평소에는 젯봇 화면에서 직접 준비"
+  },
+  "stop_poses": {
+    "clockwise": {
+      "yellow": {
+        "back_mm": 116,
+        "right_mm": 0,
+        "yaw_deg": -20
+      },
+      "red": {
+        "back_mm": 14,
+        "right_mm": 125,
+        "yaw_deg": 30
+      },
+      "blue": {
+        "back_mm": 98,
+        "right_mm": 55,
+        "yaw_deg": -6
+      },
+      "purple": {
+        "back_mm": 15,
+        "right_mm": 128,
+        "yaw_deg": 29
+      },
+      "green": {
+        "back_mm": 96,
+        "right_mm": 50,
+        "yaw_deg": -5
+      }
+    },
+    "counterclockwise": {
+      "green": {
+        "back_mm": 34,
+        "right_mm": -135,
+        "yaw_deg": -20
+      },
+      "purple": {
+        "back_mm": 95,
+        "right_mm": -50,
+        "yaw_deg": 4
+      },
+      "blue": {
+        "back_mm": 15,
+        "right_mm": -128,
+        "yaw_deg": -30
+      },
+      "red": {
+        "back_mm": 99,
+        "right_mm": -56,
+        "yaw_deg": 5
+      },
+      "yellow": {
+        "back_mm": 11,
+        "right_mm": -142,
+        "yaw_deg": -40
+      }
+    },
+    "_메모": "가상 주행에서 잰, 집으러 칸에 멈춘 자세(칸 기준). 블록은 이 자세의 로봇 바깥쪽 옆에 놓음 = 사람이 로봇이 서는 곳 옆 팔 닿는 데 놓는 것과 같음"
+  }
+}
