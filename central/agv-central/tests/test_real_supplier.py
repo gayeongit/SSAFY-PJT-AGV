@@ -49,7 +49,6 @@ def setup(tmp_path):
     s=app.state.store
     j=s.create_job(dict(destination='orange',layout=[['blue',None,None],[None]*3,[None]*3]),'real-bridge-test-key')
     assert jet.starts==0
-    s.operator(j['id'],'start',dict(version=j['version']))
     return now,s,collector,jet,bridge
 
 
@@ -160,7 +159,6 @@ def test_deleted_old_reviewed_grant_and_resolved_load_do_not_block_new_job(tmp_p
     assert snap['stock']['counts']['blue']==0
     jet.s['stations']['yellow']['inventory']['red']=1;bridge.tick()
     j=s.create_job(dict(destination='orange',layout=[['red',None,None],[None]*3,[None]*3]),'after-deleted-old-grant')
-    s.operator(j['id'],'start',dict(version=j['version']))
     bridge.tick();assert jet.starts==2
 
 
@@ -168,3 +166,109 @@ def test_manual_zone_recovery_endpoint_removed(tmp_path):
     app=create_app(tmp_path,tokens={x:x for x in ('operator','supplier','collector')})
     c=TestClient(app)
     assert c.post('/api/v1/zone/recover',json={'physically_empty':True,'note':'test'},headers={'Authorization':'Bearer operator'}).status_code==404
+
+
+# ---- 12/01: integration findings (11/27 report) ----
+
+def tick(bridge):
+    try:bridge.tick()
+    except APIError as error:
+        assert error.body.get('error')=='handoff_delay', error.body
+
+
+def stale_collector(now,s,bridge):
+    """Collector stops reporting for >15 s while the supplier bridge keeps beating."""
+    for _ in range(4):
+        now[0]+=5;tick(bridge)
+
+
+def test_peer_stale_lets_current_pick_finish_then_waits(tmp_path):
+    # Report #3: collector link lost while the JetBot is closing the gripper.
+    now,s,collector,jet,bridge=setup(tmp_path);tick(bridge)
+    jet.s.update(phase='picking')
+    stale_collector(now,s,bridge)
+    job=s.snapshot()['jobs'][0]
+    assert job['status']=='paused' and '수거·적재 AGV' in job['reason']
+    assert jet.s['busy'], 'JetBot must not be stopped mid-grasp'
+    jet.confirmed('pick');tick(bridge);now[0]+=1
+    jet.confirmed('drop');tick(bridge);now[0]+=3;tick(bridge)
+    snap=s.snapshot()
+    assert snap['jobs'][0]['units'][0]['state']=='handoff'
+    assert snap['zone']['owner'] is None and not snap['zone']['review']
+    assert jet.starts==1                      # no new cycle while paused
+    collector.tick()                          # collector back
+    j=s.snapshot()['jobs'][0]
+    s.operator(j['id'],'resume',dict(version=j['version'],scene_confirmed=True))
+    collector.tick();collector.tick()
+    assert s.snapshot()['jobs'][0]['status']=='completed'
+
+
+def test_operator_pause_still_stops_at_once(tmp_path):
+    now,s,collector,jet,bridge=setup(tmp_path);tick(bridge)
+    j=s.snapshot()['jobs'][0];s.operator(j['id'],'pause',dict(version=j['version']))
+    tick(bridge)
+    assert not jet.s['busy'] and jet.s['phase']=='stopped'
+
+
+def test_second_block_waits_until_first_is_collected(tmp_path):
+    # Report #1: supplier came back with block 2 while block 1 still sat in the square.
+    now,s,collector,jet,bridge=setup(tmp_path)
+    old=s.snapshot()['jobs'][0]
+    s.operator(old['id'],'end',dict(version=old['version']));tick(bridge);tick(bridge)
+    jet.s['stations']['yellow']['inventory']['blue']=2;tick(bridge)
+    j=s.create_job(dict(destination='orange',layout=[['blue','blue',None],[None]*3,[None]*3]),'two-blocks-key-1')
+    tick(bridge);jet.confirmed('pick');tick(bridge);jet.confirmed('drop');tick(bridge)
+    now[0]+=3;tick(bridge)                     # handoff done, cycle closed
+    for _ in range(3):tick(bridge)
+    assert jet.starts==1, 'no second dispatch while block 1 waits in the square'
+    assert s.snapshot()['zone']['owner'] is None
+    collector.tick();collector.tick()           # collector takes block 1
+    tick(bridge);assert jet.starts==2
+
+
+def test_drop_saved_while_bridge_down_is_accepted_after_restart(tmp_path):
+    # Report #2: drop finished while the bridge was off; central paused; later report was rejected.
+    now,s,collector,jet,bridge=setup(tmp_path);tick(bridge)
+    jet.confirmed('pick');tick(bridge)
+    jet.confirmed('drop')                       # stored on the JetBot, bridge is down now
+    for _ in range(4):
+        now[0]+=5;collector.tick()
+    assert s.snapshot()['jobs'][0]['status']=='paused'
+    bridge2=SupplierBridge(bridge.central,jet,tmp_path/'bridge.json','orange');bridge2.connect()
+    tick(bridge2);now[0]+=3;tick(bridge2)
+    snap=s.snapshot()
+    assert snap['jobs'][0]['units'][0]['state']=='handoff'
+    assert snap['zone']['owner'] is None and not snap['zone']['review']
+    j=snap['jobs'][0]
+    s.operator(j['id'],'resume',dict(version=j['version'],scene_confirmed=True))
+    collector.tick();collector.tick()
+    assert s.snapshot()['jobs'][0]['status']=='completed'
+
+
+def test_lap_failure_reason_reaches_central(tmp_path):
+    # Report #4: central said "장비 연결·준비 해제" instead of the JetBot's reason.
+    now,s,collector,jet,bridge=setup(tmp_path);tick(bridge)
+    jet.s.update(busy=False,phase='error',alert='한 바퀴 동안 blue 수거 실패',
+                 preparation=dict(border_registered=True,start_confirmed=False))
+    tick(bridge)
+    j=s.snapshot()['jobs'][0]
+    assert j['status']=='paused' and '한 바퀴 동안 blue 수거 실패' in j['reason']
+
+
+def test_end_cleans_up_and_next_job_starts(tmp_path):
+    # Report #5 / 12/01 user: records of a stopped job kept blocking the next request.
+    now,s,collector,jet,bridge=setup(tmp_path);tick(bridge)
+    jet.confirmed('pick');tick(bridge)
+    jet.s.update(busy=False,phase='error',alert='주행선 놓침')
+    tick(bridge)
+    j=s.snapshot()['jobs'][0];assert j['status']=='paused'
+    s.operator(j['id'],'end',dict(version=j['version']))
+    # The load is put down by hand and cleared on the JetBot UI.
+    jet.s.update(phase='idle',carrying=None,alert=None,preparation=dict(border_registered=True,start_confirmed=True))
+    jet.s['stations']['yellow']['inventory']['red']=1
+    tick(bridge);tick(bridge)
+    snap=s.snapshot()
+    assert not [x for x in snap['jobs'] if not x['deleted']], 'ended job leaves the list'
+    assert snap['start_blockers']==[]
+    n=s.create_job(dict(destination='orange',layout=[['red',None,None],[None]*3,[None]*3]),'after-end-key-1')
+    tick(bridge);assert jet.starts==2

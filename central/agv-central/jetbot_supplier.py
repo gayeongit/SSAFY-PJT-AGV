@@ -78,6 +78,8 @@ class SupplierBridge:
         if local.get('busy') and not own:reasons.append('공급 UI의 독립 작업 실행 중')
         if not capability:reasons.append('실물 연동 확장 미설치')
         if review_required:reasons.append('실제 물건 상태 확인 필요')
+        # 12/01: say why the JetBot stopped (e.g. lap without a pick) so the central pause shows the real cause.
+        if local.get('phase') in ('error','stopped') and local.get('alert'):reasons.insert(0,'젯봇: '+str(local['alert'])[:200])
         self.central.call('/robots/me/status',dict(session=self.state['session'],seq=self.state['seq'],
                           ready=ready,mode='hardware',reason=' · '.join(reasons) or '실제 JetBot 연결'),'PUT')
         # Sync authoritative hardware inventory every tick, but never before its
@@ -104,9 +106,13 @@ class SupplierBridge:
                 self.jet.call('/dispatch-start',cycle['body'])
                 return
             if own and local.get('busy'):
-                if not job or job['status']!='running':
+                hard=(not job or job.get('deleted') or job['status'] not in ('running','paused','waiting_stock') or
+                      (job['status']!='running' and str(job.get('reason','')).startswith('운영자')))
+                if hard:
                     self.stop_owned(local)
                 else:
+                    # 12/01: requirement "finish the current action, then stop at the next decision point".
+                    # The cycle holds one block; it is completed and no new cycle starts while paused.
                     self.jet.call('/dispatch-heartbeat',dict(cycle_id=cycle['id']))
             # Only physically confirmed, unacknowledged local records are forwarded.
             for event in local.get('dispatch_events',[]):

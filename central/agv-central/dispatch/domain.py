@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 COLORS = ('red', 'blue', 'green')
+ROLE_NAMES = dict(supplier='공급 AGV', collector='수거·적재 AGV')
+HANDOFF_CAPACITY = 1   # 12/01: blocks allowed to wait in the handoff square at once
 NAMES = dict(red='빨강', blue='파랑', green='초록')
 ACTIVE = ('running', 'paused', 'waiting_stock')
 
@@ -135,18 +137,23 @@ class Store:
             require(type(body.get('seq')) is int and body['seq'] > r['seq'], '오래된 상태 보고입니다.', 'sequence')
             require(body['mode'] != 'inventory_only' or not body['ready'], '재고 조회 연결만으로 장비 준비를 승인할 수 없습니다.')
             if not body['ready'] or (r['last_seen'] and not self._fresh(r['last_seen'])):
-                self._pause_for_review(db, '장비 연결·준비 해제 · 재확인 후 재개 필요')
+                # 12/01: name the robot and pass on its own reason (e.g. JetBot alert) instead of a generic text.
+                why = str(body.get('reason') or '').strip()
+                self._pause_for_review(db, ROLE_NAMES[actor]+' 준비 해제'+(' · '+why[:300] if why and not body['ready'] else ' · 연결 재개됨')+' · 확인 후 재개')
             db.execute('UPDATE robots SET mode=?,ready=?,reason=?,last_seen=?,seq=? WHERE id=?',
                        (body['mode'], body['ready'], str(body.get('reason', ''))[:500], self.clock(), body['seq'], actor))
         return {'ok': True}
 
     def _pause_for_review(self, db, reason):
         db.execute("UPDATE jobs SET status='paused',reason=?,version=version+1 WHERE status='running'", (reason,))
-        db.execute('UPDATE zone SET review=1 WHERE owner IS NOT NULL')
+        # 12/01: a reservation that was never entered needs no site check; only a robot that is
+        # (or may be) inside the square does. The grant itself is kept for its own job.
+        db.execute("UPDATE zone SET review=1 WHERE owner IS NOT NULL AND state='occupied'")
 
     def _expire(self, db):
-        if any(not self._fresh(r['last_seen']) for r in db.execute('SELECT last_seen FROM robots')):
-            self._pause_for_review(db, '장비 연결 만료 · 상태 재확인 후 재개 필요')
+        stale = [ROLE_NAMES[r['id']] for r in db.execute('SELECT id,last_seen FROM robots') if not self._fresh(r['last_seen'])]
+        if stale and db.execute("SELECT 1 FROM jobs WHERE status='running'").fetchone():
+            self._pause_for_review(db, ', '.join(stale)+' 연결 끊김(15초 이상 보고 없음) · 연결되면 재개')
 
     def new_session(self, actor):
         with self.tx() as db:
@@ -154,7 +161,7 @@ class Store:
             session = uuid.uuid4().hex
             db.execute("UPDATE robots SET session=?,seq=-1,ready=0,last_seen=0,reason='재연결 후 준비 확인 필요' WHERE id=?", (session, actor))
             db.execute("UPDATE jobs SET status='paused',reason='장비 재연결 · 상태 재확인 필요',version=version+1 WHERE status='running'")
-            db.execute('UPDATE zone SET review=1 WHERE owner=?', (actor,))
+            db.execute("UPDATE zone SET review=1 WHERE owner=? AND state='occupied'", (actor,))
             if actor == 'supplier':
                 db.execute('UPDATE stock_meta SET session=?,seq=-1,last_seen=0', (session,))
         return {'session': session}
@@ -228,10 +235,13 @@ class Store:
             require(destination and body['destination'].strip() == destination, '공급 측이 지정한 목적지와 일치하지 않습니다.', 'destination')
             check = self._validate(db, body.get('layout'))
             require(check['stock']['trusted'], '공급 재고가 최신인지 확인할 수 없습니다.', 'stock_unknown')
-            require(check['valid'], '공급 재고가 부족해 작업을 등록할 수 없습니다.', 'stock_shortage', check['shortage'])
+            require(check['valid'], '공급 재고가 부족해 작업을 시작할 수 없습니다.', 'stock_shortage', check['shortage'])
+            # 12/02: one job at a time. A request is accepted only when it can start right now
+            # (both robots ready, zone clear, no other job); otherwise nothing is stored.
+            self._prepared(db)
             jid = uuid.uuid4().hex
             db.execute('INSERT INTO jobs(id,request_key,fingerprint,layout,destination,status,created) VALUES(?,?,?,?,?,?,?)',
-                       (jid, request_key, fingerprint, json.dumps(body['layout']), body['destination'].strip(), 'queued', self.clock()))
+                       (jid, request_key, fingerprint, json.dumps(body['layout']), body['destination'].strip(), 'running', self.clock()))
             for c in check['cells']:
                 db.execute('INSERT INTO units(job_id,slot,color,layer) VALUES(?,?,?,?)', (jid, c['slot'], c['color'], c['row']))
             return self._job(db, jid)
@@ -260,17 +270,70 @@ class Store:
                 r['ready'] = bool(r['ready'] and r['online'])
                 r.pop('session')
             return dict(server_time=self.clock(), robots=robots, stock=self._stock(db),
+                        start_blockers=self._next_blockers(db),
                         zone=dict(db.execute('SELECT id,owner,job_id,state,review FROM zone').fetchone()),
-                        jobs=[self._job(db, r['id']) for r in db.execute('SELECT id FROM jobs ORDER BY created DESC')],
+                        # 12/02: at most one job is ever open; 'job' is it (or the last one, to show its result)
+                        job=self._current(db),
+                        jobs=[self._job(db, r['id']) for r in db.execute('SELECT id FROM jobs ORDER BY created DESC LIMIT 20')],
                         source_mode=self._robot(db, 'supplier')['mode'],
                         destination=db.execute('SELECT destination FROM supplier_config').fetchone()[0])
 
-    def _prepared(self, db):
+    def _current(self, db):
+        row = (db.execute("SELECT id FROM jobs WHERE deleted=0 AND status IN ('running','paused','waiting_stock') ORDER BY created DESC LIMIT 1").fetchone()
+               or db.execute('SELECT id FROM jobs ORDER BY created DESC LIMIT 1').fetchone())
+        return self._job(db, row['id']) if row else None
+
+    def _prepared(self, db, jid=None):
+        blockers = self._blockers(db, jid)
+        if blockers:
+            raise Conflict(blockers[0]['text'], blockers[0]['code'], blockers)
+
+    def _next_blockers(self, db):
+        """What stops the next operator start/resume right now (empty while a job runs)."""
+        if db.execute("SELECT 1 FROM jobs WHERE status='running'").fetchone():
+            return []
+        held = db.execute("SELECT id FROM jobs WHERE status IN ('paused','waiting_stock') ORDER BY created LIMIT 1").fetchone()
+        return self._blockers(db, held['id'] if held else None)
+
+    def _blockers(self, db, jid=None):
+        """12/01: everything that stops a start/resume, each with who has to do what."""
+        out = []
+        def add(code, text, fix):
+            out.append(dict(code=code, text=text, fix=fix))
         for actor in ('supplier', 'collector'):
             r = self._robot(db, actor)
-            require(r['ready'] and self._fresh(r['last_seen']), actor+' 장비 준비 확인이 필요합니다.', 'not_ready')
-        z = db.execute('SELECT * FROM zone').fetchone()
-        require(z['owner'] is None and not z['review'], '인계 구역의 퇴장·점유 상태를 확인하세요.', 'zone_busy')
+            if not self._fresh(r['last_seen']):
+                add('not_ready', ROLE_NAMES[actor]+' 연결 끊김', '젯봇 연결 프로그램(jetbot_supplier)과 젯봇 서버가 켜져 있는지 확인' if actor == 'supplier' else '수거·적재 AGV 프로그램이 켜져 있는지 확인')
+            elif not r['ready']:
+                why = r['reason'] or ''
+                fix = ('젯봇 화면에서 로봇이 지금 있는 칸을 출발 칸으로 적용' if '출발' in why else
+                       '젯봇 화면에서 실제 물건 상태 확인(운반 상태 정리)' if '물건 상태' in why else
+                       '젯봇 화면에서 자세 초기화' if '초기화' in why else
+                       '젯봇 화면에서 테두리 자동 등록' if '테두리' in why else
+                       '젯봇 화면의 개별 작업을 정지' if '독립 작업' in why else
+                       '표시된 이유를 해당 장비 화면에서 해결')
+                add('not_ready', ROLE_NAMES[actor]+' 준비 미완료 · '+why, fix)
+        z = dict(db.execute('SELECT * FROM zone').fetchone())
+        same = jid is not None and z['job_id'] == jid
+        if z['review']:
+            add('zone_review', '인계 구역 현장 확인 필요 ('+ROLE_NAMES.get(z['owner'], '?')+'가 구역 안에 있었음)',
+                '해당 로봇이 구역을 나오면 자동 해제. 작업을 종료하면 장비 정리 뒤 해제')
+        elif z['owner'] and not (same and z['state'] == 'granted'):
+            add('zone_busy', '인계 구역 사용 중 · '+ROLE_NAMES.get(z['owner'], z['owner'])+(' (이전 작업)' if not same else ''),
+                '사용 중인 로봇이 끝내면 자동 해제. 이전 작업이면 그 작업을 종료')
+        stock = self._stock(db)
+        if not stock['trusted']:
+            add('stock_unknown', '공급 재고 확인 필요', '젯봇 화면의 칸별 재고 확인(확인 필요 표시 해제)')
+        elif not all(stock['counts'][c] >= stock['allocated'][c] for c in COLORS):
+            add('stock_shortage', '할당된 공급 재고 부족', '젯봇 화면에서 재고 보충 또는 요청 수정')
+        other = db.execute("SELECT id FROM jobs WHERE status IN ('running','paused','waiting_stock') AND id<>?", (jid or '',)).fetchone()
+        if other:
+            add('busy', '다른 작업이 진행/정지 중 ('+other['id'][:8]+')', '그 작업을 끝까지 진행하거나 종료')
+        carry = db.execute("SELECT job_id FROM units WHERE job_id<>? AND state IN ('supplier_carry','collector_carry')", (jid or '',)).fetchone()
+        if carry:
+            add('carrying', '이전 작업('+carry['job_id'][:8]+') 운반 중 기록이 남아 있음',
+                '이전 작업을 종료하면 공급 AGV가 빈손인지 확인 뒤 자동 정리')
+        return out
         stock = self._stock(db)
         require(stock['trusted'], '공급 재고 확인이 필요합니다.', 'stock_unknown')
         require(all(stock['counts'][c] >= stock['allocated'][c] for c in COLORS), '할당된 공급 재고가 부족합니다.', 'stock_shortage')
@@ -289,16 +352,12 @@ class Store:
                 require(j['status'] in ('paused', 'waiting_stock'), '확인할 실패 알림이 없습니다.')
                 db.execute('UPDATE jobs SET acknowledged=1,version=version+1 WHERE id=?', (jid,))
                 return self._job(db, jid)
-            if action in ('start', 'resume'):
-                require(j['status'] == 'queued' if action == 'start' else j['status'] in ('paused', 'waiting_stock'), '현재 상태에서는 시작/재개할 수 없습니다.')
-                require(not db.execute("SELECT 1 FROM jobs WHERE id<>? AND status IN ('running','paused','waiting_stock')", (jid,)).fetchone(), '다른 작업이 진행/정지 중입니다.', 'busy')
-                require(not db.execute("SELECT 1 FROM units WHERE job_id<>? AND state IN ('supplier_carry','collector_carry')", (jid,)).fetchone(),
-                        '이전 작업에서 운반 중인 물건을 먼저 확인하세요.', 'carrying')
-                if action == 'resume':
-                    require(body.get('scene_confirmed') is True, '실제 구조·수량·낙하물 제거를 확인하세요.', 'scene')
-                    if j['losses']:
-                        require(j['acknowledged'], '실패 알림을 먼저 확인하세요.', 'ack')
-                self._prepared(db)
+            if action == 'resume':
+                require(j['status'] in ('paused', 'waiting_stock'), '현재 상태에서는 재개할 수 없습니다.')
+                require(body.get('scene_confirmed') is True, '실제 구조·수량·낙하물 제거를 확인하세요.', 'scene')
+                if j['losses']:
+                    require(j['acknowledged'], '실패 알림을 먼저 확인하세요.', 'ack')
+                self._prepared(db, jid)
                 require(j['destination'] == db.execute('SELECT destination FROM supplier_config').fetchone()[0],
                         '공급 측 목적지가 변경됐습니다. 요청을 다시 확인하세요.', 'destination')
                 stock = self._stock(db)
@@ -313,10 +372,12 @@ class Store:
                 require(j['status'] == 'running', '진행 중인 작업이 아닙니다.')
                 db.execute("UPDATE jobs SET status='paused',reason='운영자 정지',version=version+1 WHERE id=?", (jid,))
             elif action == 'end':
-                require(j['status'] in ('queued',)+ACTIVE, '종료할 수 없는 작업입니다.')
+                require(j['status'] in ACTIVE, '종료할 수 없는 작업입니다.')
                 db.execute("UPDATE units SET state='cancelled' WHERE job_id=? AND state='demand'", (jid,))
                 db.execute("UPDATE replenishments SET status='cancelled' WHERE job_id=? AND status IN ('waiting','allocated')", (jid,))
-                db.execute("UPDATE jobs SET status='ended',reason='운영자 종료 · 실제 물건과 구역 상태 유지',version=version+1 WHERE id=?", (jid,))
+                # 12/01: ended jobs also go through the supplier cleanup (empty-hand check, unentered grant
+                # release) so their records stop blocking the next request.
+                db.execute("UPDATE jobs SET status='ended',deleted=1,reason='운영자 종료 · 장비 정리 대기',version=version+1 WHERE id=?", (jid,))
             else:
                 raise Conflict('지원하지 않는 작업 명령입니다.', status=404)
             return self._job(db, jid)
@@ -355,6 +416,9 @@ class Store:
                 if z['owner'] == actor and z['job_id'] == j['id']:
                     return z
                 require(z['owner'] is None, '다른 로봇이 구역을 사용 중입니다. 구역 밖에서 대기하세요.', 'zone_busy')
+                if actor == 'supplier':
+                    waiting = db.execute("SELECT COUNT(*) FROM units WHERE state='handoff'").fetchone()[0]
+                    require(waiting < HANDOFF_CAPACITY, '놓기 칸에 아직 수거되지 않은 블록이 있습니다. 수거 후 공급합니다.', 'handoff_full')
                 # Check both peers before any new entry, not only the entrant.
                 for peer in ('supplier', 'collector'):
                     p = self._robot(db, peer)
@@ -363,7 +427,8 @@ class Store:
                 db.execute("UPDATE zone SET owner=?,job_id=?,token=?,state='granted' WHERE id=1", (actor, j['id'], token))
             else:
                 require(z['owner'] == actor and body.get('token') == z['token'], '구역 사용권이 일치하지 않습니다.', 'zone_token')
-                require(not z['review'], '점유 상태 재확인 후 운영자 복구가 필요합니다.', 'zone_review')
+                # 12/01: the robot inside may still report leaving; that is what clears the site check.
+                require(not z['review'] or action in ('exit', 'simulation-handoff'), '점유 상태 재확인 후 운영자 복구가 필요합니다.', 'zone_review')
                 if action == 'enter':
                     require(r['ready'] and self._fresh(r['last_seen']), '장비 연결 확인이 필요합니다.')
                     j = self._job(db, z['job_id'])
@@ -371,7 +436,7 @@ class Store:
                     db.execute("UPDATE zone SET state='occupied' WHERE id=1")
                 elif action == 'exit':
                     require(body.get('exit_confirmed') is True, '완전 퇴장 확인이 필요합니다.', 'exit')
-                    db.execute("UPDATE zone SET owner=NULL,token=NULL,job_id=NULL,state='free' WHERE id=1")
+                    db.execute("UPDATE zone SET owner=NULL,token=NULL,job_id=NULL,state='free',review=0 WHERE id=1")
                 elif action == 'simulation-handoff':
                     require(actor=='supplier' and self._robot(db,'collector')['mode']=='simulation',
                             '3초 인계는 모의 적재 연결에서만 허용됩니다.',status=403)
@@ -381,7 +446,7 @@ class Store:
                     handed=[u for u in j['units'] if u['state']=='handoff']
                     require(handed and all(self.clock()>=u['available_at'] for u in handed),
                             '내려놓기 확인 후 3초 대기 중입니다.','handoff_delay')
-                    db.execute("UPDATE zone SET owner=NULL,token=NULL,job_id=NULL,state='free' WHERE id=1")
+                    db.execute("UPDATE zone SET owner=NULL,token=NULL,job_id=NULL,state='free',review=0 WHERE id=1")
                 elif action == 'cancel':
                     require(z['state']=='granted','진입된 구역은 예약 취소로 해제할 수 없습니다.')
                     db.execute("UPDATE zone SET owner=NULL,token=NULL,job_id=NULL,state='free' WHERE id=1")
@@ -402,6 +467,8 @@ class Store:
                 return dict(job=None, candidates=[])
             j = self._job(db, row['id'])
             states = ('demand', 'supplier_carry') if actor == 'supplier' else ('handoff', 'collector_carry')
+            if actor == 'supplier' and db.execute("SELECT COUNT(*) FROM units WHERE state='handoff'").fetchone()[0] >= HANDOFF_CAPACITY:
+                states = ('supplier_carry',)   # finish a load already in hand, but take no new block
             candidates = [u for u in j['units'] if u['layer'] == j['stage'] and u['state'] in states and
                           (u['state']!='handoff' or self.clock()>=u['available_at'])]
             # One object at a time per robot; do not start another pickup while carrying.
@@ -480,13 +547,19 @@ class Store:
                 cycle=db.execute('SELECT * FROM supply_cycles WHERE id=?',(body.get('cycle_id'),)).fetchone()
                 physical=bool(cycle and actor=='supplier' and cycle['job_id']==jid and cycle['session']==r['session'] and
                               any(x['slot']==slot and x['attempt']==attempt for x in json.loads(cycle['units'])))
-                if kind in ('drop', 'collect'):
+                if kind == 'drop' and physical:
+                    # 12/01: the block is physically in the square (durable JetBot record of a registered
+                    # cycle). Accept it even if the grant was reset while the bridge was down, and record
+                    # the supplier as the one inside so its exit/handoff closes the zone normally.
+                    z = db.execute('SELECT * FROM zone').fetchone()
+                    require(z['owner'] in (None, actor), '다른 로봇이 인계 구역을 사용 중입니다.', 'zone_busy')
+                    require(isinstance(body.get('zone_token'), str) and body['zone_token'], '구역 사용권이 필요합니다.', 'zone_token')
+                    db.execute("UPDATE zone SET owner=?,job_id=?,token=?,state='occupied' WHERE id=1", (actor, jid, body['zone_token']))
+                elif kind in ('drop', 'collect'):
                     z = db.execute('SELECT * FROM zone').fetchone()
                     require(z['owner'] == actor and z['job_id'] == jid and z['token'] == body.get('zone_token') and
-                            ((kind=='drop' and physical) or (z['state'] == 'occupied' and not z['review'])),
+                            z['state'] == 'occupied' and not z['review'],
                             '인계 구역 진입 확인이 필요합니다.', 'zone_token')
-                    if kind=='drop' and physical:
-                        db.execute("UPDATE zone SET state='occupied' WHERE id=1")
                 before, after = {'pick': ('demand','supplier_carry'), 'drop': ('supplier_carry','handoff'),
                                  'collect': ('handoff','collector_carry'), 'stack': ('collector_carry','placed')}.get(kind, (None,None))
                 if kind=='pick' and physical and j['status']=='ended' and u['state']=='cancelled':

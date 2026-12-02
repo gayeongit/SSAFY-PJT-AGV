@@ -116,22 +116,26 @@ def test_registration_idempotency(rig):
     with pytest.raises(Conflict):rig.create([['red',None,None],[None]*3,[None]*3],key='same-key-1234')
 
 
-def test_no_departure_on_registration(rig):
-    j=rig.create();assert j['status']=='queued';assert not rig.s.commands('supplier')['candidates']
+def test_request_starts_at_once_and_only_one_job(rig):
+    # 12/02: no queue - a request starts immediately and a second one is refused while it is open.
+    j=rig.create();assert j['status']=='running';assert rig.s.commands('supplier')['candidates']
+    with pytest.raises(Conflict) as ex:rig.create()
+    assert ex.value.code=='busy'
+    assert len(rig.s.snapshot()['jobs'])==1 and rig.s.snapshot()['job']['id']==j['id']
 
 
-def test_one_active_job_and_both_prepared(rig):
-    a,b=rig.create(),rig.create()
+def test_start_needs_both_prepared_and_stores_nothing_otherwise(rig):
     rig.beat('collector',False,seq=1)
-    with pytest.raises(Conflict):rig.action(a['id'],'start')
-    rig.beat('collector',True,seq=2);rig.action(a['id'],'start')
-    with pytest.raises(Conflict):rig.action(b['id'],'start')
+    with pytest.raises(Conflict) as ex:rig.create()
+    assert ex.value.code=='not_ready' and not rig.s.snapshot()['jobs']
+    rig.beat('collector',True,seq=2);assert rig.create()['status']=='running'
+    with pytest.raises(Conflict):rig.s.operator(rig.s.snapshot()['job']['id'],'start',dict(version=rig.s.snapshot()['job']['version']))
 
 
 def test_stale_connection_blocks_start_and_commands(rig):
-    j=rig.create();rig.now+=16
-    with pytest.raises(Conflict):rig.action(j['id'],'start')
-    rig.beat('supplier',seq=1);rig.beat('collector',seq=1);rig.action(j['id'],'start')
+    rig.now+=16
+    with pytest.raises(Conflict):rig.create()
+    rig.beat('supplier',seq=1);rig.beat('collector',seq=1);j=rig.create()
     rig.now+=16;assert not rig.s.commands('supplier')['candidates']
     assert rig.j(j['id'])['status']=='paused'
     rig.beat('supplier',seq=2);rig.beat('collector',seq=2)
@@ -139,19 +143,21 @@ def test_stale_connection_blocks_start_and_commands(rig):
 
 
 def test_full_flow_waits_for_lower_assembly(rig):
-    jid=rig.create()['id'];rig.action(jid,'start')
-    rig.supply(jid,0);rig.supply(jid,1)
-    assert rig.j(jid)['supplied']==2 and rig.j(jid)['placed']==0
-    assert not rig.s.commands('supplier')['candidates']
-    with pytest.raises(Conflict):rig.event('supplier','pick',jid,3)
+    jid=rig.create()['id']
+    # 12/01: one block waits in the handoff square at a time; the next supply waits for collection.
     for slot in (0,1):
+        rig.supply(jid,slot)
+        assert not rig.s.commands('supplier')['candidates']
+        with pytest.raises(Conflict) as full:rig.zone('supplier',jid)
+        assert full.value.code=='handoff_full'
         rig.collect(jid,slot);rig.event('collector','stack',jid,slot,stable_confirmed=True)
+    assert rig.j(jid)['supplied']==2 and rig.j(jid)['placed']==2
     rig.finish(jid,3)
     assert rig.j(jid)['status']=='completed' and rig.j(jid)['supplied']==3
 
 
 def test_zone_exclusion_and_explicit_exit(rig):
-    jid=rig.create()['id'];rig.action(jid,'start')
+    jid=rig.create()['id']
     token=rig.zone('supplier',jid)
     with pytest.raises(Conflict):rig.zone('collector',jid)
     with pytest.raises(Conflict):rig.s.zone('supplier','exit',dict(token=token))
@@ -162,14 +168,14 @@ def test_zone_exclusion_and_explicit_exit(rig):
 
 
 def test_zone_does_not_expire_on_disconnect(rig):
-    jid=rig.create()['id'];rig.action(jid,'start');rig.zone('supplier',jid)
+    jid=rig.create()['id'];rig.zone('supplier',jid)
     rig.now+=1000
     assert rig.s.snapshot()['zone']['owner']=='supplier'
     with pytest.raises(Conflict):rig.zone('collector',jid)
 
 
 def test_duplicate_pick_not_double_decrement(rig):
-    jid=rig.create()['id'];rig.action(jid,'start');event=rig.event('supplier','pick',jid)
+    jid=rig.create()['id'];event=rig.event('supplier','pick',jid)
     assert rig.s.report('supplier',event)['duplicate']
     assert rig.s.snapshot()['stock']['counts']['red']==2
     event['slot']=1
@@ -177,7 +183,7 @@ def test_duplicate_pick_not_double_decrement(rig):
 
 
 def test_collection_needs_reservation_and_zone(rig):
-    jid=rig.create()['id'];rig.action(jid,'start');rig.supply(jid)
+    jid=rig.create()['id'];rig.supply(jid)
     with pytest.raises(Conflict):rig.event('collector','collect',jid)
     token=rig.zone('collector',jid)
     with pytest.raises(Conflict):rig.event('collector','collect',jid,zone_token=token)
@@ -185,7 +191,7 @@ def test_collection_needs_reservation_and_zone(rig):
 
 def test_loss_restock_resume_only_missing_unit(tmp_path):
     r=Rig(tmp_path/'s.sqlite3',dict(red=1,blue=0,green=0))
-    jid=r.create([['red',None,None],[None]*3,[None]*3])['id'];r.action(jid,'start')
+    jid=r.create([['red',None,None],[None]*3,[None]*3])['id']
     r.supply(jid);r.collect(jid);event=r.event('collector','loss',jid)
     assert r.j(jid)['status']=='waiting_stock'
     r.s.report('collector',event)
@@ -202,7 +208,7 @@ def test_loss_restock_resume_only_missing_unit(tmp_path):
 
 
 def test_cancellation_keeps_carrying(rig):
-    jid=rig.create()['id'];rig.action(jid,'start');rig.event('supplier','pick',jid)
+    jid=rig.create()['id'];rig.event('supplier','pick',jid)
     rig.action(jid,'end');snap=rig.s.snapshot()
     assert snap['jobs'][0]['units'][0]['state']=='supplier_carry'
     assert snap['stock']['counts']['red']==2
@@ -210,7 +216,7 @@ def test_cancellation_keeps_carrying(rig):
 
 
 def test_restart_keeps_carry_stock_and_zone_needs_review(rig):
-    jid=rig.create()['id'];rig.action(jid,'start');rig.event('supplier','pick',jid);rig.zone('supplier',jid)
+    jid=rig.create()['id'];rig.event('supplier','pick',jid);rig.zone('supplier',jid)
     s=Store(rig.s.path,clock=lambda:rig.now);snap=s.snapshot()
     assert snap['jobs'][0]['status']=='paused'
     assert snap['zone']['owner']=='supplier' and snap['zone']['review']
@@ -219,7 +225,7 @@ def test_restart_keeps_carry_stock_and_zone_needs_review(rig):
 
 
 def test_full_stock_snapshot_cannot_overwrite_inflight_change(rig):
-    jid=rig.create()['id'];rig.action(jid,'start');rig.event('supplier','pick',jid)
+    jid=rig.create()['id'];rig.event('supplier','pick',jid)
     with pytest.raises(Conflict):rig.s.stock_update('supplier',dict(counts=dict(red=3,blue=3,green=2),
         session=rig.sessions['supplier'],seq=1,needs_check=False))
 
@@ -242,7 +248,7 @@ def test_api_auth_roles_and_static(tmp_path):
 
 def test_real_source_drop_waits_three_seconds_for_simulated_collector(rig):
     rig.s.heartbeat('supplier',dict(session=rig.sessions['supplier'],seq=1,ready=True,mode='hardware'))
-    jid=rig.create()['id'];rig.action(jid,'start')
+    jid=rig.create()['id']
     zone=rig.s.zone('supplier','acquire',dict(job_id=jid))
     cycle=rig.s.supply_cycle('supplier',dict(cycle_id='physical-cycle',job_id=jid,
         session=rig.sessions['supplier'],zone_token=zone['token']))
@@ -258,7 +264,7 @@ def test_real_source_drop_waits_three_seconds_for_simulated_collector(rig):
 
 def test_actual_pick_result_after_pause_is_not_lost(rig):
     rig.s.heartbeat('supplier',dict(session=rig.sessions['supplier'],seq=1,ready=True,mode='hardware'))
-    jid=rig.create()['id'];rig.action(jid,'start')
+    jid=rig.create()['id']
     z=rig.s.zone('supplier','acquire',dict(job_id=jid))
     rig.s.supply_cycle('supplier',dict(cycle_id='physical-cycle',job_id=jid,
         session=rig.sessions['supplier'],zone_token=z['token']))
@@ -272,7 +278,7 @@ def test_actual_pick_result_after_pause_is_not_lost(rig):
 
 def test_late_real_pick_after_end_keeps_the_load_without_restarting(rig):
     rig.s.heartbeat('supplier',dict(session=rig.sessions['supplier'],seq=1,ready=True,mode='hardware'))
-    jid=rig.create()['id'];rig.action(jid,'start')
+    jid=rig.create()['id']
     z=rig.s.zone('supplier','acquire',dict(job_id=jid))
     rig.s.supply_cycle('supplier',dict(cycle_id='physical-cycle',job_id=jid,
         session=rig.sessions['supplier'],zone_token=z['token']))

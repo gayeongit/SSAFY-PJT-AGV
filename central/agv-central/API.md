@@ -22,8 +22,7 @@
 |---|---|
 | GET /api/v1/state | 작업·재고·준비·점유 조회 |
 | POST /api/v1/requests/validate | `{layout}`; 구조·요청 수량·부족량 검사 |
-| POST /api/v1/requests | `{layout,destination}` + `Idempotency-Key`; 검사·등록·할당 원자 처리 |
-| POST /api/v1/requests/{id}/start | `{version}`; 양쪽 준비·구역·재고 재검사 |
+| POST /api/v1/requests | `{layout,destination}` + `Idempotency-Key`; 검사·할당·**바로 시작**을 한 번에 처리. 양쪽 준비·인계 구역·재고·다른 작업 중 하나라도 막히면 아무것도 저장하지 않고 409 (`details` 에 막는 이유 목록). 한 번에 한 작업만 (12/02, 대기열 없음) |
 | POST /api/v1/requests/{id}/pause | `{version}`; 중앙 작업 정지(로컬 비상 정지의 대체 수단 아님) |
 | POST /api/v1/requests/{id}/ack | `{version}`; 알림만 확인, 재개하지 않음 |
 | POST /api/v1/requests/{id}/resume | `{version,scene_confirmed:true}`; 부족분 확보·준비 확인 후 재개 |
@@ -59,7 +58,7 @@ slot+attempt가 과거인 결과는 거절한다. 보충 재개 때 attempt가 �
 
 ## 상태와 장애
 
-작업: queued → running → completed. 실패·정지는 paused / waiting_stock, 종료는 ended.
+작업: running → completed. 실패·정지는 paused / waiting_stock, 종료는 ended. 12/02부터 '시작 대기(queued)' 상태와 `start` 명령은 없음. `/state` 의 `job` 이 지금 작업(없으면 직전 작업), `start_blockers` 가 새 작업 시작·재개를 막는 이유.
 블록: demand → supplier_carry → handoff → collector_carry → placed.
 손실: needs_replacement → (운영자 재개·재고 확보) demand(attempt+1).
 붕괴는 영향받은 위층부터 실제 상태 확인 후 loss를 보고한다. 불명확하면 정지·확인하며 임의 손실 확정 금지.

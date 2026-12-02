@@ -26,7 +26,6 @@ def test_simulators_use_http_contract_and_finish(tmp_path):
         supplier.api.call('/supplier/stock',dict(session=supplier.state['session'],seq=0,needs_check=False,counts=dict(red=1,blue=1,green=1)),'PUT')
         s=app.state.store
         j=s.create_job(dict(layout=[['red','blue',None],['green',None,None],[None]*3],destination='x'),'http-test-key')
-        s.operator(j['id'],'start',dict(version=j['version']))
         for _ in range(20):
             for sim in sims.values():sim.tick()
             now[0]+=1
