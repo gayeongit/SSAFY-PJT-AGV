@@ -189,22 +189,22 @@ def test_collection_needs_reservation_and_zone(rig):
     with pytest.raises(Conflict):rig.event('collector','collect',jid,zone_token=token)
 
 
-def test_loss_restock_resume_only_missing_unit(tmp_path):
+def test_no_loss_or_restock_reports(tmp_path):
+    # 12/02: 낙하·보충 복구는 지원하지 않는다 -> 보고 자체를 받지 않고, 작업은 그대로 진행·완료
     r=Rig(tmp_path/'s.sqlite3',dict(red=1,blue=0,green=0))
     jid=r.create([['red',None,None],[None]*3,[None]*3])['id']
-    r.supply(jid);r.collect(jid);event=r.event('collector','loss',jid)
-    assert r.j(jid)['status']=='waiting_stock'
-    r.s.report('collector',event)
-    assert len(r.j(jid)['replenishments'])==1 and r.j(jid)['losses']==1
-    r.action(jid,'ack');assert r.j(jid)['status']=='waiting_stock'
-    with pytest.raises(Conflict):r.action(jid,'resume',scene_confirmed=True)
-    r.event('supplier','restock',color='red',quantity=1)
-    assert r.j(jid)['status']=='waiting_stock'
-    with pytest.raises(Conflict):r.action(jid,'resume',scene_confirmed=False)
-    r.action(jid,'resume',scene_confirmed=True);assert r.j(jid)['units'][0]['attempt']==2
-    with pytest.raises(Conflict):r.event('collector','stack',jid,attempt=1,stable_confirmed=True)
-    r.finish(jid,attempt=2)
-    j=r.j(jid);assert j['status']=='completed' and j['placed']==1 and j['supplied']==2 and j['losses']==1
+    r.supply(jid);r.collect(jid)
+    with pytest.raises(Conflict):r.event('collector','loss',jid)
+    with pytest.raises(Conflict):r.event('supplier','restock',color='red',quantity=1)
+    assert r.j(jid)['status']=='running'
+    r.event('collector','stack',jid,stable_confirmed=True)
+    j=r.j(jid);assert j['status']=='completed' and j['placed']==1 and 'losses' not in j
+
+
+def test_resume_needs_no_scene_check(rig):
+    # 12/02: 재개는 현장 확인 체크 없이, 막는 것이 없으면 된다
+    jid=rig.create()['id'];rig.action(jid,'pause')
+    rig.action(jid,'resume');assert rig.j(jid)['status']=='running'
 
 
 def test_cancellation_keeps_carrying(rig):

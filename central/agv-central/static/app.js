@@ -1,7 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id), names={red:'빨강',blue:'파랑',green:'초록'};
-const labels={running:'진행 중',paused:'일시정지',waiting_stock:'보충 재고 대기',completed:'적재 완료',ended:'종료'};
-const OPEN=['running','paused','waiting_stock'];
+const labels={running:'진행 중',paused:'일시정지',completed:'적재 완료',ended:'종료'};
+const OPEN=['running','paused'];
 let key='', state=null, layout=[[null,null,null],[null,null,null],[null,null,null]], paint='red', pendingKey=null, sending=false, online=false;
 function message(text,error=false){$('notice').textContent=text;$('notice').className=error?'error':'';}
 async function api(path,body,method='POST',extra={}){
@@ -44,20 +44,17 @@ function render(){
   const j=job(),open=openJob();
   $('status').textContent=j?(open?'':'직전 작업 · ')+labels[j.status]:'작업 없음';$('pause').disabled=sending||!online||j?.status!=='running';
   $('placed').textContent=(j?.placed||0)+' / '+(j?.units.length||0);$('carrying').textContent=((state?.allJobs||state?.jobs||[]).flatMap(x=>x.units).filter(u=>u.state.endsWith('_carry')).length)+'개';
-  $('losses').textContent=(j?.losses||0)+' / '+(j?.units.filter(u=>u.state==='needs_replacement').length||0)+'개';$('progress').max=j?.units.length||1;$('progress').value=j?.placed||0;
+  $('progress').max=j?.units.length||1;$('progress').value=j?.placed||0;
   $('reason').textContent=j?(j.reason||`현재 ${j.stage===null?'완료':(j.stage+1)+'층'} · 공급 완료 ${j.supplied}개 / 유효 적재 ${j.placed}개`):'작업을 시작하면 진행 상황이 여기에 표시됩니다.';
-  const recover=!!open&&['paused','waiting_stock'].includes(open.status);$('recovery').hidden=!recover;$('ack').hidden=!recover||!j?.losses||!!j?.acknowledged;
-  const replacementEnough=j&&Object.keys(names).every(c=>j.units.filter(u=>u.color===c&&u.state==='needs_replacement').length<=(state?.stock.available[c]||0));
-  $('resume').disabled=sending||!prepared()||!$('scene').checked||!replacementEnough||(j?.losses&&!j.acknowledged);
+  const recover=!!open&&open.status==='paused';$('resume').hidden=!recover;
+  $('resume').disabled=sending||!prepared();
   $('end').hidden=!open;$('end').disabled=sending||!online;
-  $('delete').hidden=!open;$('delete').disabled=sending||!online;
 }
 async function refresh(){if(!key)return;try{state=await api('/state');state.allJobs=state.jobs;online=true;$('connection').textContent='연결됨';}catch(e){online=false;$('connection').textContent='연결 끊김';message(e.message,true);}render();}
 async function execute(fn){sending=true;render();try{await fn();message('반영했습니다.');}catch(e){message(e.message,true);}finally{sending=false;await refresh();}}
 $('connect-form').onsubmit=async e=>{e.preventDefault();key=$('key').value.trim();await refresh();if(online){try{localStorage.setItem('agv-central-key',key);}catch{}message('중앙 서버에 연결됐습니다.');}};
 $('palette').onclick=e=>{if(!e.target.matches('button'))return;paint=e.target.dataset.color;document.querySelectorAll('[data-color]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.color===paint)));};
-$('start').onclick=()=>execute(async()=>{pendingKey??=requestKey();await api('/requests',{layout,destination:state.destination},'POST',{'Idempotency-Key':pendingKey});pendingKey=null;$('scene').checked=false;});
-for(const action of ['pause','resume','ack','end','delete'])$(action).onclick=()=>execute(async()=>{const j=openJob();if(!j)return;if(action==='delete'&&!confirm('양쪽 작업을 삭제할까요? 실제 물건·운반 중 재고는 보존합니다.'))return;if(action==='end'&&!confirm('실제 물건·손실 기록을 유지하고 작업을 종료할까요?'))return;await api('/requests/'+j.id+'/'+action,{version:j.version,scene_confirmed:action==='resume'&&$('scene').checked});$('scene').checked=false;});
-$('scene').onchange=render;
+$('start').onclick=()=>execute(async()=>{pendingKey??=requestKey();await api('/requests',{layout,destination:state.destination},'POST',{'Idempotency-Key':pendingKey});pendingKey=null;});
+for(const action of ['pause','resume','end'])$(action).onclick=()=>execute(async()=>{const j=openJob();if(!j)return;if(action==='end'&&!confirm('작업을 종료할까요? 종료하면 정리 후 바로 새 작업을 시작할 수 있습니다.'))return;await api('/requests/'+j.id+'/'+action,{version:j.version});});
 try{key=localStorage.getItem('agv-central-key')||'';}catch{}
 $('key').value=key;render();if(key)refresh();setInterval(refresh,1500);

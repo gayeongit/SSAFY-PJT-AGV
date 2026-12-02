@@ -9,9 +9,9 @@ from dispatch.client import APIError, Client
 
 
 class Simulator:
-    def __init__(self, client, role, state_path, loss_slot=None):
-        self.api, self.role, self.path, self.loss_slot = client, role, Path(state_path), loss_slot
-        self.state = json.loads(self.path.read_text()) if self.path.exists() else dict(session=None, seq=0, pending=None, lost_once=False)
+    def __init__(self, client, role, state_path):
+        self.api, self.role, self.path = client, role, Path(state_path)
+        self.state = json.loads(self.path.read_text()) if self.path.exists() else dict(session=None, seq=0, pending=None)
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -35,7 +35,7 @@ class Simulator:
     def report(self, kind, **fields):
         pending = dict(event_id=uuid.uuid4().hex, session=self.state['session'], kind=kind, **fields)
         self.state['pending'] = pending
-        self.save()  # ACK loss must never regenerate the event ID.
+        self.save()  # a lost ACK must never regenerate the event ID.
         self.flush()
 
     def flush(self):
@@ -80,10 +80,6 @@ class Simulator:
             if u['state'] == 'handoff':
                 self.api.call('/robots/me/reserve', fields)
                 self.zone(j['id'], lambda token: self.report('collect', zone_token=token, **fields))
-            elif u['slot'] == self.loss_slot and not self.state['lost_once']:
-                self.state['lost_once'] = True
-                self.save()
-                self.report('loss', **fields)
             else:
                 self.report('stack', stable_confirmed=True, **fields)
 
@@ -95,21 +91,12 @@ def main():
     p.add_argument('--data-dir', default=str(Path(__file__).parent/'data'))
     p.add_argument('--interval', type=float, default=1)
     p.add_argument('--seed-stock', action='store_true', help='모의 공급 재고가 미설정일 때만 빨강3/파랑3/초록2 초기화')
-    p.add_argument('--loss-slot', type=int, choices=range(9), help='해당 목표 위치의 첫 운반에 낙하 1회(테스트 도구 전용)')
-    p.add_argument('--restock', help='공급 측 모의 재고 추가 예: green=1. 실행 후 종료')
     args = p.parse_args()
     if args.interval < .1:
         p.error('interval must be >= 0.1 seconds')
     data = Path(args.data_dir)
     keys = json.loads((data/'credentials.json').read_text())
-    sim = Simulator(Client(args.url, keys[args.role]), args.role, data/(args.role+'-simulator.json'), args.loss_slot)
-    if args.restock:
-        if args.role != 'supplier' or not sim.state['session']:
-            p.error('공급 시뮬레이터를 먼저 실행하세요.')
-        c, qty = args.restock.split('=')
-        sim.report('restock', color=c, quantity=int(qty))
-        print('보충 보고 완료. 자동 재개하지 않습니다.')
-        return
+    sim = Simulator(Client(args.url, keys[args.role]), args.role, data/(args.role+'-simulator.json'))
     sim.connect()
     if args.role == 'supplier':
         snap = sim.api.call('/state')

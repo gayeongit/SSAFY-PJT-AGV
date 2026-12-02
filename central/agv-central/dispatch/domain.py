@@ -11,7 +11,7 @@ COLORS = ('red', 'blue', 'green')
 ROLE_NAMES = dict(supplier='공급 AGV', collector='수거·적재 AGV')
 HANDOFF_CAPACITY = 1   # 12/01: blocks allowed to wait in the handoff square at once
 NAMES = dict(red='빨강', blue='파랑', green='초록')
-ACTIVE = ('running', 'paused', 'waiting_stock')
+ACTIVE = ('running', 'paused')   # 12/02: 낙하·보충 대기(waiting_stock) 없음
 
 
 class Conflict(Exception):
@@ -77,9 +77,6 @@ class Store:
             CREATE TABLE IF NOT EXISTS events (
               event_id TEXT PRIMARY KEY, actor TEXT NOT NULL, fingerprint TEXT NOT NULL,
               job_id TEXT, kind TEXT NOT NULL, created REAL NOT NULL);
-            CREATE TABLE IF NOT EXISTS replenishments (
-              id TEXT PRIMARY KEY, job_id TEXT NOT NULL, slot INTEGER NOT NULL, attempt INTEGER NOT NULL,
-              color TEXT NOT NULL, status TEXT NOT NULL, UNIQUE(job_id,slot,attempt));
             CREATE TABLE IF NOT EXISTS zone (
               id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT, token TEXT,
               job_id TEXT, state TEXT NOT NULL DEFAULT 'free', review INTEGER NOT NULL DEFAULT 0);
@@ -178,10 +175,10 @@ class Store:
             require(body.get('session') == r['session'] == meta['session'], '재고 보고 세션 오류', 'session')
             require(type(body.get('seq')) is int and body['seq'] > meta['seq'], '오래된 재고 보고입니다.', 'sequence')
             # Full snapshots cannot overwrite stock already changed by central confirmed events.
-            in_use = db.execute("SELECT 1 FROM jobs WHERE status IN ('running','paused','waiting_stock')").fetchone()
+            in_use = db.execute("SELECT 1 FROM jobs WHERE status IN ('running','paused')").fetchone()
             unchanged = counts == {r['color']: r['quantity'] for r in db.execute('SELECT * FROM source_stock')}
             require(not in_use or unchanged or (r["mode"]=="hardware" and body.get("events_drained") is True),
-                    '진행/정지된 작업이 있어 전체 재고 덮어쓰기를 막았습니다. 보충 이벤트를 사용하세요.', 'stock_in_use')
+                    '진행/정지된 작업이 있어 전체 재고 덮어쓰기를 막았습니다. 작업을 끝내거나 종료한 뒤 다시 저장하세요.', 'stock_in_use')
             for c in COLORS:
                 db.execute('UPDATE source_stock SET quantity=? WHERE color=?', (counts[c], c))
             db.execute('UPDATE stock_meta SET initialized=1,needs_check=?,last_seen=?,seq=? WHERE id=1',
@@ -192,7 +189,7 @@ class Store:
         destination = body.get('destination')
         require(isinstance(destination, str) and 1 <= len(destination.strip()) <= 80, '목적지 ID 오류', status=422)
         with self.tx() as db:
-            require(not db.execute("SELECT 1 FROM jobs WHERE status IN ('running','paused','waiting_stock')").fetchone(), '작업 중 목적지를 바꿀 수 없습니다.')
+            require(not db.execute("SELECT 1 FROM jobs WHERE status IN ('running','paused')").fetchone(), '작업 중 목적지를 바꿀 수 없습니다.')
             db.execute('UPDATE supplier_config SET destination=? WHERE id=1', (destination.strip(),))
         return {'ok': True}
 
@@ -256,9 +253,7 @@ class Store:
         j['units'] = [dict(r) for r in db.execute('SELECT * FROM units WHERE job_id=? ORDER BY slot', (jid,))]
         j['placed'] = sum(u['state'] == 'placed' for u in j['units'])
         j['supplied'] = db.execute("SELECT COUNT(*) FROM events WHERE job_id=? AND kind='drop'", (jid,)).fetchone()[0]
-        j['losses'] = db.execute("SELECT COUNT(*) FROM events WHERE job_id=? AND kind='loss'", (jid,)).fetchone()[0]
         j['stage'] = min((u['layer'] for u in j['units'] if u['state'] not in ('placed', 'cancelled')), default=None)
-        j['replenishments'] = [dict(r) for r in db.execute('SELECT * FROM replenishments WHERE job_id=?', (jid,))]
         return j
 
     def snapshot(self):
@@ -279,7 +274,7 @@ class Store:
                         destination=db.execute('SELECT destination FROM supplier_config').fetchone()[0])
 
     def _current(self, db):
-        row = (db.execute("SELECT id FROM jobs WHERE deleted=0 AND status IN ('running','paused','waiting_stock') ORDER BY created DESC LIMIT 1").fetchone()
+        row = (db.execute("SELECT id FROM jobs WHERE deleted=0 AND status IN ('running','paused') ORDER BY created DESC LIMIT 1").fetchone()
                or db.execute('SELECT id FROM jobs ORDER BY created DESC LIMIT 1').fetchone())
         return self._job(db, row['id']) if row else None
 
@@ -292,7 +287,7 @@ class Store:
         """What stops the next operator start/resume right now (empty while a job runs)."""
         if db.execute("SELECT 1 FROM jobs WHERE status='running'").fetchone():
             return []
-        held = db.execute("SELECT id FROM jobs WHERE status IN ('paused','waiting_stock') ORDER BY created LIMIT 1").fetchone()
+        held = db.execute("SELECT id FROM jobs WHERE status='paused' ORDER BY created LIMIT 1").fetchone()
         return self._blockers(db, held['id'] if held else None)
 
     def _blockers(self, db, jid=None):
@@ -326,7 +321,7 @@ class Store:
             add('stock_unknown', '공급 재고 확인 필요', '젯봇 화면의 칸별 재고 확인(확인 필요 표시 해제)')
         elif not all(stock['counts'][c] >= stock['allocated'][c] for c in COLORS):
             add('stock_shortage', '할당된 공급 재고 부족', '젯봇 화면에서 재고 보충 또는 요청 수정')
-        other = db.execute("SELECT id FROM jobs WHERE status IN ('running','paused','waiting_stock') AND id<>?", (jid or '',)).fetchone()
+        other = db.execute("SELECT id FROM jobs WHERE status IN ('running','paused') AND id<>?", (jid or '',)).fetchone()
         if other:
             add('busy', '다른 작업이 진행/정지 중 ('+other['id'][:8]+')', '그 작업을 끝까지 진행하거나 종료')
         carry = db.execute("SELECT job_id FROM units WHERE job_id<>? AND state IN ('supplier_carry','collector_carry')", (jid or '',)).fetchone()
@@ -344,37 +339,22 @@ class Store:
             require(type(body.get('version')) is int and body['version'] == j['version'], '작업 상태가 바뀌었습니다. 새로 확인하세요.', 'version')
             if action == 'delete':
                 db.execute("UPDATE units SET state='cancelled' WHERE job_id=? AND state='demand'", (jid,))
-                db.execute("UPDATE replenishments SET status='cancelled' WHERE job_id=? AND status IN ('waiting','allocated')", (jid,))
                 db.execute("UPDATE jobs SET status='ended',deleted=1,reason='작업 삭제 · 장비 정리 대기',version=version+1 WHERE id=?", (jid,))
                 return self._job(db, jid)
             require(not j['deleted'], '삭제된 작업입니다.')
-            if action == 'ack':
-                require(j['status'] in ('paused', 'waiting_stock'), '확인할 실패 알림이 없습니다.')
-                db.execute('UPDATE jobs SET acknowledged=1,version=version+1 WHERE id=?', (jid,))
-                return self._job(db, jid)
             if action == 'resume':
-                require(j['status'] in ('paused', 'waiting_stock'), '현재 상태에서는 재개할 수 없습니다.')
-                require(body.get('scene_confirmed') is True, '실제 구조·수량·낙하물 제거를 확인하세요.', 'scene')
-                if j['losses']:
-                    require(j['acknowledged'], '실패 알림을 먼저 확인하세요.', 'ack')
+                # 12/02: 낙하·보충 복구 없음 -> 현장 확인 체크·알림 확인 없이, 막는 것이 없으면 재개
+                require(j['status'] == 'paused', '현재 상태에서는 재개할 수 없습니다.')
                 self._prepared(db, jid)
                 require(j['destination'] == db.execute('SELECT destination FROM supplier_config').fetchone()[0],
                         '공급 측 목적지가 변경됐습니다. 요청을 다시 확인하세요.', 'destination')
-                stock = self._stock(db)
-                missing = [u for u in j['units'] if u['state'] == 'needs_replacement']
-                short = {c: max(0, sum(u['color'] == c for u in missing)-stock['available'][c]) for c in COLORS}
-                require(not any(short.values()), '보충 재고가 부족합니다.', 'replacement_shortage', short)
-                for u in missing:
-                    db.execute("UPDATE units SET state='demand',attempt=attempt+1,reserved_by=NULL WHERE job_id=? AND slot=?", (jid, u['slot']))
-                    db.execute("UPDATE replenishments SET status='allocated' WHERE job_id=? AND slot=? AND attempt=?", (jid, u['slot'], u['attempt']))
-                db.execute("UPDATE jobs SET status='running',reason='',acknowledged=0,version=version+1 WHERE id=?", (jid,))
+                db.execute("UPDATE jobs SET status='running',reason='',version=version+1 WHERE id=?", (jid,))
             elif action == 'pause':
                 require(j['status'] == 'running', '진행 중인 작업이 아닙니다.')
                 db.execute("UPDATE jobs SET status='paused',reason='운영자 정지',version=version+1 WHERE id=?", (jid,))
             elif action == 'end':
                 require(j['status'] in ACTIVE, '종료할 수 없는 작업입니다.')
                 db.execute("UPDATE units SET state='cancelled' WHERE job_id=? AND state='demand'", (jid,))
-                db.execute("UPDATE replenishments SET status='cancelled' WHERE job_id=? AND status IN ('waiting','allocated')", (jid,))
                 # 12/01: ended jobs also go through the supplier cleanup (empty-hand check, unentered grant
                 # release) so their records stop blocking the next request.
                 db.execute("UPDATE jobs SET status='ended',deleted=1,reason='운영자 종료 · 장비 정리 대기',version=version+1 WHERE id=?", (jid,))
@@ -520,9 +500,9 @@ class Store:
     def report(self, actor, body):
         event_id, kind = body.get('event_id'), body.get('kind')
         require(isinstance(event_id, str) and 8 <= len(event_id) <= 128, '이벤트 ID 오류', status=422)
-        expected = {'pick': 'supplier', 'drop': 'supplier', 'collect': 'collector', 'stack': 'collector',
-                    'loss': None, 'restock': 'supplier'}
-        require(kind in expected and (expected[kind] is None or actor == expected[kind]), '역할에 허용되지 않은 이벤트입니다.', status=403)
+        # 12/02: 낙하(loss)·보충(restock) 보고 없음 (복구 기능 미지원)
+        expected = {'pick': 'supplier', 'drop': 'supplier', 'collect': 'collector', 'stack': 'collector'}
+        require(kind in expected and actor == expected[kind], '역할에 허용되지 않은 이벤트입니다.', status=403)
         payload = json.dumps(body, sort_keys=True)
         with self.tx() as db:
             old = db.execute('SELECT * FROM events WHERE event_id=?', (event_id,)).fetchone()
@@ -531,86 +511,61 @@ class Store:
                 return {'ok': True, 'duplicate': True}
             r = self._robot(db, actor)
             require(body.get('session') == r['session'], '이벤트 세션 오류', 'session')
-            if kind == 'restock':
-                c, qty = body.get('color'), body.get('quantity')
-                require(c in COLORS and type(qty) is int and 1 <= qty <= 9999, '보충 수량 오류', status=422)
-                db.execute('UPDATE source_stock SET quantity=quantity+? WHERE color=?', (qty, c))
-                db.execute('UPDATE stock_meta SET last_seen=? WHERE id=1', (self.clock(),))
-                jid = None
-            else:
-                jid = body.get('job_id')
-                j = self._job(db, jid)
-                slot, attempt = body.get('slot'), body.get('attempt')
-                require(type(slot) is int and type(attempt) is int, '물건 위치·시도 번호가 필요합니다.', status=422)
-                u = next((u for u in j['units'] if u['slot'] == slot), None)
-                require(u is not None and u['attempt'] == attempt, '현재 물건 시도와 다른 결과입니다.', 'attempt')
-                cycle=db.execute('SELECT * FROM supply_cycles WHERE id=?',(body.get('cycle_id'),)).fetchone()
-                physical=bool(cycle and actor=='supplier' and cycle['job_id']==jid and cycle['session']==r['session'] and
-                              any(x['slot']==slot and x['attempt']==attempt for x in json.loads(cycle['units'])))
-                if kind == 'drop' and physical:
-                    # 12/01: the block is physically in the square (durable JetBot record of a registered
-                    # cycle). Accept it even if the grant was reset while the bridge was down, and record
-                    # the supplier as the one inside so its exit/handoff closes the zone normally.
-                    z = db.execute('SELECT * FROM zone').fetchone()
-                    require(z['owner'] in (None, actor), '다른 로봇이 인계 구역을 사용 중입니다.', 'zone_busy')
-                    require(isinstance(body.get('zone_token'), str) and body['zone_token'], '구역 사용권이 필요합니다.', 'zone_token')
-                    db.execute("UPDATE zone SET owner=?,job_id=?,token=?,state='occupied' WHERE id=1", (actor, jid, body['zone_token']))
-                elif kind in ('drop', 'collect'):
-                    z = db.execute('SELECT * FROM zone').fetchone()
-                    require(z['owner'] == actor and z['job_id'] == jid and z['token'] == body.get('zone_token') and
-                            z['state'] == 'occupied' and not z['review'],
-                            '인계 구역 진입 확인이 필요합니다.', 'zone_token')
-                before, after = {'pick': ('demand','supplier_carry'), 'drop': ('supplier_carry','handoff'),
-                                 'collect': ('handoff','collector_carry'), 'stack': ('collector_carry','placed')}.get(kind, (None,None))
-                if kind=='pick' and physical and j['status']=='ended' and u['state']=='cancelled':
-                    # A confirmed physical result may arrive after cancellation; keep
-                    # the real load and debit, without restarting the ended request.
-                    before='cancelled'
-                if kind == 'pick':
-                    require((j['status']=='running' and u['layer']==j['stage']) or physical,
-                            '현재 적재 단계의 물건만 집을 수 있습니다.', 'stage')
-                    require(physical or (r['ready'] and self._fresh(r['last_seen'])), '장비 준비 확인이 필요합니다.')
-                    if r['mode']=='hardware':
-                        require(physical,'실물 공급 실행 주기 확인이 필요합니다.')
-                    require(not db.execute("SELECT 1 FROM units WHERE state='supplier_carry'").fetchone(), '이미 공급 운반 중입니다.')
-                    stock = db.execute('SELECT quantity FROM source_stock WHERE color=?', (u['color'],)).fetchone()[0]
-                    require(stock > 0, '실제 공급 재고가 부족합니다.', 'stock_shortage')
-                    require(u['state'] == before, '물건 상태가 맞지 않습니다.', 'unit_state')
-                    db.execute('UPDATE source_stock SET quantity=quantity-1 WHERE color=?', (u['color'],))
-                elif kind == 'collect':
-                    require(j['status'] == 'running' and u['reserved_by'] == actor and u['layer'] == j['stage'], '수거 예약·현재 단계 확인이 필요합니다.')
-                    require(not db.execute("SELECT 1 FROM units WHERE state='collector_carry'").fetchone(), '이미 적재 운반 중입니다.')
-                elif kind == 'stack':
-                    require(body.get('stable_confirmed') is True, '안정적 적재 성공 확인이 필요합니다.')
-                    if u['layer']:
-                        lower = db.execute('SELECT state FROM units WHERE job_id=? AND slot=?', (jid, slot-3)).fetchone()
-                        require(lower and lower['state'] == 'placed', '아래 받침 블록이 확인되지 않았습니다.', 'support')
-                if kind == 'loss':
-                    allowed = ('supplier_carry',) if actor == 'supplier' else ('collector_carry', 'placed')
-                    require(u['state'] in allowed, '확정 손실을 기록할 물건 상태가 아닙니다.')
-                    # Collapse cannot be represented as a single-block loss while blocks remain above it.
-                    require(not any(x['slot'] % 3 == slot % 3 and x['layer'] > u['layer'] and
-                                    x['state'] == 'placed' for x in j['units']),
-                            '위층 손실을 먼저 확인한 뒤 아래층 손실을 보고하세요.', 'collapse_review')
-                    db.execute("UPDATE units SET state='needs_replacement',reserved_by=NULL WHERE job_id=? AND slot=?", (jid, slot))
-                    db.execute('INSERT INTO replenishments(id,job_id,slot,attempt,color,status) VALUES(?,?,?,?,?,?)',
-                               (uuid.uuid4().hex, jid, slot, attempt, u['color'], 'waiting'))
-                    stock = self._stock(db)
-                    missing = db.execute("SELECT color FROM units WHERE job_id=? AND state='needs_replacement'", (jid,)).fetchall()
-                    short = any(sum(x['color'] == c for x in missing) > stock['available'][c] for c in COLORS)
-                    if j['status'] != 'ended':
-                        db.execute('UPDATE jobs SET status=?,reason=?,acknowledged=0 WHERE id=?',
-                                   ('waiting_stock' if short else 'paused', '낙하 손실 · 재사용 불가 · 실제 상태 확인 필요', jid))
-                else:
-                    require(u['state'] == before, '물건 상태가 맞지 않습니다.', 'unit_state')
-                    db.execute('UPDATE units SET state=?,reserved_by=NULL WHERE job_id=? AND slot=?', (after, jid, slot))
-                    if kind=='drop':
-                        db.execute('UPDATE units SET available_at=? WHERE job_id=? AND slot=?',(self.clock()+3,jid,slot))
-                    if kind == 'stack':
-                        db.execute("UPDATE replenishments SET status='completed' WHERE job_id=? AND slot=? AND status='allocated'", (jid, slot))
-                        remaining = db.execute("SELECT 1 FROM units WHERE job_id=? AND state<>'placed'", (jid,)).fetchone()
-                        if not remaining and j['status'] != 'ended':
-                            db.execute("UPDATE jobs SET status='completed',deleted=1,reason='작업 완료 · 자동 정리 대기' WHERE id=?", (jid,))
-                db.execute('UPDATE jobs SET version=version+1 WHERE id=?', (jid,))
+            jid = body.get('job_id')
+            j = self._job(db, jid)
+            slot, attempt = body.get('slot'), body.get('attempt')
+            require(type(slot) is int and type(attempt) is int, '물건 위치·시도 번호가 필요합니다.', status=422)
+            u = next((u for u in j['units'] if u['slot'] == slot), None)
+            require(u is not None and u['attempt'] == attempt, '현재 물건 시도와 다른 결과입니다.', 'attempt')
+            cycle=db.execute('SELECT * FROM supply_cycles WHERE id=?',(body.get('cycle_id'),)).fetchone()
+            physical=bool(cycle and actor=='supplier' and cycle['job_id']==jid and cycle['session']==r['session'] and
+                          any(x['slot']==slot and x['attempt']==attempt for x in json.loads(cycle['units'])))
+            if kind == 'drop' and physical:
+                # 12/01: the block is physically in the square (durable JetBot record of a registered
+                # cycle). Accept it even if the grant was reset while the bridge was down, and record
+                # the supplier as the one inside so its exit/handoff closes the zone normally.
+                z = db.execute('SELECT * FROM zone').fetchone()
+                require(z['owner'] in (None, actor), '다른 로봇이 인계 구역을 사용 중입니다.', 'zone_busy')
+                require(isinstance(body.get('zone_token'), str) and body['zone_token'], '구역 사용권이 필요합니다.', 'zone_token')
+                db.execute("UPDATE zone SET owner=?,job_id=?,token=?,state='occupied' WHERE id=1", (actor, jid, body['zone_token']))
+            elif kind in ('drop', 'collect'):
+                z = db.execute('SELECT * FROM zone').fetchone()
+                require(z['owner'] == actor and z['job_id'] == jid and z['token'] == body.get('zone_token') and
+                        z['state'] == 'occupied' and not z['review'],
+                        '인계 구역 진입 확인이 필요합니다.', 'zone_token')
+            before, after = {'pick': ('demand','supplier_carry'), 'drop': ('supplier_carry','handoff'),
+                             'collect': ('handoff','collector_carry'), 'stack': ('collector_carry','placed')}[kind]
+            if kind=='pick' and physical and j['status']=='ended' and u['state']=='cancelled':
+                # A confirmed physical result may arrive after cancellation; keep
+                # the real load and debit, without restarting the ended request.
+                before='cancelled'
+            if kind == 'pick':
+                require((j['status']=='running' and u['layer']==j['stage']) or physical,
+                        '현재 적재 단계의 물건만 집을 수 있습니다.', 'stage')
+                require(physical or (r['ready'] and self._fresh(r['last_seen'])), '장비 준비 확인이 필요합니다.')
+                if r['mode']=='hardware':
+                    require(physical,'실물 공급 실행 주기 확인이 필요합니다.')
+                require(not db.execute("SELECT 1 FROM units WHERE state='supplier_carry'").fetchone(), '이미 공급 운반 중입니다.')
+                stock = db.execute('SELECT quantity FROM source_stock WHERE color=?', (u['color'],)).fetchone()[0]
+                require(stock > 0, '실제 공급 재고가 부족합니다.', 'stock_shortage')
+                require(u['state'] == before, '물건 상태가 맞지 않습니다.', 'unit_state')
+                db.execute('UPDATE source_stock SET quantity=quantity-1 WHERE color=?', (u['color'],))
+            elif kind == 'collect':
+                require(j['status'] == 'running' and u['reserved_by'] == actor and u['layer'] == j['stage'], '수거 예약·현재 단계 확인이 필요합니다.')
+                require(not db.execute("SELECT 1 FROM units WHERE state='collector_carry'").fetchone(), '이미 적재 운반 중입니다.')
+            elif kind == 'stack':
+                require(body.get('stable_confirmed') is True, '안정적 적재 성공 확인이 필요합니다.')
+                if u['layer']:
+                    lower = db.execute('SELECT state FROM units WHERE job_id=? AND slot=?', (jid, slot-3)).fetchone()
+                    require(lower and lower['state'] == 'placed', '아래 받침 블록이 확인되지 않았습니다.', 'support')
+            require(u['state'] == before, '물건 상태가 맞지 않습니다.', 'unit_state')
+            db.execute('UPDATE units SET state=?,reserved_by=NULL WHERE job_id=? AND slot=?', (after, jid, slot))
+            if kind=='drop':
+                db.execute('UPDATE units SET available_at=? WHERE job_id=? AND slot=?',(self.clock()+3,jid,slot))
+            if kind == 'stack':
+                remaining = db.execute("SELECT 1 FROM units WHERE job_id=? AND state<>'placed'", (jid,)).fetchone()
+                if not remaining and j['status'] != 'ended':
+                    db.execute("UPDATE jobs SET status='completed',deleted=1,reason='작업 완료 · 자동 정리 대기' WHERE id=?", (jid,))
+            db.execute('UPDATE jobs SET version=version+1 WHERE id=?', (jid,))
             db.execute('INSERT INTO events VALUES(?,?,?,?,?,?)', (event_id, actor, payload, jid, kind, self.clock()))
             return {'ok': True, 'duplicate': False}
