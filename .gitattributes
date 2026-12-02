@@ -1,0 +1,9 @@
+# 줄바꿈 통일: 저장소에는 LF로 저장 (젯슨·라즈베리파이는 리눅스)
+* text=auto eol=lf
+# 윈도우 배치 파일만 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+# 바이너리
+*.png binary
+*.jpg binary
+*.zip binary
