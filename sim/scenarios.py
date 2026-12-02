@@ -101,7 +101,7 @@ class Stack:
 
     def resume(self, jid):
         snap, j = self.job(jid)
-        r = self.central('/requests/{}/resume'.format(jid), {'version': j['version'], 'scene_confirmed': True})
+        r = self.central('/requests/{}/resume'.format(jid), {'version': j['version']})
         return r.get('message') or ('재개됨' if r.get('status') == 'running' else r.get('status'))
 
 
