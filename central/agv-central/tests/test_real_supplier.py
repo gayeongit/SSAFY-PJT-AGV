@@ -198,7 +198,7 @@ def test_peer_stale_lets_current_pick_finish_then_waits(tmp_path):
     assert jet.starts==1                      # no new cycle while paused
     collector.tick()                          # collector back
     j=s.snapshot()['jobs'][0]
-    s.operator(j['id'],'resume',dict(version=j['version'],scene_confirmed=True))
+    s.operator(j['id'],'resume',dict(version=j['version']))
     collector.tick();collector.tick()
     assert s.snapshot()['jobs'][0]['status']=='completed'
 
@@ -240,7 +240,7 @@ def test_drop_saved_while_bridge_down_is_accepted_after_restart(tmp_path):
     assert snap['jobs'][0]['units'][0]['state']=='handoff'
     assert snap['zone']['owner'] is None and not snap['zone']['review']
     j=snap['jobs'][0]
-    s.operator(j['id'],'resume',dict(version=j['version'],scene_confirmed=True))
+    s.operator(j['id'],'resume',dict(version=j['version']))
     collector.tick();collector.tick()
     assert s.snapshot()['jobs'][0]['status']=='completed'
 

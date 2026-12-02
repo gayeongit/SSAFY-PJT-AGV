@@ -44,7 +44,7 @@ def test_lost_event_ack_keeps_same_id(tmp_path):
             return {'ok':True,'duplicate':True}
     api=API();sim=Simulator(api,'collector',tmp_path/'sim.json')
     sim.state['session']='session'
-    try:sim.report('loss',job_id='j',slot=0,attempt=1)
+    try:sim.report('stack',job_id='j',slot=0,attempt=1)
     except OSError:pass
     restarted=Simulator(api,'collector',tmp_path/'sim.json');restarted.flush()
     assert api.events[0]==api.events[1]

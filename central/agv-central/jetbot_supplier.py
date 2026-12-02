@@ -106,7 +106,7 @@ class SupplierBridge:
                 self.jet.call('/dispatch-start',cycle['body'])
                 return
             if own and local.get('busy'):
-                hard=(not job or job.get('deleted') or job['status'] not in ('running','paused','waiting_stock') or
+                hard=(not job or job.get('deleted') or job['status'] not in ('running','paused') or
                       (job['status']!='running' and str(job.get('reason','')).startswith('운영자')))
                 if hard:
                     self.stop_owned(local)
@@ -130,7 +130,7 @@ class SupplierBridge:
                         self.central.call('/robots/me/zone/simulation-handoff',dict(token=cycle['token'],arm_clear_confirmed=True))
                     self.state['cycle']=None;self.save()
                 elif local['phase'] in ('error','stopped','carrying_recovery'):
-                    if job and job['status'] in ('paused','waiting_stock'):
+                    if job and job['status']=='paused':
                         cycle['fault_sent']=True;self.save()
                     if job and job['status']=='running' and cycle.get('fault_sent'):
                         if local.get('carrying'):
