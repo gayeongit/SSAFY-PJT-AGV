@@ -186,13 +186,13 @@ class World:
         return x, y, th, (ox / n, oy / n)
 
     def place_robot(self, station, direction, pose='start'):
-        """pose='start': 사람이 칸 위에 올려 둔 자세(선 위, 칸 중심).
+        """pose='start': 사람이 출발 칸에 올려 둔 자세 (선 위, 칸을 지나가기 전: world.json start_back_mm 만큼 칸 중심 뒤).
         pose='arrival': 주행으로 그 칸에 도착해 선 자세 (world.json arrival_poses, 없으면 칸 중심 7cm 앞)."""
         with self.lock:
             x, y, th, _ = self.station_frame(station)
             if direction != 'clockwise':
                 th += math.pi
-            st = {}
+            st = {'back_mm': float(self.cfg.get('start_back_mm', 0))} if pose == 'start' else {}
             if pose == 'arrival':
                 st = (self.cfg.get('arrival_poses', {}).get(station, {}).get(direction)
                       or self.cfg.get('arrival_default', {'back_mm': 70}))
@@ -256,35 +256,60 @@ class World:
             new, per_station = [], {}
             d_ = getattr(self, 'direction', 'clockwise')
             stops = self.cfg.get('stop_poses', {}).get(d_, {})
+            fwd_axis = float(self.cfg['robot']['pan_axis_fwd_mm'])
             for (st, color), kind in zip(items, kinds):
                 if st not in self.stations:
                     continue
-                k = per_station.get(st, 0); per_station[st] = k + 1
-                n_here = sum(1 for s2, _ in items if s2 == st)
                 r = ranges[kind]
-                # 로봇이 이 칸에 집으러 멈추는 자세 -> 그 팬 축 옆(바깥쪽)에 놓는다
-                x0, y0, th, _ = self.station_frame(st)
+                # 실물처럼 칸 기준으로 놓는다: 칸 바깥 흰 바닥(칸 옆), 진행 방향 쪽.
+                # along = 칸 중심에서 진행 방향으로(mm), side = 주행선 중심에서 루프 바깥쪽으로(mm, 칸 끝 = 75)
+                x0, y0, th, radial = self.station_frame(st)
                 if d_ != 'clockwise':
                     th += math.pi
+                px_, py_ = -math.sin(th), math.cos(th)
+                if px_ * radial[0] + py_ * radial[1] < 0:
+                    px_, py_ = -px_, -py_
+                # 집으러 멈추는 자세의 팬 축 (basic 은 여기서 팔이 바로 닿는 곳만)
                 sp = stops.get(st, {'back_mm': 70})
                 back, right_ = float(sp.get('back_mm', 0)), float(sp.get('right_mm', 0))
-                rx = x0 - back * math.cos(th) + right_ * math.sin(th)
-                ry = y0 - back * math.sin(th) - right_ * math.cos(th)
                 h = th + math.radians(float(sp.get('yaw_deg', 0)))
-                ax_ = rx + float(self.cfg['robot']['pan_axis_fwd_mm']) * math.cos(h)
-                ay_ = ry + float(self.cfg['robot']['pan_axis_fwd_mm']) * math.sin(h)
-                outward = (-math.sin(h), math.cos(h)) if d_ == 'clockwise' else (math.sin(h), -math.cos(h))
-                dist = rnd.uniform(*r['dist_mm'])
-                bands = r['bearing_deg'] if isinstance(r['bearing_deg'][0], list) else [r['bearing_deg']]
-                bearing = rnd.uniform(*rnd.choice(bands))
-                # 같은 칸에 여러 개면 각도를 조금씩 벌림 (약 6cm 간격)
-                bearing += math.degrees((k - (n_here - 1) / 2.0) * float(self.cfg.get('cube_spacing_mm', 60)) / dist)
-                a_ = math.radians(bearing)
-                vx = math.cos(a_) * math.cos(h) + math.sin(a_) * outward[0]
-                vy = math.cos(a_) * math.sin(h) + math.sin(a_) * outward[1]
+                ax_ = x0 - back * math.cos(th) + right_ * math.sin(th) + fwd_axis * math.cos(h)
+                ay_ = y0 - back * math.sin(th) - right_ * math.cos(th) + fwd_axis * math.sin(h)
+                bands = r['side_mm'] if isinstance(r['side_mm'][0], list) else [r['side_mm']]
+                others = [c for c in new if c['station'] == st]
+                k = len(others); n_here = sum(1 for s2, _ in items if s2 == st)
+                lo, hi = r['along_mm']
+                if n_here > 1:   # 같은 칸 여러 개: 진행 방향으로 칸을 나눠 한 구간씩
+                    lo, hi = lo + (hi - lo) * k / n_here, lo + (hi - lo) * (k + 1) / n_here
+                best = None
+                for i_ in range(800):
+                    along = rnd.uniform(lo, hi)
+                    # 400번 안에 잡을 수 있는 곳이 없으면(코너 뒤 칸) 칸 끝에 조금 걸치는 곳까지 넓힌다
+                    use = bands if i_ < 400 or (best and best[0][1]) or 'fallback_side_mm' not in r else [r['fallback_side_mm']]
+                    side = rnd.uniform(*rnd.choice(use))
+                    cx_ = x0 + along * math.cos(th) + side * px_
+                    cy_ = y0 + along * math.sin(th) + side * py_
+                    gap = min([math.hypot(cx_ - o['x'], cy_ - o['y']) for o in others] or [999])
+                    ok_gap = gap >= float(self.cfg.get('cube_spacing_mm', 60))
+                    ok_direct = ok_appr = True; lat_ = 0.0
+                    if 'reach_mm' in r:
+                        vx, vy = cx_ - ax_, cy_ - ay_
+                        reach = math.hypot(vx, vy)
+                        bearing = math.degrees(math.atan2(vx * px_ + vy * py_, vx * math.cos(h) + vy * math.sin(h)))
+                        fwd_, lat_ = reach * math.cos(math.radians(bearing)), reach * math.sin(math.radians(bearing))
+                        # 바로 닿는 곳을 먼저 찾고, 없으면(코너 뒤 칸) 집기 코드가 전후진으로 다가가 닿는 곳
+                        ok_direct = r['reach_mm'][0] <= reach <= r['reach_mm'][1] and r['bearing_deg'][0] <= bearing <= r['bearing_deg'][1]
+                        ok_appr = ok_direct or (r['reach_mm'][1] < reach <= r.get('approach_reach_max', 0)
+                                                and lat_ < r.get('approach_lat_max', 0) and fwd_ > 30
+                                                and r['bearing_deg'][0] - 25 <= bearing <= r['bearing_deg'][1])
+                    score = (ok_gap, ok_appr, ok_direct, -lat_)   # 블록끼리 겹치지 않는 게 먼저, 다음은 잡히는 곳, 없으면 옆 거리가 가장 짧은 곳
+                    if best is None or score > best[0]:
+                        best = (score, cx_, cy_)
+                    if ok_gap and ok_direct:
+                        break
+                best = best[1:]
                 yaw = math.radians(rnd.uniform(*r['yaw_deg']) * rnd.choice((-1, 1)))
-                new.append(dict(color=color, x=ax_ + vx * dist, y=ay_ + vy * dist,
-                                yaw=h + yaw, station=st, state='floor', kind=kind))
+                new.append(dict(color=color, x=best[0], y=best[1], yaw=th + yaw, station=st, state='floor', kind=kind))
             self.cubes = keep + new
             if self.carried is not None and self.carried not in self.cubes:
                 self.carried = None
