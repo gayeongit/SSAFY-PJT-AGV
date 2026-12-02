@@ -119,6 +119,8 @@ function render() {
   $("save-config").disabled=blocked;
   if(document.activeElement!==$("place-slots")&&state.place_slots)$("place-slots").value=String(state.place_slots);
   $("place-slots").disabled=busy; $("reset-config").disabled=blocked;
+  if(document.activeElement!==$("place-align")&&typeof state.place_align==="boolean")$("place-align").checked=state.place_align;
+  $("place-align").disabled=busy;
   $("set-start-station").disabled=blocked; $("start-station").disabled=blocked;
   if(!startPositionEditing)$("start-station").value=state.current_station||"";
   $("start-position-note").textContent=state.current_station?((state.location_source==="manual"?"운영자 설정 위치 · ":"마지막 인식 위치 · ")+names[state.current_station]):"현재 위치 미설정";
@@ -243,6 +245,7 @@ $("reset-config").onclick=async()=>{
   if(await command("/api/configure",{stations})){editing=false;renderStations();render();}
 };
 $("place-slots").onchange=()=>command("/api/place-slots",{slots:Number($("place-slots").value)});
+$("place-align").onchange=()=>command("/api/place-align",{enabled:$("place-align").checked});
 $("resolve").onclick=()=>{
   if(confirm("실제 물건을 내려놓았으며 칸별 재고를 다시 확인하겠습니다."))command("/api/resolve-carrying",{});
 };

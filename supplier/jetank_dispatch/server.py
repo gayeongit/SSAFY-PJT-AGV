@@ -84,6 +84,7 @@ class App:
                               right=bool(self.border_profiles.get("counterclockwise"))),
             registered_directions=list(self.border_profiles))
         state["place_slots"]=self.place_slots()
+        state["place_align"]=self.place_align()
         state["dispatch_capabilities"]={"version":1,"single_delivery_candidates":True,"durable_events":True}
         state["dispatch_capabilities"]["continuation_ready"]=(
             ((state.get("mission") or {}).get("external") or {}).get("cycle_id") in self.controller.dispatch_completed_here)
@@ -99,6 +100,29 @@ class App:
             return int(config["pick"].get("place",{}).get("slots",4))
         except Exception:
             return 4
+
+    # 12/01: forward/back aiming before placing (pick.json pick.place.align.enabled), switchable on the UI
+    def place_align(self):
+        try:
+            config=json.loads((Path(__file__).resolve().parent/"config/pick.json").read_text(encoding="utf-8-sig"))
+            return bool(config["pick"].get("place",{}).get("align",{}).get("enabled",True))
+        except Exception:
+            return True
+
+    def set_place_align(self,enabled):
+        with self.controller.lock:
+            if self.controller.worker and self.controller.worker.is_alive():
+                raise ValueError("작업 중에는 놓을 때 전후진 보정 설정을 바꿀 수 없습니다")
+            if type(enabled) is not bool:
+                raise ValueError("전후진 보정 사용 여부는 참/거짓입니다")
+            path=Path(__file__).resolve().parent/"config/pick.json"
+            config=json.loads(path.read_text(encoding="utf-8-sig"))
+            config["pick"].setdefault("place",{}).setdefault("align",{})["enabled"]=enabled
+            path.write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding="utf-8")
+            ns=getattr(self.controller.robot,"ns",None)
+            if ns:
+                ns["PICK"].setdefault("place",{}).setdefault("align",{})["enabled"]=enabled
+            self.controller._note("놓을 때 전후진 보정을 {}".format("켰습니다" if enabled else "껐습니다"))
 
     def set_place_slots(self,slots):
         with self.controller.lock:
@@ -430,6 +454,8 @@ class Handler(BaseHTTPRequestHandler):
                 app.controller.resume_carrying()
             elif path == "/api/place-slots":
                 app.set_place_slots(body.get("slots"))
+            elif path == "/api/place-align":
+                app.set_place_align(body.get("enabled"))
             elif path == "/api/test-pick-current":
                 app.controller.test_pick_current(body["color"])
             elif path == "/api/camera-connect":

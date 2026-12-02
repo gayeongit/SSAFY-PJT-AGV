@@ -72,3 +72,5 @@
 .border-registration-controls{align-items:center}.border-presence{display:flex;flex-wrap:wrap;gap:8px}.border-presence .badge{white-space:nowrap}
 #alert-text{white-space:pre-line}
 
+
+#mission-form label.align-choice{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;text-align:left;gap:.45rem;margin-top:.6rem;flex-wrap:wrap}#mission-form #place-align{width:auto;height:auto;margin:0;flex:none}#mission-form .align-choice .hint{margin:0;flex-basis:100%;padding-left:1.6rem}
