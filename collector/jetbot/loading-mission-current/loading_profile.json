@@ -1,0 +1,433 @@
+{
+  "schema": 1,
+  "station": "fixed-55mm-road-1cm-loading-floor",
+  "high": [
+    598,
+    344
+  ],
+  "warehouse_pan": 970,
+  "warehouse_tilt": 621,
+  "warehouse_near_tilts": [639, 643],
+  "warehouse_near_min_radial_mm": 133,
+  "warehouse_use_metric_midface": true,
+  "zone1_lipless_layer2_reference": {
+    "zone": 1,
+    "layer": 2,
+    "profile": "fixed-pad-without-front-lip",
+    "approved": true,
+    "image": "fixtures/zone1-lipless-layer2-approved.jpg",
+    "pose_after_jaw_withdrawal_ticks": [69, 737, 433, 467, 622],
+    "pad_corners_px": [[289.0, 235.75], [365.0, 234.75], [375.0, 285.75], [289.0, 287.75]],
+    "front_pad_xy_mm": [-1.3921, 26.4046],
+    "optical_surface_mm": 56.134,
+    "physical_top_mm": 60.0,
+    "wall_yaw_deg": 5.53,
+    "right_adjustment_mm": 2.3,
+    "lower_layer_verified_unchanged": true
+  },
+  "zone1_lipless_layer3_reference": {
+    "zone": 1,
+    "layer": 3,
+    "profile": "fixed-pad-without-front-lip",
+    "color": "red",
+    "approved": true,
+    "image": "fixtures/zone1-lipless-layer3-approved.jpg",
+    "support_reference": "zone1_lipless_layer2_reference",
+    "pose_at_first_verified_release_ticks": [70, 740, 435, 409, 623],
+    "pose_after_jaw_withdrawal_ticks": [70, 676, 401, 469, 623],
+    "physical_top_mm": 90.0,
+    "lower_layers_motion_px": {"1": [-0.45, 0.10], "2": [-1.79, 0.64]},
+    "lower_layers_verified_unchanged": true
+  },
+  "zone2_lipless_layer1_reference": {
+    "zone": 2,
+    "layer": 1,
+    "profile": "fixed-pad-without-front-lip",
+    "color": "red",
+    "approved": true,
+    "image": "fixtures/zone2-lipless-layer1-approved.jpg",
+    "empty_floor_image": "fixtures/zone2-lipless-empty-floor.jpg",
+    "pose_at_release_ticks": [33, 887, 564, 401, 620],
+    "pose_after_jaw_withdrawal_ticks": [32, 778, 478, 469, 620],
+    "support_landmarks_px": [[283,236],[386,235],[377,313],[285,314],[286,193],[369,193]],
+    "support_front_pad_xy_mm": [3.4, 31.9],
+    "wall_yaw_deg": -3.1,
+    "rear_wall_clearance_mm": 11.7,
+    "physical_top_mm": 30.0
+  },
+  "zone2_lipless_layer2_reference": {
+    "zone": 2,
+    "layer": 2,
+    "profile": "fixed-pad-without-front-lip",
+    "color": "red",
+    "approved": true,
+    "physical_top_mm": 60.0,
+    "image": "fixtures/zone2-lipless-layer2-observed.jpg",
+    "support_reference": "zone2_lipless_layer1_reference",
+    "refined_target_not_yet_physical": true,
+    "reference_purpose": "Baseline offset specified by operator. Image shows the as-placed position before the 2 mm correction.",
+    "pose_at_release_ticks": [
+      32,
+      854,
+      541,
+      409,
+      619
+    ],
+    "pose_after_jaw_withdrawal_ticks": [
+      32,
+      754,
+      471,
+      469,
+      619
+    ],
+    "wall_landmarks_px": [
+      [
+        286,
+        13
+      ],
+      [
+        376,
+        15
+      ],
+      [
+        287,
+        96
+      ],
+      [
+        371.7,
+        98.3
+      ],
+      [
+        287.8,
+        172.5
+      ],
+      [
+        365.9,
+        175.0
+      ],
+      [
+        288.5,
+        236.8
+      ],
+      [
+        362.2,
+        240.3
+      ]
+    ],
+    "layer1_landmarks_px": [
+      [
+        279.5,
+        244.5
+      ],
+      [
+        382,
+        246
+      ],
+      [
+        373,
+        316
+      ],
+      [
+        282,
+        317
+      ],
+      [
+        283,
+        197
+      ],
+      [
+        365,
+        197
+      ]
+    ],
+    "layer2_landmarks_px": [
+      [
+        275,
+        146
+      ],
+      [
+        397,
+        148
+      ],
+      [
+        387,
+        248
+      ],
+      [
+        278,
+        247
+      ],
+      [
+        286,
+        113
+      ],
+      [
+        378,
+        115
+      ]
+    ],
+    "image_registration_px": [
+      0.5,
+      -0.5
+    ],
+    "as_placed_center_pad_xy_mm": [
+      2.02,
+      16.755
+    ],
+    "target_center_pad_xy_mm": [
+      2.02,
+      14.755
+    ],
+    "toward_rear_wall_mm": 2.0,
+    "as_placed_rear_wall_clearance_mm_estimate": 15.13,
+    "lower_layer_verified_unchanged": true
+  },
+  "zone2_lipless_layer3_reference": {
+    "zone": 2,
+    "layer": 3,
+    "profile": "fixed-pad-without-front-lip",
+    "color": "red",
+    "approved": true,
+    "image": "fixtures/zone2-lipless-layer3-approved.jpg",
+    "support_reference": "zone2_lipless_layer2_reference",
+    "support_state": "as-placed-before-layer2-depth-correction",
+    "pose_at_first_verified_release_ticks": [33, 755, 466, 409, 601],
+    "pose_after_jaw_withdrawal_ticks": [33, 692, 433, 469, 601],
+    "center_offset_from_support_mm": [0.37, -0.23],
+    "yaw_relative_to_support_deg": -1.32,
+    "rear_wall_clearance_mm_estimate": 14.53,
+    "physical_top_mm": 90.0,
+    "lower_layers_motion_px": {"1": [0.084, -0.007], "2": [0.135, -0.036]},
+    "lower_layers_verified_unchanged": true
+  },
+  "zone3_lipless_layer1_reference": {
+    "zone": 3,
+    "layer": 1,
+    "profile": "fixed-pad-without-front-lip",
+    "color": "red",
+    "approved": true,
+    "image": "fixtures/zone3-lipless-layer1-approved.jpg",
+    "pose_at_first_verified_release_ticks": [37, 885, 556, 410, 618],
+    "pose_after_jaw_withdrawal_ticks": [36, 774, 473, 468, 619],
+    "wall_landmarks_px": [[286,11],[376,13],[286,94],[372,96],[285,170],[366,172],[288,234],[361,237]],
+    "support_landmarks_px": [[273,252],[384,256],[373,335],[276,332],[286,203],[375,206]],
+    "support_top_center_pad_xy_mm": [1.206,21.957],
+    "wall_yaw_deg_estimate": 1.07,
+    "rear_wall_clearance_mm_estimate": 21.74,
+    "physical_top_mm": 30.0,
+    "verified_after_gripper_withdrawal": true
+  },
+  "zone3_lipless_layer2_reference": {
+    "zone": 3,
+    "layer": 2,
+    "profile": "fixed-pad-without-front-lip",
+    "color": "red",
+    "approved": true,
+    "image": "fixtures/zone3-lipless-layer2-approved.jpg",
+    "support_reference": "zone3_lipless_layer1_reference",
+    "pose_at_first_verified_release_ticks": [35, 836, 519, 409, 619],
+    "pose_after_jaw_withdrawal_ticks": [35, 746, 458, 469, 619],
+    "wall_landmarks_px": [[294,13],[384,15],[293,95],[379,97],[292,170],[373,173],[295,233],[368,238]],
+    "layer1_landmarks_px": [[283,253],[393,256],[380,335],[286,332],[296,204],[385,206]],
+    "layer2_landmarks_px": [[271,148],[397,152],[391,257],[275,252],[286,114],[381,117]],
+    "support_top_center_pad_xy_mm": [0.142,20.352],
+    "cube_base_center_pad_xy_mm": [0.617,22.316],
+    "front_offset_from_lower_mm_estimate": 0.46,
+    "wall_yaw_deg_estimate": -1.46,
+    "rear_wall_clearance_mm_estimate": 20.01,
+    "physical_top_mm": 60.0,
+    "lower_layers_verified_unchanged": true
+  },
+  "zone3_lipless_layer3_reference": {
+    "zone": 3, "layer": 3, "profile": "fixed-pad-without-front-lip", "color": "red",
+    "approved": true, "image": "fixtures/zone3-lipless-layer3-approved.jpg",
+    "support_reference": "zone3_lipless_layer2_reference",
+    "pose_at_first_verified_release_ticks": [36,753,461,409,619],
+    "pose_after_jaw_withdrawal_ticks": [36,689,430,467,619],
+    "center_offset_from_support_mm": [0.194,1.050],
+    "yaw_relative_to_support_deg": -1.02,
+    "rear_wall_clearance_mm_estimate": 18.61, "physical_top_mm": 90.0,
+    "lower_layers_motion_px": {"1":[-0.039,0.472],"2":[-0.965,0.319]},
+    "lower_layers_verified_unchanged": true
+  },
+  "cube_transfer_targets": {
+    "1:1": {"image":"fixtures/zone1-lipless-layer1-approved.jpg", "release":[59,892,554,623], "face":[289,245,374,319], "guide_x":347, "source":"new-zone1-withdraw-1796552011377.jsonl"},
+    "1:2": {"ref":"zone1_lipless_layer2_reference", "release":[69,797,471,622], "face":[284,157,387,239], "guide_x":347, "source":"zone1-right-nudge-final-1796558846689.jsonl"},
+    "1:3": {"ref":"zone1_lipless_layer3_reference", "release":[70,740,435,623], "face":[290,34,380,117], "guide_x":347},
+    "2:1": {"ref":"zone2_lipless_layer1_reference", "release":[33,887,564,620], "face":[292,245,379,305], "guide_x":339},
+    "2:2": {"ref":"zone2_lipless_layer2_reference", "release":[32,854,541,619], "face":[292,160,390,239], "guide_x":339},
+    "2:3": {"ref":"zone2_lipless_layer3_reference", "release":[33,755,466,601], "face":[290,83,380,167], "guide_x":339},
+    "3:1": {"ref":"zone3_lipless_layer1_reference", "release":[37,885,556,618], "face":[290,262,369,322], "guide_x":338},
+    "3:2": {"ref":"zone3_lipless_layer2_reference", "release":[35,836,519,619], "face":[286,160,379,240], "guide_x":338},
+    "3:3": {"ref":"zone3_lipless_layer3_reference", "release":[36,753,461,619], "face":[284,34,388,126], "guide_x":338}
+  },
+  "single_cube_recipes": {
+    "1:1": {"colors": ["red"], "radial_mm": 155.2,
+            "hover_z_mm": [84.0, 60.0], "landing_z_mm": [45.0, 43.4, 41.8, 40.2, 38.6],
+            "floor_reference": {"front_pad_xy_mm": [-1.1, 28.4], "wall_yaw_deg": -0.1,
+                                "right_offset_mm": 2.9, "depth_offset_mm": 0.6,
+                                "pad_shift_px": [-14.9, -4.0],
+                                "camera_pan_tick": 55, "camera_tilt_tick": 623,
+                                "image": "fixtures/zone1-floor-reference.jpg"}},
+    "1:2": {"colors": ["red"], "mode": "stack", "radial_mm": 153.5,
+            "hover_z_mm": [92.0, 82.0], "minimum_z_mm": 57.5,
+            "approved_reference": {"front_pad_xy_mm": [0.48, 23.87], "wall_yaw_deg": 1.8,
+                 "physical_top_mm": 60.0, "optical_surface_mm": 53.7,
+                 "seat_arm_ticks": [807, 492], "camera_pan_tick": 68, "camera_tilt_tick": 623,
+                 "pad_corners_px": [[291.26,227.03],[371.61,224.58],[378.95,280.79],[288.55,281.29]],
+                 "image": "fixtures/zone1-layer2-reference.jpg"}},
+    "1:3": {"colors": ["red"], "mode": "stack_third", "radial_mm": 148.3,
+            "hover_z_mm": [111.0, 96.0], "minimum_z_mm": 78.0}
+  },
+  "marker_tilt": 560,
+  "floor_tilt": 627,
+  "wall_mm": 55,
+  "road_sweep_margin_mm": 15,
+  "pickup_bands": [
+    [
+      245,
+      174
+    ],
+    [
+      261,
+      166
+    ],
+    [
+      298,
+      155
+    ],
+    [
+      339,
+      143
+    ]
+  ],
+  "pick_radial_range_mm": [
+    143,
+    174
+  ],
+  "zones": {
+    "1": {
+      "pan": 47,
+      "guide_x": 347,
+      "template": "zone1.jpg",
+      "anchors": [
+        [
+          80,
+          123,
+          95,
+          64
+        ],
+        [
+          497,
+          53,
+          95,
+          101
+        ],
+        [
+          493,
+          207,
+          97,
+          80
+        ]
+      ],
+      "pad": [
+        [
+          308,
+          232
+        ],
+        [
+          388,
+          230
+        ],
+        [
+          395,
+          286
+        ],
+        [
+          305,
+          286
+        ]
+      ],
+      "floor": [
+        859,
+        533
+      ],
+      "upper": [
+        841,
+        526
+      ],
+      "standing": [
+        335,
+        317
+      ],
+      "lip_y": 330,
+      "front_depth_mm": 27.5,
+      "pad_zero_mm": -1.1
+    },
+    "2": {
+      "pan": 28,
+      "guide_x": 339,
+      "template": "zone2.jpg",
+      "anchors": [
+        [
+          85,
+          64,
+          88,
+          100
+        ],
+        [
+          96,
+          167,
+          102,
+          88
+        ],
+        [
+          518,
+          254,
+          74,
+          88
+        ],
+        [
+          501,
+          188,
+          109,
+          106
+        ]
+      ],
+      "pad": [
+        [
+          296,
+          227
+        ],
+        [
+          369,
+          231
+        ],
+        [
+          371,
+          282
+        ],
+        [
+          288,
+          279
+        ]
+      ],
+      "floor": [
+        888,
+        570
+      ],
+      "standing": [
+        329,
+        315
+      ],
+      "lip_y": 333,
+      "front_depth_mm": 34.9,
+      "floor_inset_mm": 2.0,
+      "pad_zero_mm": 4.7
+    },
+    "3": {
+      "pan": 47,
+      "guide_x": 539
+    }
+  }
+}

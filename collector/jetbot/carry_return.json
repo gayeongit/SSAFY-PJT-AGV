@@ -1,0 +1,20 @@
+{
+  "lift_pose_ticks": [
+    630,
+    335
+  ],
+  "highest_wall_mm": 55,
+  "sweep_measurement": null,
+  "verified_lift_reference": {
+    "pose_ticks": {
+      "1": 922,
+      "2": 629,
+      "3": 335,
+      "4": 402,
+      "5": 537
+    },
+    "mode": "right_stationary_hold",
+    "model_rise_mm": 9.5,
+    "source_request_id": "3c3f4c7b441d4df9b860b8b77d79a3be"
+  }
+}

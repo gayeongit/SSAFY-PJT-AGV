@@ -1,0 +1,1227 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b111d">
+  <title>Cube Vision · 젯봇 카메라</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0b111d; --panel: #111b2a; --line: #243247; --text: #edf3fb; --muted: #9baec5; --teal: #46dec4; --red: #ff4e60; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; background: var(--bg); color: var(--text); font-family: "Pretendard", "Malgun Gothic", system-ui, sans-serif; }
+    button { font: inherit; }
+    .shell { max-width: 1560px; margin: auto; padding: 30px 38px 26px; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 20px; padding-bottom: 28px; border-bottom: 1px solid var(--line); }
+    .brand { display: flex; align-items: center; gap: 13px; }
+    .brand-symbol { display: grid; place-items: center; width: 42px; height: 42px; border: 1px solid #31536a; border-radius: 12px; color: var(--teal); background: #142633; }
+    .brand-symbol svg { width: 25px; height: 25px; }
+    h1 { margin: 0; font-size: 21px; letter-spacing: -.6px; font-weight: 650; }
+    .brand p { color: var(--muted); font-size: 12px; margin: 5px 0 0; }
+    .connection { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #74859c; flex: none; }
+    .connection.live { color: var(--teal); }
+    .connection.live .dot { background: var(--teal); box-shadow: 0 0 0 4px #46dec412; }
+    .intro { display: flex; justify-content: space-between; gap: 20px; align-items: end; margin: 32px 0 22px; }
+    .eyebrow { margin: 0 0 9px; color: var(--teal); font-size: 10px; letter-spacing: 2px; font-weight: 700; }
+    h2 { margin: 0; font-size: clamp(23px, 3vw, 31px); font-weight: 650; letter-spacing: -1px; }
+    .intro-copy { margin: 9px 0 0; color: var(--muted); font-size: 13px; line-height: 1.7; }
+    .reconnect { display: inline-flex; align-items: center; gap: 8px; border: 1px solid #34475e; border-radius: 8px; padding: 10px 14px; background: #172335; color: #e1eafa; font-size: 12px; white-space: nowrap; cursor: pointer; }
+    .reconnect:hover { border-color: #6385a5; background: #203047; }
+    .reconnect:focus-visible { outline: 2px solid var(--teal); outline-offset: 4px; }
+    .reconnect svg { width: 14px; height: 14px; }
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.8fr) minmax(340px, 1fr);
+      grid-template-areas: "camera drive" "transfer drive";
+      grid-template-rows: auto 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    .camera-panel { grid-area: camera; min-width: 0; }
+    .transfer-panel { grid-area: transfer; }
+    .viewer { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: #080e17; }
+    .viewer-bar { display: flex; align-items: center; justify-content: space-between; padding: 15px 18px; background: #111b2a; border-bottom: 1px solid var(--line); gap: 12px; }
+    .viewer-title { display: flex; align-items: center; gap: 9px; font-size: 12px; font-weight: 600; }
+    .viewer-title svg { width: 15px; height: 15px; color: #9aafc7; }
+    .live-tag { border: 1px solid #304054; border-radius: 4px; color: #92a3b8; padding: 3px 6px; font-size: 9px; letter-spacing: 1px; }
+    .live-tag.active { border-color: #226859; color: var(--teal); background: #12352f; }
+    .stage { position: relative; aspect-ratio: 16/9; min-height: 220px; background: #080e17; }
+    canvas { position: absolute; width: 100%; height: 100%; object-fit: contain; display: block; }
+    canvas[hidden] { display: none; }
+    .waiting { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; flex-direction: column; padding: 28px; text-align: center; background: radial-gradient(ellipse at center, #142334, #080e17 70%); }
+    .waiting[hidden] { display: none; }
+    .waiting-icon { display: grid; place-items: center; color: #607b98; width: 62px; height: 62px; border: 1px solid #283c52; border-radius: 18px; background: #102031; margin-bottom: 19px; }
+    .waiting-icon svg { width: 27px; height: 27px; }
+    .waiting strong { font-size: 16px; font-weight: 500; }
+    .waiting p { color: #8196af; font-size: 12px; line-height: 1.8; max-width: 350px; margin: 10px 0 0; overflow-wrap: anywhere; }
+    .viewer-footer { display: flex; align-items: center; justify-content: space-between; gap: 15px; padding: 13px 18px; border-top: 1px solid var(--line); color: var(--muted); background: #101927; font-size: 11px; }
+    .overlay-toggle { display: inline-flex; align-items: center; gap: 8px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 6px; background: #182637; color: var(--text); font: inherit; cursor: pointer; }
+    .overlay-toggle[aria-pressed="true"] { border-color: #226859; }
+    .overlay-toggle:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+    .overlay-state { color: var(--muted); }
+    .overlay-toggle[aria-pressed="true"] .overlay-state { color: var(--teal); }
+    .metrics { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .card { padding: 20px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+    .card h3 { margin: 0 0 20px; color: #b1c0d2; font-size: 12px; font-weight: 500; }
+    .card-note { color: #8298b2; font-size: 11px; line-height: 1.8; margin: 17px 0 0; }
+    .guide { margin: 19px 2px 0; color: #8da2bb; font-size: 12px; line-height: 1.8; }
+    .guide strong { color: #b8c8db; font-weight: 500; }
+    .bottom { display: flex; justify-content: space-between; gap: 15px; margin-top: 28px; padding-top: 18px; border-top: 1px solid #1b293c; font-size: 10px; color: #6f849e; }
+    @media (max-width: 1000px) { .shell { padding: 24px; } .workspace { grid-template-columns: minmax(0, 1.5fr) minmax(310px, 1fr); gap: 14px; } .card { padding: 17px; } }
+    @media (max-width: 800px) { .shell { padding: 20px 16px; } header { padding-bottom: 20px; } .workspace { grid-template-columns: minmax(0, 1fr); grid-template-areas: "camera" "drive" "transfer"; grid-template-rows: auto; } .intro { align-items: start; margin-top: 25px; } .intro-copy { max-width: 300px; } .stage { min-height: 0; } .card h3 { margin-bottom: 15px; } .brand p { font-size: 10px; } }
+    @media (max-width: 460px) { .intro { flex-wrap: wrap; gap: 15px; } .intro-copy { max-width: none; } .viewer-bar, .viewer-footer { padding: 12px; } .waiting { padding: 16px; } .waiting-icon { width: 44px; height: 44px; margin-bottom: 10px; } .waiting strong { font-size: 13px; } .waiting p { font-size: 10px; margin-top: 5px; } .connection { font-size: 10px; } .brand-symbol { width: 35px; height: 35px; } h1 { font-size: 18px; } .bottom { flex-wrap: wrap; } }
+    .transfer-actions { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:16px; }
+    .transfer-actions button { padding:10px 5px; border:1px solid #39516b; border-radius:7px; background:#1a2d42; color:var(--text); cursor:pointer; }
+    .transfer-actions button:disabled { opacity:.4; cursor:not-allowed; }
+    .transfer-actions .stop { border-color:#bc4654; background:#4c202b; }
+    .transfer-actions button:focus-visible { outline:2px solid var(--teal); outline-offset:2px; }
+    .drive-panel { grid-area:drive; min-width:0; padding:22px; border:1px solid #315269; border-radius:12px; background:linear-gradient(120deg,#122837,#111b2a 70%); }
+    .drive-heading { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; }
+    .drive-panel h3 { margin:0; font-size:19px; font-weight:600; letter-spacing:-.4px; }
+    .drive-badge { color:#9fb4c9; border:1px solid #385166; border-radius:20px; padding:6px 10px; font-size:11px; }
+    .drive-badge.running { color:var(--teal); border-color:#288b78; background:#143b36; }
+    .drive-badge.drive-waiting { color:#f4d38a; border-color:#8b6a36; background:#392d1b; }
+    .drive-description { margin:11px 0 18px; color:var(--muted); font-size:12px; line-height:1.8; }
+    .drive-actions { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr); gap:10px; }
+    .drive-actions button { display:flex; align-items:center; justify-content:center; gap:9px; min-height:48px; border:1px solid #3dbca7; border-radius:8px; padding:12px; background:#256e64; color:#f4fffd; font-weight:600; cursor:pointer; }
+    .drive-actions button:hover:not(:disabled) { filter:brightness(1.15); }
+    .drive-actions button:disabled { opacity:.42; cursor:not-allowed; }
+    .drive-actions button:focus-visible { outline:2px solid #eefaff; outline-offset:3px; }
+    .drive-actions .stop { border-color:#d96070; background:#602d39; }
+    .drive-actions.look-directions { margin:18px 0 10px; grid-template-columns:repeat(3,minmax(0,1fr)); }
+    .warehouse-actions { margin:6px 0 10px; }
+    .drive-actions svg { width:17px; height:17px; flex:none; }
+    .drive-tests { margin-top:10px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .drive-tests button { border-color:#4e728d; background:#233c50; }
+    .drive-tests .repeat { grid-column:1 / -1; }
+    .drive-test-note { margin:9px 0 0; color:var(--muted); font-size:12px; line-height:1.6; }
+    .drive-readouts { display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px 18px; margin-top:17px; font-size:12px; color:var(--muted); }
+    .drive-readouts strong { color:#d8e8f4; font-weight:500; }
+    #drive-message { min-height:20px; margin:13px 0 0; color:#b6cadd; font-size:12px; line-height:1.7; overflow-wrap:anywhere; }
+    .drive-note { border-top:1px solid #294151; padding-top:12px; margin:13px 0 0; color:#8ea6bb; font-size:11px; line-height:1.8; }
+    @media (max-width:460px) { .drive-panel { padding:17px; } .drive-actions { grid-template-columns:1fr 1fr; } .drive-actions button { padding:11px 7px; font-size:12px; } }
+    .transfer-fields { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin:14px 0; }
+    .transfer-fields label { display:grid; min-width:0; gap:5px; font-size:12px; }
+    .transfer-fields select { width:100%; background:#101a2b; color:#edf3ff; border:1px solid #526683;
+      border-radius:7px; min-height:34px; padding:4px; font:inherit; }
+    #cube-transfer-status { min-height:2.5em; }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div class="brand">
+        <div class="brand-symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="1" fill="currentColor" stroke="none"/></svg></div>
+        <div><h1>Cube Vision</h1><p>JETSON NANO · CAMERA WORKSPACE</p></div>
+      </div>
+      <div id="connection" class="connection" role="status"><span class="dot"></span><span id="connection-text">카메라 연결 중</span></div>
+    </header>
+    <section class="intro" aria-labelledby="view-title">
+      <div><p class="eyebrow">LIVE OBJECT DETECTION</p><h2 id="view-title">카메라 모니터</h2><p class="intro-copy">파랑 · 흰색 · 빨강 · 노랑 · 초록 큐브의 면과 모서리를 확인하세요.</p></div>
+      <button id="reconnect" class="reconnect" type="button"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M16.4 8a6.5 6.5 0 1 0-.6 5M16.5 3v5h-5"/></svg>다시 연결</button>
+    </section>
+    <div class="workspace">
+      <section class="camera-panel" aria-label="실시간 카메라 영상">
+        <div class="viewer">
+          <div class="viewer-bar"><span class="viewer-title"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="5" width="11" height="10" rx="2"/><path d="m13 8 5-3v10l-5-3"/></svg>나노보드 카메라</span><span id="live-tag" class="live-tag">WAITING</span></div>
+          <div class="stage">
+            <canvas id="camera" width="640" height="360" role="img" aria-label="카메라 연결을 기다리고 있습니다" hidden></canvas>
+            <div id="waiting" class="waiting" role="status">
+              <div class="waiting-icon" aria-hidden="true"><svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M8 7 10 4h8l2 3h4v17H4V7Z"/><circle cx="14" cy="15" r="5"/></svg></div>
+              <strong id="waiting-title">카메라를 연결하고 있습니다</strong><p id="waiting-message">나노보드에서 새 영상을 보내면 여기에 표시됩니다.</p>
+            </div>
+          </div>
+          <div class="viewer-footer">
+            <button id="overlay-toggle" class="overlay-toggle" type="button" aria-pressed="true" aria-controls="camera">
+              감지 표시 <span id="overlay-state" class="overlay-state" aria-hidden="true">켜짐</span>
+            </button>
+            <span id="metrics" class="metrics">— × — · — FPS</span>
+          </div>
+        </div>
+        <p class="guide"><strong>큐브의 윗면과 옆면이 함께 보이도록 놓아주세요.</strong> 두 면 이상과 연결 모서리가 확인되면 면 윤곽과 이름이 표시됩니다.</p>
+      </section>
+      <section class="drive-panel" aria-labelledby="drive-title">
+        <div class="drive-heading"><h3 id="drive-title">JetBot 이동관제</h3><span id="drive-state" class="drive-badge" role="status">상태 확인 중</span></div>
+        <p class="drive-description">밝은 바닥의 검은 선 · 저속 · 연속 추적<br>감지된 선은 민트색으로 표시됩니다. 주행을 끝내려면 ‘멈추기’를 누르세요.</p>
+        <div class="drive-actions">
+          <button id="drive-start" type="button" disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M7 17V7m0 0L3 11m4-4 4 4M13 17V3"/></svg>선따라 이동하기</button>
+          <button id="drive-stop" class="stop" type="button"><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2"/></svg>멈추기</button>
+        </div>
+        <div class="drive-actions drive-tests">
+          <button id="drive-forward-test" type="button" aria-describedby="drive-test-note" disabled>직선 전진 시험</button>
+          <button id="drive-reverse-test" type="button" aria-describedby="drive-test-note" disabled>직선 후진 시험</button>
+          <button id="drive-repeat-test" class="repeat" type="button" aria-describedby="drive-test-note" disabled>전진·후진 반복 시험</button>
+        </div>
+        <p id="drive-test-note" class="drive-test-note">직선 시험은 한 방향에 최대 3초입니다. 반복 시험은 정지와 직선을 확인한 뒤 방향을 바꿉니다. 시작 전에 전방 카메라 시야 밖인 젯봇 뒤쪽도 직접 확인하세요.</p>
+        <div class="drive-readouts"><span>선 감지 <strong id="drive-line">영상 대기</strong></span><span>바퀴 출력 <strong id="drive-speed">—</strong></span></div>
+        <p id="drive-message" role="status" aria-live="polite">젯봇의 이동 상태를 확인하고 있습니다.</p>
+        <div class="drive-actions look-directions" role="group" aria-label="카메라 방향 선택">
+          <button id="look-left" type="button" aria-describedby="look-fixed-reference look-status" disabled>왼쪽 보기 (−90°)</button>
+          <button id="look-center" type="button" aria-describedby="look-fixed-reference look-status" disabled>중앙 정렬</button>
+          <button id="look-right" type="button" aria-describedby="look-fixed-reference look-status" disabled>오른쪽 보기 (+90°)</button>
+        </div>
+        <div class="drive-actions" role="group" aria-label="카메라 위아래 각도">
+          <button id="look-tilt_up" type="button" disabled>카메라 위로</button>
+          <button id="look-tilt_down" type="button" disabled>카메라 아래로</button>
+        </div>
+        <div class="drive-actions warehouse-actions">
+          <button id="look-warehouse" type="button" aria-describedby="warehouse-note look-status" disabled>창고 주시</button>
+          <button id="look-warehouse_teach" type="button" aria-describedby="warehouse-note" disabled>중앙 기준 저장</button>
+        </div>
+        <p id="warehouse-note" class="drive-test-note" role="status">중앙 기준 저장 상태를 확인하고 있습니다.</p>
+        <div class="drive-actions" role="group" aria-label="적재 구역 위치 맞추기">
+          <button id="look-stack_1" type="button" aria-describedby="stack-note look-status" disabled>1번 적재 구역 □</button>
+          <button id="look-stack_2" type="button" aria-describedby="stack-note look-status" disabled>2번 적재 구역 ○</button>
+          <button id="look-stack_3" type="button" aria-describedby="stack-note look-status" disabled>3번 적재 구역 △</button>
+        </div>
+        <p id="stack-note" class="drive-test-note">왼쪽 보기에서 선택한 표식이 보여야 차체를 정렬합니다.</p>
+        <div class="drive-actions" role="group" aria-label="큐브를 든 채 돌아보기">
+          <button id="look-carry_raise" type="button" aria-describedby="carry-note look-status" disabled>돌아보기 높이까지 올리기</button>
+          <button id="look-carry_return" type="button" aria-describedby="carry-note look-status" disabled>큐브 들고 왼쪽 보기</button>
+        </div>
+        <p id="carry-note" class="drive-test-note">높이 확인은 팔만 올립니다. 큐브를 들고 왼쪽으로 돌려면 도로벽 위 여유가 확인되어야 합니다.</p>
+        <p id="look-fixed-reference" class="drive-test-note" style="margin-bottom:10px">중앙 정렬은 저장한 좌우 방향과 위아래 각도로 돌아갑니다.</p>
+        <div class="drive-actions">
+          <button id="look-start" type="button" aria-describedby="look-range look-status" disabled>주변 둘러보기 2회</button>
+          <button id="look-stop" class="stop" type="button" disabled>카메라·창고 주시·돌아보기 정지</button>
+        </div>
+        <p id="look-range" class="drive-test-note">주변 둘러보기는 젯봇의 주행 정면을 기준으로 오른쪽 +90°, 왼쪽 −90°를 차례로 봅니다. 두 번 반복한 뒤 시작 위치로 돌아옵니다.</p>
+        <p id="look-status" class="drive-test-note" role="status">카메라 관절 상태 확인 중</p>
+        <p class="drive-note">갈림길에서는 현재 방향과 자연스럽게 이어지는 선을 따릅니다. 두 방향이 비슷하면 한쪽을 무작위로 고릅니다. 선을 놓치면 바퀴를 멈추고 같은 경로가 새 영상 3장에 잡히면 다시 출발합니다. 관제 응답이 5초간 없으면 바퀴를 멈추고, 마지막 응답 후 25초까지 재연결을 시도합니다. 카메라 영상이 10초간 없거나 ‘멈추기’를 누르거나 관제 화면을 벗어나면 주행을 종료합니다.</p>
+      </section>
+      <section class="card transfer-panel" aria-labelledby="cube-transfer-title">
+        <h3 id="cube-transfer-title">큐브 옮기기</h3>
+        <p class="card-note">창고를 보고 선택한 색을 찾으면 지정한 구역과 층에 놓습니다.</p>
+        <form id="cube-transfer-form" aria-describedby="cube-transfer-status">
+          <div class="transfer-fields">
+            <label>큐브 색<select id="transfer-color" name="color">
+              <option value="R">빨강 (R)</option><option value="G">초록 (G)</option><option value="B">파랑 (B)</option>
+            </select></label>
+            <label>적재 구역<select id="transfer-zone" name="zone">
+              <option value="1">1번</option><option value="2">2번</option><option value="3">3번</option>
+            </select></label>
+            <label>층<select id="transfer-layer" name="layer">
+              <option value="1">1층</option><option value="2">2층</option><option value="3">3층</option>
+            </select></label>
+          </div>
+          <div class="transfer-actions">
+            <button type="submit" id="cube-transfer-start" disabled>큐브 옮기기</button>
+            <button type="button" id="cube-transfer-stop" class="stop" disabled>정지</button>
+          </div>
+        </form>
+        <p class="card-note" role="status" id="cube-transfer-status">자동 적재 상태 확인 중</p>
+      </section>
+    </div>
+    <footer class="bottom"><span>JETSON NANO / OPENCV</span><span>카메라 영상은 실시간으로 갱신됩니다.</span></footer>
+  </main>
+  <script>
+    'use strict';
+    {
+      const form = document.getElementById('cube-transfer-form');
+      const start = document.getElementById('cube-transfer-start');
+      const stop = document.getElementById('cube-transfer-stop');
+      const output = document.getElementById('cube-transfer-status');
+      const fields = Array.from(form.querySelectorAll('select'));
+      let state = null, sending = false, polling = false, commandError = '';
+      const colorNames = {r:'빨강', g:'초록', b:'파랑', red:'빨강', green:'초록', blue:'파랑',
+        '빨강':'빨강', '초록':'초록', '파랑':'파랑'};
+
+      function render() {
+        const busy = !!(state && state.busy);
+        start.disabled = sending || !state || busy;
+        stop.disabled = sending || !busy || state.status === 'stopping';
+        fields.forEach(field => { field.disabled = sending || busy; });
+        let message = '자동 적재 대기 중';
+        if (!state) message = '자동 적재 상태를 확인할 수 없습니다.';
+        else if (busy) {
+          const name = colorNames[String(state.color).toLowerCase()] || '';
+          message = name + ' · ' + state.zone + '번 ' + state.layer + '층 · ' + (state.stage || '진행 중');
+        } else if (state.status === 'placed') {
+          message = state.zone + '번 ' + state.layer + '층 적재 완료';
+          if (state.evidence && state.evidence.parked === false) message += ' · 빈 팔이 복귀 중 멈췄습니다.';
+        } else if (state.status !== 'idle') {
+          message = state.reason || '지정한 위치로 옮기지 못했습니다.';
+        }
+        if (commandError) message = commandError;
+        if (output.textContent !== message) output.textContent = message;
+      }
+
+      async function request(suffix, payload) {
+        const options = {cache:'no-store'};
+        if (payload) {
+          options.method = 'POST';
+          options.headers = {'Content-Type':'application/json','X-Cube-Control':'__CONTROL_TOKEN__'};
+          options.body = JSON.stringify(payload);
+        }
+        const reply = await fetch('/api/place-cube' + suffix, options);
+        const body = await reply.json();
+        if (!reply.ok) throw new Error(body.error || body.reason || '요청할 수 없습니다.');
+        return body;
+      }
+
+      async function refresh() {
+        if (polling || sending) return;
+        polling = true;
+        try {
+          const next = await request('/status');
+          if (!sending) state = next;
+        } catch (_) {
+          if (!state || !state.busy) state = null;
+        } finally {
+          polling = false;
+          render();
+        }
+      }
+
+      async function command(suffix, payload) {
+        sending = true;
+        commandError = '';
+        render();
+        try { state = await request(suffix, payload); }
+        catch (error) { commandError = error.message; }
+        finally {
+          sending = false;
+          render();
+          refresh();
+        }
+      }
+
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (start.disabled) return;
+        const fields = new FormData(form);
+        command('', {color:fields.get('color'), zone:Number(fields.get('zone')), layer:Number(fields.get('layer'))});
+      });
+      stop.addEventListener('click', () => {
+        if (!stop.disabled) command('/stop', {job_id:state.job_id});
+      });
+
+      refresh();
+      setInterval(refresh, 1400);
+    }
+    function newControlRequestId() {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      return Array.from(bytes, byte => byte.toString(16).padStart(2,'0')).join('');
+    }
+    const canvas = document.getElementById('camera');
+    const context = canvas.getContext('2d');
+    const overlayToggle = document.getElementById('overlay-toggle');
+    const overlayState = document.getElementById('overlay-state');
+    let showOverlay = true;
+    try {
+      showOverlay = localStorage.getItem('cube-vision.show-overlay') !== 'off';
+    } catch (error) {
+      // The toggle also works in browsers with storage disabled.
+    }
+    function renderOverlayToggle() {
+      overlayToggle.setAttribute('aria-pressed', showOverlay ? 'true' : 'false');
+      overlayState.textContent = showOverlay ? '켜짐' : '꺼짐';
+    }
+    overlayToggle.addEventListener('click', function () {
+      showOverlay = !showOverlay;
+      renderOverlayToggle();
+      try { localStorage.setItem('cube-vision.show-overlay', showOverlay ? 'on' : 'off'); }
+      catch (error) { /* Keep the in-page preference. */ }
+    });
+    renderOverlayToggle();
+    const elements = {};
+    ['connection', 'connection-text', 'live-tag', 'waiting', 'waiting-title', 'waiting-message', 'metrics'].forEach(function (id) {
+      elements[id] = document.getElementById(id);
+    });
+    let generation = 0;
+    let timer = null;
+    let controller = null;
+    let lastSuccess = 0;
+    let lastFrameId = null;
+
+    const driveStart = document.getElementById('drive-start');
+    const driveStop = document.getElementById('drive-stop');
+    const driveForwardTest = document.getElementById('drive-forward-test');
+    const driveReverseTest = document.getElementById('drive-reverse-test');
+    const driveRepeatTest = document.getElementById('drive-repeat-test');
+    const lookStart = document.getElementById('look-start');
+    const lookStop = document.getElementById('look-stop');
+    const lookStatus = document.getElementById('look-status');
+    const lookLabels = {left:'왼쪽 −90°', center:'저장한 중앙', right:'오른쪽 +90°',
+      tilt_up:'카메라 위로', tilt_down:'카메라 아래로', warehouse:'창고 주시', warehouse_teach:'중앙 기준 저장',
+      carry_raise:'돌아보기 높이 확인', carry_return:'큐브 들고 왼쪽 보기',
+      stack_1:'1번 적재 구역', stack_2:'2번 적재 구역', stack_3:'3번 적재 구역'};
+    const lookButtons = {};
+    for (const direction of Object.keys(lookLabels)) {
+      lookButtons[direction] = document.getElementById('look-' + direction);
+    }
+    let lookState = null;
+    let lookKnown = false;
+    let lookPending = null;
+    let lookStartInFlight = false;
+    let unresolvedLookId = null;
+    let ownLookId = null;
+    let unresolvedLookDirection = null;
+    let lookRevision = 0;
+    let lookCommandError = '';
+    let driveState = {running:false};
+    let driveKnown = false;
+    let drivePending = null;
+    let driveRevision = 0;
+    let driveStateVersion = 0;
+    let driveSession = null;
+    let driveRequestId = null;
+    let heartbeatTimer = null;
+    let heartbeatLastAck = 0;
+    let driveReconnectMs = 0;
+    let driveReconnecting = false;
+    let straightRepeat = null;
+    let lineFrame = null;
+    let lineFrameId = null;
+    let lineUpdated = 0;
+    const LINE_VIEW_TIMEOUT_MS = 2000;
+    const DRIVE_REQUEST_TIMEOUT_MS = 3000;
+    const DRIVE_START_TIMEOUT_MS = 15000;
+    const CONTROL_ACK_TIMEOUT_MS = 5000;
+    const CONTROL_RECONNECT_LIMIT_MS = 25000;
+    const CONTROL_RECONNECT_REQUEST_MS = 1500;
+    const CONTROL_RECONNECT_POLL_MS = 1500;
+    const CONTROL_WAIT_MESSAGE = '관제 응답을 기다립니다. 멈추기를 누르면 이동 요청을 종료합니다.';
+    const STRAIGHT_TEST_DURATION_S = 3;
+    const REPEAT_CHECK_MS = 2500;
+
+    function straightTestLabel(direction) {
+      if (direction === 'straight_forward') return '직선 전진 시험';
+      if (direction === 'straight_reverse') return '직선 후진 시험';
+      return null;
+    }
+
+    function forkTrack(line) {
+      if (!line) return null;
+      const side = (driveState.running && driveState.fork_side) || line.fork_recommendation;
+      if (side !== 'left' && side !== 'right') return null;
+      const candidates = line.fork_choices || (driveState.running && driveState.fork_side && line.fork_continuations);
+      const selected = candidates && candidates[side];
+      return selected && selected.found ? selected : null;
+    }
+
+    function nearStartCandidate(line) {
+      if (!line || !Array.isArray(line.track_candidates)) return null;
+      const paths = line.track_candidates.filter(path => path && path.found).map(path => ({
+        path, lateral: Number.isFinite(path.lateral_error) ? path.lateral_error : path.error
+      })).filter(item => Number.isFinite(item.lateral) && Math.abs(item.lateral) <= 0.35)
+        .map(item => ({path:item.path, offset:Math.abs(item.lateral)}))
+        .sort((a,b) => a.offset - b.offset);
+      if (!paths.length || (paths.length > 1 && paths[1].offset - paths[0].offset < 0.10)) return null;
+      return paths[0].path;
+    }
+
+    function directTape(line) {
+      return line && line.found && !line.fork_choices && !line.fork_continuations && !Array.isArray(line.track_candidates)
+        ? line : null;
+    }
+
+    function freshCenteredTape() {
+      const maxAge = Number.isFinite(driveState.frame_timeout_s) ? driveState.frame_timeout_s * 1000 : 750;
+      const line = directTape(lineFrame);
+      if (canvas.hidden || !Number.isInteger(lineFrameId) || Date.now() - lineUpdated > maxAge || !line
+          || line.partial_track || 'turn_hint' in line || !Number.isFinite(line.lateral_error)
+          || !Number.isFinite(line.heading) || !Number.isFinite(line.curvature) || Math.abs(line.lateral_error) > 0.24
+          || Math.abs(line.heading) > 0.20 || line.curvature < 0 || line.curvature > 0.20
+          || !line.roi || !Array.isArray(line.points)) return false;
+      const {width, height, y:top} = line.roi;
+      if (!Number.isFinite(width) || !Number.isFinite(height) || !Number.isFinite(top) || width < 80 || height < 1) return false;
+      const center = (width - 1) / 2;
+      const rows = new Set();
+      let far = 0, near = 0, reachesWheels = false;
+      for (const point of line.points) {
+        if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)
+            || point.x < 2 || point.x > width - 3 || point.y < top || point.y > top + height - 1
+            || rows.has(point.y)) return false;
+        rows.add(point.y);
+        const lateral = Math.abs(point.x - center) / (width / 2);
+        if (point.y <= top + 0.38 * height) {
+          if (lateral > 0.22) return false;
+          far += 1;
+        }
+        if (point.y >= top + 0.60 * height) {
+          if (lateral > 0.24) return false;
+          near += 1;
+          reachesWheels = reachesWheels || point.y >= top + 0.80 * height;
+        }
+      }
+      return rows.size >= 7 && far >= 3 && near >= 3 && reachesWheels;
+    }
+
+    function wheelsConfirmedStopped(state) {
+      return !state.running && !state.armed && !state.error && state.stop_confirmed === true
+        && state.left_speed === 0 && state.right_speed === 0;
+    }
+
+    function renderDrive() {
+      const badge = document.getElementById('drive-state');
+      const waitingForCamera = driveState.running && driveState.waiting_for_camera;
+      const waitingForLine = driveState.running && driveState.waiting_for_line;
+      const waitingForControl = driveReconnecting || (driveState.running && driveState.waiting_for_control);
+      const waiting = waitingForCamera || waitingForLine || waitingForControl;
+      const active = driveKnown && driveState.running && !driveState.error && !drivePending;
+      const testLabel = straightTestLabel(driveState.direction);
+      badge.textContent = drivePending === 'start' ? '시작 요청 중'
+        : drivePending === 'stop' ? '정지 확인 중'
+        : driveKnown && driveState.error && driveState.stop_confirmed === false ? '정지 확인 실패'
+        : straightRepeat && straightRepeat.phase !== 'leg' ? '반복 시험 확인 중'
+        : waitingForControl ? '관제 연결 대기'
+        : !driveKnown ? '상태 확인 필요'
+        : waitingForCamera ? '카메라 응답 대기'
+        : waitingForLine ? '경로 재탐색'
+        : driveState.armed ? '이동 준비 중'
+        : driveState.running ? testLabel ? testLabel + ' 중' : '선 따라 이동 중' : '정지';
+      badge.classList.toggle('running', active && !driveState.armed && !waiting);
+      badge.classList.toggle('drive-waiting', Boolean((active && waiting) || driveReconnecting));
+      const recent = !canvas.hidden && Date.now() - lineUpdated < LINE_VIEW_TIMEOUT_MS;
+      const fork = forkTrack(lineFrame);
+      const candidates = lineFrame && lineFrame.fork_choices;
+      const bothBranches = Boolean(candidates && candidates.left && candidates.left.found && candidates.right && candidates.right.found);
+      const nearby = nearStartCandidate(lineFrame);
+      const lineFound = lineFrame && (lineFrame.found || fork || bothBranches || nearby);
+      const driveBlocksLook = Boolean(drivePending || driveSession || !driveKnown || driveState.error || driveState.armed || driveState.running || document.hidden);
+      const lookBusy = Boolean(lookState && lookState.busy);
+      const stackActive = lookBusy && String(lookState.direction).startsWith('stack_');
+      const warehouseActive = lookBusy && (lookState.direction === 'warehouse' || stackActive);
+      if (warehouseActive) badge.textContent = stackActive ? '적재 구역 정렬 중' : '창고 중앙 정렬 중';
+      const lookBlocked = !lookKnown || lookBusy || lookStartInFlight || Boolean(lookPending || straightRepeat) || driveBlocksLook;
+      lookStart.disabled = lookBlocked || Boolean(unresolvedLookId && unresolvedLookDirection !== null);
+      for (const direction of Object.keys(lookButtons)) {
+        lookButtons[direction].disabled = lookBlocked || Boolean(unresolvedLookId && unresolvedLookDirection !== direction);
+      }
+      if (lookKnown && !lookState.warehouse_reference_saved) lookButtons.warehouse.disabled = true;
+      lookStop.disabled = lookPending === 'stop' || (lookKnown && !lookBusy && !lookPending && !unresolvedLookId);
+      const startBlocked = driveBlocksLook || lookBusy || lookStartInFlight || Boolean(lookPending);
+      driveStart.disabled = startBlocked || Boolean(straightRepeat || (recent && !lineFound));
+      const testsBlocked = startBlocked || Boolean(straightRepeat) || !freshCenteredTape() || !wheelsConfirmedStopped(driveState);
+      driveForwardTest.disabled = driveReverseTest.disabled = testsBlocked;
+      driveRepeatTest.disabled = testsBlocked || !Number.isSafeInteger(driveState.stop_generation) || driveState.stop_generation < 0;
+      // A stop request must remain available even when a start or network request is pending.
+      driveStop.disabled = false;
+      document.getElementById('drive-line').textContent = !recent ? '영상 대기'
+        : waiting ? '경로 확인 중'
+        : driveKnown && driveState.running && !driveState.armed && driveState.line && driveState.line.found ? '추적 중'
+        : driveState.running ? '경로 확인 중'
+        : fork || bothBranches ? '갈림길 후보'
+        : directTape(lineFrame) ? '감지됨'
+        : nearby ? '경로 후보' : '미감지';
+      const reportedWheelOutput = driveKnown && (!driveReconnecting || driveState.waiting_for_control);
+      document.getElementById('drive-speed').textContent = warehouseActive ? (Number.isFinite(lookState.wheel_output)
+        ? '좌우 ' + Math.round(100 * lookState.wheel_output) + '%' : '—') : reportedWheelOutput && Number.isFinite(driveState.left_speed) && Number.isFinite(driveState.right_speed)
+        ? '좌 ' + Math.round(driveState.left_speed * 100) + '% / 우 ' + Math.round(driveState.right_speed * 100) + '%' : '—';
+    }
+
+    function driveMessage(message) { document.getElementById('drive-message').textContent = message; }
+
+    function waitForRepeatFrames(repeat, stopFrameId) {
+      repeat.phase = 'verify';
+      repeat.frameCount = 0;
+      repeat.frameId = Math.max(Number.isInteger(lineFrameId) ? lineFrameId : -1, stopFrameId);
+      repeat.deadline = performance.now() + REPEAT_CHECK_MS;
+    }
+
+    function repeatStopProvesCompletion(repeat, state) {
+      const stop = state.last_stop;
+      const sign = repeat.direction === 'straight_forward' ? 1 : -1;
+      return wheelsConfirmedStopped(state) && stop && stop.cause === 'run_timeout'
+        && stop.request_id === repeat.requestId && stop.direction === repeat.direction
+        && stop.run_limit_s === STRAIGHT_TEST_DURATION_S && Number.isInteger(stop.frame_id)
+        && Number.isFinite(stop.command_elapsed_s) && stop.command_elapsed_s > 0
+        && Number.isFinite(stop.left_command) && Number.isFinite(stop.right_command)
+        && sign * stop.left_command > 0 && sign * stop.right_command > 0;
+    }
+
+    function cancelStraightRepeat(message, cause = 'repeat_cancelled') {
+      if (!straightRepeat) return;
+      straightRepeat = null;
+      if (driveSession || drivePending === 'start') stopDrive(message, false, cause);
+      else { driveMessage(message); renderDrive(); }
+    }
+
+    function receiveRepeatState(state) {
+      const repeat = straightRepeat;
+      if (!repeat) return null;
+      if (state.stop_generation !== repeat.stopGeneration || (repeat.phase === 'verify' && !wheelsConfirmedStopped(state))
+          || (state.running && (repeat.phase === 'terminal' || state.direction !== repeat.direction
+            || state.waiting_for_camera || state.waiting_for_line || state.waiting_for_control || state.error))) {
+        cancelStraightRepeat('정지 또는 주행 상태가 바뀌어 반복 시험을 종료했습니다.');
+        return '정지 또는 주행 상태가 바뀌어 반복 시험을 종료했습니다.';
+      }
+      if (repeat.phase !== 'verify' && !state.running) {
+        if (!repeatStopProvesCompletion(repeat, state)) {
+          straightRepeat = null;
+          return state.reason || '시험을 완료하지 못해 반복을 종료했습니다.';
+        }
+        repeat.direction = repeat.direction === 'straight_forward' ? 'straight_reverse' : 'straight_forward';
+        waitForRepeatFrames(repeat, state.last_stop.frame_id);
+      }
+      return repeat.phase === 'verify' ? straightTestLabel(repeat.direction) + ' 전에 새 직선 영상 3장을 확인합니다.' : null;
+    }
+
+    function inspectRepeatFrame() {
+      const repeat = straightRepeat;
+      if (!repeat) return;
+      if (!freshCenteredTape()) {
+        cancelStraightRepeat('카메라에서 중앙의 직선을 확인하지 못해 반복 시험을 종료했습니다.');
+        return;
+      }
+      if (repeat.phase !== 'verify' || lineFrameId <= repeat.frameId) return;
+      repeat.frameId = lineFrameId;
+      repeat.frameCount += 1;
+      if (repeat.frameCount >= 3) startDrive(null, {
+        direction:repeat.direction, duration_s:STRAIGHT_TEST_DURATION_S, expected_stop_generation:repeat.stopGeneration
+      }, repeat);
+    }
+
+    function clearDriveSession() {
+      driveSession = null;
+      driveRequestId = null;
+      driveReconnectMs = 0;
+      driveReconnecting = false;
+      clearTimeout(heartbeatTimer);
+    }
+
+    function acceptDriveState(state) {
+      driveStateVersion += 1;
+      driveState = state;
+      driveKnown = true;
+      if (!state.running) {
+        // A later reply from an already in-flight heartbeat must not replace
+        // this final stopped state or its reason.
+        if (driveSession) driveRevision += 1;
+        clearDriveSession();
+      } else if (state.waiting_for_control && driveSession && !driveReconnecting) {
+        beginDriveReconnect();
+      }
+      const repeatMessage = receiveRepeatState(state);
+      const fallbackMessage = driveReconnecting ? CONTROL_WAIT_MESSAGE
+        : state.waiting_for_camera ? '바퀴를 멈추고 새 카메라 영상을 기다립니다.'
+        : state.waiting_for_line ? '바퀴를 멈추고 같은 경로를 다시 찾습니다.'
+        : state.running ? '감지한 선을 따라 저속으로 이동합니다.' : '선이 감지되면 이동할 수 있습니다.';
+      driveMessage(state.error || repeatMessage || (driveReconnecting && !state.waiting_for_control ? null : state.reason) || fallbackMessage);
+      renderDrive();
+    }
+
+    async function drivePost(action, payload, keepalive, timeoutMs) {
+      const abort = new AbortController();
+      const requestTimeout = timeoutMs || (action === 'start' ? DRIVE_START_TIMEOUT_MS : DRIVE_REQUEST_TIMEOUT_MS);
+      const timeout = setTimeout(function () { abort.abort(); }, requestTimeout);
+      try {
+        const response = await fetch('/api/drive/' + action, {
+          method:'POST', headers:{'Content-Type':'application/json','X-Cube-Control':'__CONTROL_TOKEN__'},
+          body:JSON.stringify(payload || {}), signal:abort.signal, keepalive:Boolean(keepalive)
+        });
+        const state = await response.json();
+        if (!response.ok) {
+          const error = new Error(state.error || '이동 명령을 처리하지 못했습니다.');
+          error.status = response.status;
+          throw error;
+        }
+        return state;
+      } finally { clearTimeout(timeout); }
+    }
+
+    async function stopDrive(message, keepalive, cause) {
+      const requestId = driveRequestId;
+      const revision = ++driveRevision;
+      straightRepeat = null;
+      clearDriveSession();
+      drivePending = 'stop';
+      driveKnown = false;
+      driveMessage(message || '멈추기 명령을 보냈습니다. 정지 응답을 기다리고 있습니다.');
+      renderDrive();
+      try {
+        const payload = {cause:cause || 'user'};
+        if (requestId) payload.request_id = requestId;
+        const state = await drivePost('stop', payload, keepalive);
+        if (revision === driveRevision) acceptDriveState(state);
+      } catch (error) {
+        if (revision === driveRevision) {
+          driveKnown = false;
+          driveMessage('정지 응답을 받지 못했습니다. 관제 신호를 끊었으며 서버의 자동 정지와 연결 상태를 확인 중입니다.');
+        }
+      } finally {
+        if (revision === driveRevision) { drivePending = null; renderDrive(); }
+      }
+    }
+
+    function currentDriveSession(revision) {
+      return revision === driveRevision && driveSession && !document.hidden;
+    }
+
+    function rejectDriveSession(message) {
+      driveRevision += 1;
+      clearDriveSession();
+      driveKnown = false;
+      driveMessage(message);
+      renderDrive();
+    }
+
+    function beginDriveReconnect() {
+      if (!driveSession || driveReconnecting || document.hidden) return;
+      if (!driveReconnectMs) {
+        stopDrive('관제 응답이 5초간 없어 정지를 요청했습니다.', false, 'connection_lost');
+        return;
+      }
+      const revision = ++driveRevision;
+      clearTimeout(heartbeatTimer);
+      driveReconnecting = true;
+      if (!driveState.waiting_for_control) driveKnown = false;
+      driveMessage(CONTROL_WAIT_MESSAGE);
+      renderDrive();
+      reconnectDrive(revision);
+    }
+
+    function expireDriveReconnect() {
+      if (!driveReconnecting || performance.now() - heartbeatLastAck < driveReconnectMs) return false;
+      stopDrive('관제 재연결 시간을 넘겨 이동 요청을 종료합니다.', false, 'connection_lost');
+      return true;
+    }
+
+    async function reconnectDrive(revision, phase = 'probe', proof = null) {
+      if (!currentDriveSession(revision) || !driveReconnecting || expireDriveReconnect()) return;
+      const payload = {session_id:driveSession};
+      if (phase !== 'confirm') payload.reconnect = phase;
+      if (phase === 'resume') payload.resume_challenge = proof;
+      if (phase === 'confirm') payload.resume_confirmation = proof;
+      try {
+        const state = await drivePost('heartbeat', payload, false, CONTROL_RECONNECT_REQUEST_MS);
+        if (!currentDriveSession(revision) || expireDriveReconnect()) return;
+        if (!state.running) {
+          acceptDriveState(state);
+          return;
+        }
+        if (phase === 'confirm' && !state.armed && !state.waiting_for_control) {
+          driveReconnecting = false;
+          heartbeatLastAck = performance.now();
+          acceptDriveState(state);
+          heartbeatTimer = setTimeout(function () { heartbeat(revision); }, 400);
+          return;
+        }
+        acceptDriveState(state);
+        if (phase === 'probe' && state.waiting_for_control && typeof state.resume_challenge === 'string' && state.resume_challenge) {
+          reconnectDrive(revision, 'resume', state.resume_challenge);
+          return;
+        }
+        if (phase === 'resume' && state.armed && typeof state.resume_confirmation === 'string' && state.resume_confirmation) {
+          reconnectDrive(revision, 'confirm', state.resume_confirmation);
+          return;
+        }
+      } catch (error) {
+        if (!currentDriveSession(revision) || expireDriveReconnect()) return;
+        if (phase === 'probe' && error.status && error.status < 500) {
+          rejectDriveSession(error.message);
+          return;
+        }
+        driveKnown = false;
+        driveMessage(CONTROL_WAIT_MESSAGE);
+        renderDrive();
+      }
+      // An uncertain reply never advances the handshake. A new probe parks
+      // the robot and obtains fresh proof before requesting motion again.
+      heartbeatTimer = setTimeout(function () { reconnectDrive(revision); }, 300);
+    }
+
+    async function heartbeat(revision) {
+      if (!currentDriveSession(revision) || driveReconnecting) return;
+      if (performance.now() - heartbeatLastAck >= CONTROL_ACK_TIMEOUT_MS) {
+        beginDriveReconnect();
+        return;
+      }
+      const started = performance.now();
+      try {
+        const state = await drivePost('heartbeat', {session_id:driveSession});
+        if (!currentDriveSession(revision)) return;
+        if (!state.waiting_for_control) heartbeatLastAck = performance.now();
+        acceptDriveState(state);
+        if (currentDriveSession(revision)) heartbeatTimer = setTimeout(function () { heartbeat(revision); }, Math.max(0, 400 - (performance.now() - started)));
+      } catch (error) {
+        if (!currentDriveSession(revision)) return;
+        if (straightRepeat && error.status === 409) {
+          // A timeout can retire the lease before the next heartbeat. Only a
+          // matching final drive status may authorize another test leg.
+          driveRevision += 1;
+          clearDriveSession();
+          driveKnown = false;
+          straightRepeat.phase = 'terminal';
+          straightRepeat.deadline = performance.now() + REPEAT_CHECK_MS;
+          driveMessage('직선 시험의 종료 상태를 확인합니다.');
+          renderDrive();
+        } else if (straightRepeat) {
+          cancelStraightRepeat('관제 응답을 잃어 반복 시험을 종료했습니다.', 'connection_lost');
+        } else if (error.status && error.status < 500) {
+          // An expired/rejected session cannot be renewed. Read its final state
+          // without overwriting the server's original automatic stop reason.
+          rejectDriveSession(error.message);
+        } else if (performance.now() - heartbeatLastAck >= CONTROL_ACK_TIMEOUT_MS) {
+          beginDriveReconnect();
+        } else {
+          driveKnown = false;
+          driveMessage('관제 응답이 지연되어 다시 확인 중입니다.');
+          renderDrive();
+          heartbeatTimer = setTimeout(function () { heartbeat(revision); }, 250);
+        }
+      }
+    }
+
+    async function startDrive(button, options, repeat = null) {
+      if (button ? button.disabled : repeat !== straightRepeat || document.hidden || !driveKnown
+          || drivePending || driveSession || !wheelsConfirmedStopped(driveState) || !freshCenteredTape()) return;
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      const requestId = Array.from(bytes, function (value) { return value.toString(16).padStart(2,'0'); }).join('');
+      if (repeat) {
+        repeat.phase = 'leg';
+        repeat.requestId = requestId;
+      }
+      const revision = ++driveRevision;
+      driveRequestId = requestId;
+      drivePending = 'start';
+      renderDrive();
+      const testLabel = straightTestLabel(options.direction);
+      driveMessage(testLabel ? testLabel + '을 요청했습니다.' : '선을 따라 이동하도록 요청했습니다.');
+      try {
+        const state = await drivePost('start', Object.assign({request_id:requestId}, options));
+        if (revision !== driveRevision) return;
+        if (!state.session_id || !state.running) throw new Error(state.error || state.reason || '이동을 시작하지 못했습니다.');
+        if (options.direction && state.direction !== options.direction) throw new Error('젯봇이 요청한 시험 방향을 확인하지 못했습니다.');
+        if (repeat && (repeat !== straightRepeat || state.stop_generation !== repeat.stopGeneration
+            || document.hidden || !freshCenteredTape())) throw new Error('반복 시험의 정지 상태와 새 직선 영상을 다시 확인하세요.');
+        driveSession = state.session_id;
+        heartbeatLastAck = performance.now();
+        const reconnectMs = state.control_reconnect_timeout_s * 1000;
+        driveReconnectMs = state.continuous === true && Number.isFinite(reconnectMs) && reconnectMs > CONTROL_ACK_TIMEOUT_MS
+          ? Math.min(reconnectMs, CONTROL_RECONNECT_LIMIT_MS) : 0;
+        acceptDriveState(state);
+        drivePending = null;
+        renderDrive();
+        heartbeat(revision);
+      } catch (error) {
+        if (revision === driveRevision) {
+          const stopRevision = driveRevision + 1;
+          await stopDrive('시작 응답을 확인하지 못해 정지를 요청했습니다.', false, 'start_failed');
+          if (driveRevision === stopRevision) driveMessage(error.name === 'AbortError' ? '시작 응답 시간이 초과되었습니다. 이동 상태를 확인해 주세요.' : error.message);
+        }
+      } finally {
+        if (revision === driveRevision) { drivePending = null; renderDrive(); }
+      }
+    }
+    driveStart.onclick = function () { return startDrive(driveStart, {continuous:true}); };
+    driveForwardTest.onclick = function () {
+      return startDrive(driveForwardTest, {direction:'straight_forward', duration_s:STRAIGHT_TEST_DURATION_S});
+    };
+    driveReverseTest.onclick = function () {
+      return startDrive(driveReverseTest, {direction:'straight_reverse', duration_s:STRAIGHT_TEST_DURATION_S});
+    };
+    driveRepeatTest.onclick = function () {
+      if (driveRepeatTest.disabled) return;
+      straightRepeat = {direction:'straight_forward', stopGeneration:driveState.stop_generation};
+      waitForRepeatFrames(straightRepeat, -1);
+      driveMessage('반복 시험을 시작하기 전에 새 직선 영상 3장을 확인합니다.');
+      renderDrive();
+    };
+    driveStop.onclick = function () {
+      if ((lookState && lookState.busy) || unresolvedLookId) commandLook('stop');
+      stopDrive();
+    };
+
+    async function pollDrive() {
+      const revision = driveRevision;
+      const stateVersion = driveStateVersion;
+      const abort = new AbortController();
+      const timeout = setTimeout(function () { abort.abort(); }, DRIVE_REQUEST_TIMEOUT_MS);
+      try {
+        const response = await fetch('/api/drive/status', {cache:'no-store',signal:abort.signal});
+        if (!response.ok) throw new Error('이동 상태 응답 오류');
+        const state = await response.json();
+        if (revision === driveRevision && stateVersion === driveStateVersion && !drivePending) acceptDriveState(state);
+      } catch (error) {
+        if (revision === driveRevision && stateVersion === driveStateVersion && !drivePending) {
+          driveKnown = false;
+          if (straightRepeat) cancelStraightRepeat('이동 상태를 확인하지 못해 반복 시험을 종료했습니다.', 'connection_lost');
+          else if (driveReconnecting) driveMessage(CONTROL_WAIT_MESSAGE);
+          else if (driveSession) driveMessage('이동 상태 표시가 지연되고 있습니다. 관제 신호는 별도로 전송합니다.');
+          else driveMessage('이동 상태에 연결할 수 없습니다. 젯봇 연결을 확인해 주세요.');
+          renderDrive();
+        }
+      } finally { clearTimeout(timeout); setTimeout(pollDrive, driveReconnecting ? CONTROL_RECONNECT_POLL_MS : 600); }
+    }
+    function leaveDrive() {
+      const id = unresolvedLookId || (lookState && lookState.busy && lookState.request_id === ownLookId && ownLookId);
+      if (id) fetch('/api/look-around/stop', {method:'POST', keepalive:true,
+        headers:{'Content-Type':'application/json','X-Cube-Control':'__CONTROL_TOKEN__'},
+        body:JSON.stringify({request_id:id})}).catch(() => {});
+      if (straightRepeat || driveSession || drivePending === 'start') stopDrive('화면을 벗어나 정지를 요청했습니다.', true, 'page_hidden');
+    }
+    window.addEventListener('pagehide', leaveDrive);
+    document.addEventListener('visibilitychange', function () { if (document.hidden) leaveDrive(); renderDrive(); });
+    setInterval(function () {
+      if (straightRepeat && (!freshCenteredTape() || (straightRepeat.phase !== 'leg' && performance.now() >= straightRepeat.deadline))) {
+        cancelStraightRepeat('정지 상태와 새 직선 영상을 확인하지 못해 반복 시험을 종료했습니다.');
+      }
+      if (driveReconnecting) expireDriveReconnect();
+      else if (driveSession && performance.now() - heartbeatLastAck >= CONTROL_ACK_TIMEOUT_MS) beginDriveReconnect();
+      renderDrive();
+    }, 200);
+    pollDrive();
+
+    function warehouseNote(state) {
+      if (!state) return '중앙 기준 저장 상태를 확인하고 있습니다.';
+      const last = state.last_warehouse_teach;
+      if (last && last.phase === 'running') return '중앙 기준 저장 중 · ' + last.stage;
+      if (last && last.phase === 'fault') {
+        return (state.warehouse_reference_saved ? '이전 기준 사용 가능 · 새 기준 저장 실패. ' : '중앙 기준 저장 실패 · ') +
+          (last.error || '오른쪽 창고 테두리가 보이는지 확인하고 다시 저장하세요.');
+      }
+      if (state.warehouse_reference_saved) return '중앙 기준이 저장됐습니다. ‘창고 주시’를 누르면 차체 위치를 맞춥니다.';
+      if (last && last.phase === 'stopped') return '중앙 기준 저장이 중단됐습니다. ‘중앙 기준 저장’을 다시 누르세요.';
+      return '통로에서 젯봇 본체 중심을 오른쪽 칸 중앙과 나란히 놓고 ‘중앙 기준 저장’을 누르세요.';
+    }
+
+    function warehouseTilt(degrees) {
+      const tilt = Math.round(degrees * 10) / 10;
+      const mark = tilt < 0 ? '/' : tilt > 0 ? '\\' : '│';
+      return mark + ' ' + Math.abs(tilt).toFixed(1) + '°';
+    }
+
+    function warehouseStatus(state) {
+      const pulses = (state.wheel_pulses || []).filter(p => p.command_accepted);
+      const summary = [[1, '전진'], [-1, '후진']].map(([sign, label]) => {
+        const count = pulses.filter(p => sign * p.motor_output > 0).length;
+        return count ? label + ' ' + count + '회' : '';
+      }).filter(Boolean).join(', ');
+      const alignment = state.alignment;
+      const sides = alignment && Number.isFinite(alignment.left_tilt_deg) && Number.isFinite(alignment.right_tilt_deg)
+        ? '마지막 옆선 기울기(세로 기준) 왼쪽 ' + warehouseTilt(alignment.left_tilt_deg) +
+          ', 오른쪽 ' + warehouseTilt(alignment.right_tilt_deg) : '';
+      const offset = alignment && alignment.reachable && Number.isFinite(alignment.along)
+        ? '마지막 측정 오차 ' + Math.round(100 * Math.abs(alignment.along)) + '% (창고 테두리 폭 기준)' : '';
+      let status;
+      if (state.error) status = '창고 정렬 중단 · ' + state.error;
+      else if (state.busy) status = state.stage || '창고 위치 확인 중';
+      else if (state.phase === 'done' && state.chassis_aligned) status = summary
+        ? '차체 중앙 정렬 완료' : '이미 창고 중앙입니다. 바퀴 이동 0회';
+      else if (state.phase === 'done') return '차체가 다시 이동했습니다. 창고 중앙 위치를 다시 확인하세요.';
+      else return '창고 정렬이 중단됐습니다.';
+      return [status, summary, sides, offset].filter(Boolean).join(' · ');
+    }
+
+    function renderLook() {
+      const note = document.getElementById('warehouse-note');
+      const text = warehouseNote(lookKnown ? lookState : null);
+      if (note.textContent !== text) note.textContent = text;
+      let message;
+      const targetLabel = lookState && lookLabels[lookState.direction];
+      if (lookPending) message = lookPending === 'stop' ? '관절 정지 요청 중'
+        : unresolvedLookDirection ? lookLabels[unresolvedLookDirection] + ' 이동 요청 중' : '둘러보기 시작 요청 중';
+      else if (lookCommandError) message = lookCommandError;
+      else if (!lookKnown) message = '카메라 관절 상태를 확인할 수 없습니다.';
+      else if (lookState.direction === 'warehouse') message = warehouseStatus(lookState);
+      else if (lookState.error) message = '카메라 동작 중단 · ' + lookState.error;
+      else if (String(lookState.direction).startsWith('stack_') && (lookState.busy || lookState.phase === 'done'))
+        message = lookState.stage || targetLabel;
+      else if ((lookState.direction === 'carry_raise' || lookState.direction === 'carry_return')
+          && (lookState.busy || lookState.phase === 'done')) message = lookState.stage || targetLabel;
+      else if (lookState.direction === 'warehouse_teach' && lookState.busy) message = lookState.stage || '오른쪽에서 창고 칸을 찾는 중';
+      else if (lookState.direction === 'warehouse_teach' && lookState.phase === 'done') message = '중앙 기준을 저장했습니다. 이제 창고 주시를 사용할 수 있습니다.';
+      else if (lookState.busy && targetLabel) message = targetLabel + ' 방향으로 이동 및 영상 확인 중';
+      else if (lookState.phase === 'done' && targetLabel) message = targetLabel + ' 방향 유지 · 영상 확인 완료';
+      else if (lookState.busy) {
+        const count = lookState.observations;
+        if (count === 4) message = '영상 확인 4/4 · 시작 위치로 복귀 중';
+        else if (Number.isInteger(count) && count >= 0 && count < 4) {
+          const cycle = Math.floor(count / 2) + 1;
+          const target = count % 2 === 0 ? '오른쪽 +90°' : '왼쪽 −90°';
+          message = '둘러보기 ' + cycle + '/2회 · 목표 ' + target + ' · 영상 확인 ' + count + '/4';
+        } else message = '둘러보기 진행 중';
+      } else {
+        message = {done:'둘러보기 2회 완료 · 시작 위치로 복귀했습니다.', stopped:'카메라 관절을 정지했습니다.',
+          fault:'카메라 관절 상태를 확인해 주세요.'}[lookState.phase] || '카메라 대기';
+      }
+      if (lookStatus.textContent !== message) lookStatus.textContent = message;
+      renderDrive();
+    }
+
+    async function lookRequest(action, requestId, direction = null) {
+      const abort = new AbortController();
+      const timeout = setTimeout(() => abort.abort(), 5000);
+      try {
+        const options = {cache:'no-store', signal:abort.signal};
+        if (action !== 'status') {
+          options.method = 'POST';
+          options.headers = {'Content-Type':'application/json', 'X-Cube-Control':'__CONTROL_TOKEN__'};
+          const payload = requestId ? {request_id:requestId} : {};
+          if (action === 'start' && direction !== null) payload.direction = direction;
+          options.body = JSON.stringify(payload);
+        }
+        const response = await fetch('/api/look-around/' + action, options);
+        const state = await response.json();
+        if (!response.ok) {
+          const error = new Error(state.error || '둘러보기 요청을 처리하지 못했습니다.');
+          error.status = response.status;
+          throw error;
+        }
+        return state;
+      } finally { clearTimeout(timeout); }
+    }
+
+    async function commandLook(action, direction = null, lateStopId = null) {
+      const button = action === 'stop' ? lookStop : (direction ? lookButtons[direction] : lookStart);
+      if (!lateStopId && button.disabled) return;
+      const requestId = action === 'start' ? (unresolvedLookId || newControlRequestId())
+        : (lateStopId || unresolvedLookId || (lookState && lookState.busy && lookState.request_id));
+      const revision = ++lookRevision;
+      lookPending = action;
+      if (action === 'start') {
+        lookStartInFlight = true;
+        ownLookId = requestId;
+        unresolvedLookId = requestId;
+        unresolvedLookDirection = direction;
+      }
+      lookCommandError = '';
+      renderLook();
+      try {
+        const state = await lookRequest(action, requestId, direction);
+        if (revision === lookRevision) {
+          lookState = state; lookKnown = true;
+          if (unresolvedLookId === state.request_id) unresolvedLookId = null;
+        }
+        // STOP may reach the server before a delayed START. Once that START
+        // is acknowledged as running, send STOP again in the new order.
+        else if (action === 'start' && state.busy) await commandLook('stop', null, requestId);
+      } catch (error) {
+        if (revision === lookRevision) {
+          lookKnown = false;
+          if (action === 'start' && error.status >= 400 && error.status < 500) unresolvedLookId = null;
+          lookCommandError = error.name === 'AbortError' ? '응답 시간이 지났습니다. 카메라 관절 상태를 다시 확인합니다.' : error.message;
+        }
+      } finally {
+        if (action === 'start') lookStartInFlight = false;
+        if (revision === lookRevision) lookPending = null;
+        renderLook();
+      }
+    }
+    lookStart.onclick = () => commandLook('start');
+    for (const direction of Object.keys(lookButtons)) {
+      lookButtons[direction].onclick = () => commandLook('start', direction);
+    }
+    lookStop.onclick = () => commandLook('stop');
+    async function pollLook() {
+      const revision = lookRevision;
+      try {
+        if (!lookPending) {
+          const state = await lookRequest('status');
+          if (revision === lookRevision) {
+            if (state.busy || (lookState && lookState.phase !== state.phase)) lookCommandError = '';
+            if (unresolvedLookId === state.request_id) unresolvedLookId = null;
+            lookState = state;
+            lookKnown = true;
+            renderLook();
+          }
+        }
+      } catch (error) {
+        if (revision === lookRevision) { lookKnown = false; renderLook(); }
+      } finally { setTimeout(pollLook, lookState && lookState.busy ? 450 : 1500); }
+    }
+    pollLook();
+
+    function showUnavailable(message, connecting) {
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      canvas.hidden = true;
+      canvas.setAttribute('aria-label', '현재 카메라 영상을 받을 수 없습니다');
+      elements.waiting.hidden = false;
+      elements['waiting-title'].textContent = connecting ? '카메라를 연결하고 있습니다' : '카메라 영상을 기다리고 있습니다';
+      elements['waiting-message'].textContent = message;
+      elements.connection.classList.remove('live');
+      elements['connection-text'].textContent = connecting ? '카메라 연결 중' : '영상 연결 대기';
+      elements['live-tag'].classList.remove('active');
+      elements['live-tag'].textContent = 'WAITING';
+      elements.metrics.textContent = '— × — · — FPS';
+      lineFrame = null;
+      lineFrameId = null;
+      cancelStraightRepeat('카메라 영상을 잃어 반복 시험을 종료했습니다.');
+      renderDrive();
+      // A delayed browser image is not the onboard camera's freshness signal.
+      // The JetBot controller decides when to pause or end movement.
+    }
+
+    function loadImage(base64) {
+      return new Promise(function (resolve, reject) {
+        const image = new Image();
+        image.onload = function () { resolve(image); };
+        image.onerror = function () { reject(new Error('영상 프레임을 읽지 못했습니다. 자동으로 다시 연결합니다.')); };
+        image.src = 'data:image/jpeg;base64,' + base64;
+      });
+    }
+
+    function confirmedOverlayTrack(frame) {
+      if (!driveKnown || drivePending || driveReconnecting || driveState.error || driveState.armed
+          || driveState.waiting_for_camera || driveState.waiting_for_line || driveState.waiting_for_control) return null;
+      if (driveState.running) {
+        const selected = driveState.line;
+        if (!selected || !selected.found) return null;
+        const freshLimit = Number.isFinite(driveState.frame_timeout_s) ? 1000 * driveState.frame_timeout_s : 750;
+        if (Number.isInteger(frame.frame_id) && frame.frame_id === driveState.line_frame_id
+            && Date.now() - lineUpdated <= freshLimit) return selected;
+        // A branch choice from a different frame may be on the wrong side of
+        // the current image. Only an independently confirmed strip remains.
+        if (driveState.fork_side || selected.partial_track) return null;
+      }
+      return directTape(lineFrame);
+    }
+
+    function strokeTrack(points, color, width) {
+      context.strokeStyle = color;
+      context.lineWidth = width;
+      context.beginPath();
+      context.moveTo(points[0].x, points[0].y);
+      for (const point of points.slice(1)) context.lineTo(point.x, point.y);
+      context.stroke();
+    }
+
+    function drawFrame(image, frame) {
+      const width = Number(frame.width);
+      const height = Number(frame.height);
+      if (!(width > 0 && height > 0)) throw new Error('영상 크기를 확인하지 못했습니다.');
+      if (canvas.width !== width || canvas.height !== height) {
+        canvas.width = width;
+        canvas.height = height;
+      }
+      context.drawImage(image, 0, 0, width, height);
+      lineFrame = frame.line || null;
+      lineFrameId = frame.frame_id;
+      lineUpdated = lastSuccess;
+      const renderedLine = showOverlay ? confirmedOverlayTrack(frame) : null;
+      const roi = (renderedLine && renderedLine.roi) || (lineFrame && lineFrame.roi);
+      if (showOverlay && roi) {
+        context.save();
+        context.strokeStyle = renderedLine ? '#46dec4aa' : '#8aa9b84d';
+        context.lineWidth = 1;
+        context.setLineDash([6, 6]);
+        context.strokeRect(roi.x, roi.y, roi.width, roi.height);
+        context.setLineDash([]);
+        const contextPoints = renderedLine && renderedLine.context_points;
+        if (Array.isArray(contextPoints) && contextPoints.length >= 2) {
+          strokeTrack(contextPoints, '#46dec4cc', 2);
+        }
+        const points = renderedLine && renderedLine.points;
+        if (Array.isArray(points) && points.length) {
+          strokeTrack(points, '#46dec4', 3);
+          context.fillStyle = '#46dec4';
+          points.forEach(function (point) { context.beginPath(); context.arc(point.x, point.y, 5, 0, Math.PI * 2); context.fill(); });
+        }
+        context.restore();
+      }
+      let detections = frame.detections;
+      if (!Array.isArray(detections)) {
+        detections = frame.detection ? [Object.assign({ color: 'blue', label: '파란 큐브' }, frame.detection)] : [];
+      }
+      (showOverlay ? detections : []).forEach(function (box) {
+        const scale = Math.max(1, width / 640);
+        const padding = 7 * scale;
+        const labelHeight = 27 * scale;
+        context.strokeStyle = '#ff344b';
+        context.lineWidth = 3 * scale;
+        if (Array.isArray(box.faces)) {
+          box.faces.forEach(function (face) {
+            context.beginPath();
+            face.forEach(function (point, index) {
+              if (index === 0) context.moveTo(point[0], point[1]);
+              else context.lineTo(point[0], point[1]);
+            });
+            context.closePath();
+            context.stroke();
+          });
+        } else context.strokeRect(box.x, box.y, box.width, box.height);
+        context.font = '600 ' + (15 * scale) + 'px "Malgun Gothic", sans-serif';
+        const label = '[' + box.label + (box.visible_faces ? ' · ' + box.visible_faces + '면' : '') + ']';
+        const labelWidth = context.measureText(label).width + padding * 2;
+        const labelX = Math.max(0, Math.min(box.x, width - labelWidth));
+        const labelY = box.y >= labelHeight ? box.y - labelHeight : Math.max(0, box.y);
+        context.fillStyle = '#e32c43';
+        context.fillRect(labelX, labelY, labelWidth, labelHeight);
+        context.fillStyle = '#ffffff';
+        context.textBaseline = 'middle';
+        context.fillText(label, labelX + padding, labelY + labelHeight / 2);
+      });
+      canvas.hidden = false;
+      const description = detections.map(function (box) {
+        return box.label + ' 감지됨. 중심 X ' + Math.round(box.cx) + ', Y ' + Math.round(box.cy);
+      }).join('. ');
+      canvas.setAttribute('aria-label', '실시간 카메라 영상. ' + (description || '감지된 대상 없음'));
+      elements.waiting.hidden = true;
+      elements.connection.classList.add('live');
+      elements['connection-text'].textContent = '카메라 연결됨';
+      elements['live-tag'].classList.add('active');
+      elements['live-tag'].textContent = 'LIVE';
+      const fps = Number(frame.fps);
+      elements.metrics.textContent = width + ' × ' + height + ' · ' + (Number.isFinite(fps) ? fps.toFixed(1) : '—') + ' FPS';
+      inspectRepeatFrame();
+      renderDrive();
+    }
+
+    async function poll(currentGeneration) {
+      const startedAt = Date.now();
+      const requestController = new AbortController();
+      controller = requestController;
+      const timeout = setTimeout(function () { requestController.abort(); }, 4000);
+      let nextDelay = 125;
+      try {
+        const response = await fetch('/api/frame', { cache: 'no-store', signal: requestController.signal });
+        if (!response.ok) throw new Error('영상 서버 응답을 기다리고 있습니다. 자동으로 다시 연결합니다.');
+        const frame = await response.json();
+        if (currentGeneration !== generation) return;
+        if (!frame.camera || !frame.camera.ok || !frame.jpeg) {
+          throw new Error(frame.camera && frame.camera.message ? frame.camera.message : '카메라 연결을 확인해 주세요. 연결되면 영상이 자동으로 표시됩니다.');
+        }
+        if (!Number.isFinite(frame.age_ms) || frame.age_ms > 2000) {
+          throw new Error('새 영상이 도착하지 않고 있습니다. 자동으로 다시 연결합니다.');
+        }
+        const image = await loadImage(frame.jpeg);
+        if (currentGeneration !== generation) return;
+        if (Date.now() - startedAt + frame.age_ms > 2000) {
+          throw new Error('영상 수신이 지연되고 있습니다. 새 프레임을 기다립니다.');
+        }
+        if (frame.frame_id !== lastFrameId) {
+          lastFrameId = frame.frame_id;
+          lastSuccess = startedAt - frame.age_ms;
+        }
+        if (Date.now() - lastSuccess > 2000) {
+          throw new Error('카메라 영상이 멈췄습니다. 새 프레임을 기다립니다.');
+        }
+        drawFrame(image, frame);
+      } catch (error) {
+        if (currentGeneration !== generation) return;
+        const message = error.name === 'AbortError' ? '영상 서버 연결 시간이 초과되었습니다. 자동으로 다시 연결합니다.' : error.message;
+        showUnavailable(message, false);
+        nextDelay = 500;
+      } finally {
+        clearTimeout(timeout);
+        if (currentGeneration === generation) {
+          controller = null;
+          if (driveReconnecting) nextDelay = CONTROL_RECONNECT_POLL_MS;
+          timer = setTimeout(function () { poll(currentGeneration); }, Math.max(0, nextDelay - (Date.now() - startedAt)));
+        }
+      }
+    }
+
+    document.getElementById('reconnect').addEventListener('click', function () {
+      generation += 1;
+      clearTimeout(timer);
+      if (controller) controller.abort();
+      lastFrameId = null;
+      lastSuccess = 0;
+      showUnavailable('나노보드에서 새 영상을 보내면 여기에 표시됩니다.', true);
+      poll(generation);
+    });
+
+    setInterval(function () {
+      if (!canvas.hidden && Date.now() - lastSuccess > 2000) {
+        showUnavailable('새 영상이 도착하지 않고 있습니다. 자동으로 다시 연결합니다.', false);
+      }
+    }, 250);
+    poll(generation);
+
+  </script>
+</body>
+</html>

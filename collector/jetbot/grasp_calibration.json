@@ -1,0 +1,180 @@
+{
+  "schema_version": 1,
+  "hardware_enabled": false,
+  "verified": {
+    "joint_axes_and_zero": false,
+    "tool_contact_point": false,
+    "camera_extrinsics": false,
+    "floor_plane": false,
+    "jaw_gap_map": false,
+    "collision_envelope": false,
+    "servo_load_thresholds": false
+  },
+  "model_source": {
+    "step_sha256": "03d2d710387caf83ee87f3cf94b476d6a86e1f07c110345f363c3c7609a228ad",
+    "leaf_parts": 555,
+    "assemblies": 24,
+    "upper_arm_pivot_distance_mm": 95.0,
+    "shoulder_height_above_model_track_bottom_mm": 171.23214,
+    "elbow_to_tip_arc_center_mm": [
+      166.44288000000003,
+      -2.6017699999999877
+    ],
+    "tip_arc_center_spacing_in_snapshot_mm": 60.0886,
+    "tip_radius_mm": 5.0,
+    "max_jaw_opening_mm": null,
+    "source_parts": {
+      "upper_arm": 3,
+      "left_tip": 503,
+      "right_tip": 517,
+      "camera": 483,
+      "chassis": 498
+    },
+    "limitations": [
+      "STEP contains static assembly, not joint servo zero calibration",
+      "Tip arc center is a CAD reference, not a calibrated contact TCP",
+      "Jaw maximum opening and load/friction cannot be inferred from one pose",
+      "Servo 1/base swivel mapping and camera extrinsics are uncalibrated; planner currently holds yaw fixed"
+    ]
+  },
+  "geometry": {
+    "upper_arm_mm": 95.0,
+    "effective_forearm_mm": 166.46321,
+    "tool_pitch_offset_deg": -0.895552,
+    "shoulder_xyz_mm": [
+      0.0,
+      0.0,
+      171.23214
+    ],
+    "floor_z_mm": 0.0,
+    "joint_limits_deg": [
+      [
+        -100.0,
+        100.0
+      ],
+      [
+        -100.0,
+        100.0
+      ]
+    ],
+    "obstacle_boxes_mm": [
+      [
+        -150.0495,
+        -44.59996,
+        16.433,
+        37.3769,
+        43.80004,
+        91.5821
+      ],
+      [
+        16.55,
+        -29.59996,
+        102.6821,
+        63.8991,
+        25.80004,
+        137.6821
+      ]
+    ],
+    "arm_yaw_deg": 0.0
+  },
+  "camera": {
+    "intrinsics": [
+      [
+        397.27008162740117,
+        0.0,
+        309.892098546986
+      ],
+      [
+        0.0,
+        398.10567742823775,
+        175.15121682176633
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "distortion": [
+      -0.35519404057814385,
+      0.17333898975690834,
+      0.0015681243093950345,
+      0.0004565388464471062,
+      -0.04924062105480806
+    ],
+    "base_from_camera": null,
+    "image_size": [
+      640,
+      360
+    ],
+    "pose_ticks": {
+      "1": null,
+      "5": null
+    },
+    "pose_tolerance_ticks": 3,
+    "intrinsics_source": "/home/jetbot/cube-calib/camera_intrinsic.json"
+  },
+  "gripper": {
+    "max_opening_mm": null,
+    "gap_angle_table": [
+      [37, -12.706],
+      [45, 1.059],
+      [50, 9.106]
+    ],
+    "max_compression_mm": 1.0,
+    "closing_speed_deg_s": 5.0,
+    "observed_empty_peak_raw": 150,
+    "contact_load_raw": null,
+    "maximum_load_raw": null
+  },
+  "limits": {
+    "lateral_tolerance_mm": 5.0,
+    "link_clearance_radius_mm": 8.0,
+    "jaw_margin_mm": 3.0,
+    "min_singularity_sine": 0.15,
+    "joint_speed_deg_s": 8.0,
+    "joint_acceleration_deg_s2": 20.0,
+    "tracking_tolerance_ticks": 5,
+    "maximum_tracking_error_ticks": 28,
+    "maximum_servo_load_raw": null,
+    "maximum_frame_age_ms": 1000.0,
+    "plan_valid_seconds": 120.0,
+    "max_job_seconds": 90.0
+  },
+  "cube": {
+    "edge_mm": 30.0,
+    "dimensions_verified": true,
+    "dimensions_source": "User confirmed 30 mm on 2026-11-27"
+  },
+  "saved_cube_lift": {
+    "station": "right_warehouse",
+    "source": "cube-second-3cm-lift-2026-12-04.json",
+    "floor_shoulder_tick": 925,
+    "max_start_shoulder_tick": 930,
+    "target_shoulder_tick": 698,
+    "target_elbow_tick": 613,
+    "target_tolerance_ticks": 3,
+    "final_lead_ticks": 12,
+    "pan_ticks": [919, 925],
+    "elbow_ticks": [610, 616],
+    "camera_tilt_ticks": [459, 625],
+    "gripper_position_ticks": [407, 413],
+    "gripper_goal_tick": 398,
+    "gripper_load_raw": [130, 270]
+  },
+  "base_motion": {
+    "enabled": true,
+    "calibrated": false,
+    "speed": 0.08,
+    "max_pulse_s": 0.2,
+    "max_step_mm": 5.0,
+    "max_total_mm": 20.0,
+    "max_attempts": 4,
+    "forward_mm_s_upper": null,
+    "reverse_mm_s_upper": null,
+    "coast_mm": null,
+    "forward_sign": null,
+    "travel_q_deg": null,
+    "travel_pose_tolerance_deg": 2.0
+  }
+}
