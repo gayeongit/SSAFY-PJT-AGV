@@ -494,7 +494,7 @@ class Store:
             require(isinstance(body.get('reason'),str) and body['reason'],'실패 이유가 필요합니다.',status=422)
             if j['status']=='running':
                 db.execute("UPDATE jobs SET status='paused',reason=?,version=version+1 WHERE id=?",
-                           (actor+' · '+body['reason'][:500],j['id']))
+                           (ROLE_NAMES.get(actor,actor)+' · '+body['reason'][:500],j['id']))   # 12/07: 화면에 한글 로봇 이름
         return {'ok':True}
 
     def report(self, actor, body):
