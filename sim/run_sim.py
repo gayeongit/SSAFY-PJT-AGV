@@ -4,7 +4,7 @@
      + 월드 화면                                                     :8899
   2) 라즈베리파이 중앙 서버 (실제 agv-central 코드)                  :8900
   3) 젯봇 연결 프로그램 (실제 jetbot_supplier.py)
-  4) 쌓기 AGV 시뮬레이터 (실제 simulator.py collector)
+  4) 쌓기 연결 프로그램(실제 collector_bridge.py) + 가짜 쌓기 앱(fake_collector_app.py, :8081)
 로그는 sim/logs, 젯봇 주행 사진·기록은 실물과 같은 supplier/jetank_dispatch/data 에 저장."""
 import argparse
 import json
@@ -98,6 +98,7 @@ def main():
     p.add_argument('--fresh', action='store_true', help='이전 시뮬레이션 기록(상태·키 제외 데이터) 지우고 시작')
     p.add_argument('--auto', action='store_true', help='젯봇 화면 준비(방향·출발 칸·칸 재고·테두리 등록)를 world.json auto_setup 값으로 자동 진행 (시나리오 실행기용)')
     p.add_argument('--no-browser', action='store_true')
+    p.add_argument('--old-collector', action='store_true', help='예전 쌓기 시뮬레이터(서버에 직접 보고) 사용')
     p.add_argument('--world', default=os.path.join(SIM, 'world.json'))
     args = p.parse_args()
 
@@ -155,8 +156,15 @@ def main():
                             '--jetbot-url', 'http://127.0.0.1:8890', '--central-url', 'http://127.0.0.1:8900',
                             '--jetbot-key-file', os.path.join(PI_DATA, 'jetbot-key.txt')]
     start('jetbot_bridge', bridge_cmd, PI)
-    start('collector_sim', [PY, os.path.join(SIM, 'sim_collector.py'), '--pi', PI, '--url', 'http://127.0.0.1:8900',
-                            '--data-dir', PI_DATA, '--control', CONTROL], SIM)
+    if args.old_collector:
+        start('collector_sim', [PY, os.path.join(SIM, 'sim_collector.py'), '--pi', PI, '--url', 'http://127.0.0.1:8900',
+                                '--data-dir', PI_DATA, '--control', CONTROL], SIM)
+    else:
+        # 12/07: 실물과 같은 구성 = 실제 쌓기 연결 프로그램 + 가짜 쌓기 앱 (쌓기팀 앱의 place-cube API 흉내)
+        start('collector_app', [PY, os.path.join(SIM, 'fake_collector_app.py'), '--port', '8081', '--control', CONTROL], SIM)
+        wait_http('http://127.0.0.1:8081/', 10)
+        start('collector_bridge', [PY, 'collector_bridge.py', '--url', 'http://127.0.0.1:8900', '--app', 'http://127.0.0.1:8081',
+                                   '--data-dir', PI_DATA], PI)
 
     keys = ('젯봇 관리 화면  http://127.0.0.1:8890   관리자 키: {}\n'
             '라즈베리파이 운영 화면  http://127.0.0.1:8900   운영자 키: {}\n'

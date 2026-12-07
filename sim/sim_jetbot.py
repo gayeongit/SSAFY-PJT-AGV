@@ -103,7 +103,7 @@ def make_handler(world):
                             control[k] = body[k]
                     json.dump(control, open(CONTROL, 'w', encoding='utf-8'))
                     world.events.append((time.time(), '설정: 쌓기 측 {} · 연결 프로그램 {}'.format(
-                        {'normal': '정상', 'hold': '수거 보류', 'offline': '통신 끊김'}[control.get('collector', 'normal')],
+                        {'normal': '정상', 'hold': '수거 보류', 'offline': '통신 끊김', 'fail': '다음 1개 실패'}.get(control.get('collector', 'normal'), control.get('collector')),
                         '켜짐' if control.get('bridge', 'on') == 'on' else '꺼짐')))
                 else:
                     self.send(404, b'{}', 'application/json'); return

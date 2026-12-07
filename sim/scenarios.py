@@ -370,7 +370,20 @@ def S8(s):
     return False, '새 작업을 시작하지 못함 · 운영자 조작 {}'.format(fmt(ops))
 
 
-ALL = dict(S1=S1, S2=S2, S3=S3, S4=S4, S5=S5, S6=S6, S7=S7, S8=S8)
+def S9(s):
+    say('쌓기 측 실패 (창고에서 색을 못 찾음) → 현장 확인 후 재개: 빨강 1개')
+    s.world('/control', {'collector': 'fail'})
+    jid = s.request(L(('red', None, None)))
+    w = Watch(s, jid)
+    w.until(lambda sn, j, l, ww: j and j['status'] != 'running', 400)
+    snap, j = s.job(jid)
+    say('  중앙 표시 이유: ' + (j['reason'] or '(없음)'))
+    reason_ok = '쌓기 실패' in (j['reason'] or '')
+    ok, msg = recover_and_finish(s, w, jid)
+    return ok and reason_ok, msg + (' · 쌓기 실패 이유 표시' if reason_ok else ' · 이유가 다름')
+
+
+ALL = dict(S1=S1, S2=S2, S3=S3, S4=S4, S5=S5, S6=S6, S7=S7, S8=S8, S9=S9)
 
 
 def main():
