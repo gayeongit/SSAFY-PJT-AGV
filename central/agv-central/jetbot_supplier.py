@@ -127,7 +127,13 @@ class SupplierBridge:
                 if cycle.get('delivered') and local['phase']=='completed':
                     # A time gate for the simulated collector, not a claim that the chassis left.
                     if snap['zone']['owner']=='supplier':
-                        self.central.call('/robots/me/zone/simulation-handoff',dict(token=cycle['token'],arm_clear_confirmed=True))
+                        coll=next((r for r in snap.get('robots',[]) if r.get('id')=='collector'),{})
+                        if coll.get('mode')=='simulation':
+                            self.central.call('/robots/me/zone/simulation-handoff',dict(token=cycle['token'],arm_clear_confirmed=True))
+                        else:
+                            # 12/07: real collector. JetBot only reaches into the square with its arm and the
+                            # local phase 'completed' means the arm is back, so the square is clear for the collector.
+                            self.central.call('/robots/me/zone/exit',dict(token=cycle['token'],exit_confirmed=True))
                     self.state['cycle']=None;self.save()
                 elif local['phase'] in ('error','stopped','carrying_recovery'):
                     if job and job['status']=='paused':

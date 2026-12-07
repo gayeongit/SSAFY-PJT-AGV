@@ -272,3 +272,15 @@ def test_end_cleans_up_and_next_job_starts(tmp_path):
     assert snap['start_blockers']==[]
     n=s.create_job(dict(destination='orange',layout=[['red',None,None],[None]*3,[None]*3]),'after-end-key-1')
     tick(bridge);assert jet.starts==2
+
+
+def test_zone_released_by_exit_for_real_collector(tmp_path):
+    # 12/07: 실물 쌓기(mode hardware)면 3초 모의 인계 대신 일반 퇴장으로 인계 칸을 비운다
+    now,s,collector,jet,bridge=setup(tmp_path)
+    collector.state['seq']+=1
+    collector.api.call('/robots/me/status',dict(session=collector.state['session'],seq=collector.state['seq'],
+                       ready=True,mode='hardware',reason='실물 쌓기 앱'),'PUT')
+    bridge.tick();jet.confirmed('pick');bridge.tick();jet.confirmed('drop')
+    bridge.tick()                      # 팔 복귀(completed) 확인 즉시 퇴장
+    assert s.snapshot()['zone']['owner'] is None
+    assert s.snapshot()['jobs'][0]['units'][0]['state']=='handoff'
