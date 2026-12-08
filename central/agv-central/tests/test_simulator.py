@@ -27,7 +27,9 @@ def test_simulators_use_http_contract_and_finish(tmp_path):
         s=app.state.store
         j=s.create_job(dict(layout=[['red','blue',None],['green',None,None],[None]*3],destination='x'),'http-test-key')
         for _ in range(20):
-            for sim in sims.values():sim.tick()
+            for sim in sims.values():
+                try:sim.tick()
+                except APIError:pass      # 12/08: supplier holds the next block until the square is free
             now[0]+=1
         snap=s.snapshot()
         assert snap['jobs'][0]['status']=='completed'

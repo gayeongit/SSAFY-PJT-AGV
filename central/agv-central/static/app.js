@@ -35,7 +35,11 @@ function render(){
   }
   const blockers=online?(state?.start_blockers||[]):[];
   const why=!online?'중앙 서버 연결 끊김':openJob()?'진행 중인 작업이 있습니다 (끝나거나 종료한 뒤 시작)':!state?.destination?'공급 측 인계 장소 설정 대기':!total?'블록을 하나 이상 배치하세요':bad.length?'받침이 없는 블록이 있습니다':!state?.stock.trusted?'공급 재고 확인 필요 (젯봇 화면의 칸별 재고)':shortage?'공급 재고가 부족합니다':blockers.length?blockers.map(b=>b.text).join(' / '):'';
-  $('start').disabled=sending||!!why;$('start-reason').textContent=why?'시작할 수 없음 · '+why:'시작할 수 있습니다';$('start-reason').className='message '+(why?'error':'good');
+  // 12/08: while a job is open, show that job instead of "시작할 수 없음" (it read like the start had failed)
+  const cur=openJob();
+  $('start').disabled=sending||!!why;$('start').textContent=cur?(cur.status==='running'?'진행 중':'일시정지 중'):'작업 시작';
+  $('start-reason').textContent=cur?(cur.status==='running'?`요청한 작업 진행 중 · 적재 ${cur.placed} / ${cur.units.length} 완료`:'요청한 작업 일시정지 중 · 아래 3. 진행에서 재개하거나 종료하세요'):why?'시작할 수 없음 · '+why:'시작할 수 있습니다';
+  $('start-reason').className='message '+(cur?(cur.status==='running'?'good':'error'):why?'error':'good');
   $('stock').textContent='재고: '+Object.keys(names).map(c=>names[c]+' '+(online&&state?.stock.trusted?state.stock.counts[c]:'확인 필요')).join(' · ');
   $('destination').textContent='인계 장소: '+(({red:'빨강',blue:'파랑',green:'초록',purple:'보라',orange:'주황',yellow:'노랑'})[state?.destination]||state?.destination||'공급 측 설정 대기');
   for(const role of ['supplier','collector']){const r=state?.robots.find(x=>x.id===role);$(role).textContent=(role==='supplier'?'공급 AGV':'수거·적재 AGV')+' · '+(!online||!r?.online?'연결 끊김':r.ready?'준비 완료':'준비 미완료')+(r?.mode==='simulation'?' [모의 장비]':r?.mode==='hardware'?' [실제 JetBot]':r?.mode==='inventory_only'?' [재고 조회만 연결]':'')+(!r?.ready&&r?.online&&r?.reason?' · '+r.reason:'');$(role).className=online&&r?.ready?'good':'error';}

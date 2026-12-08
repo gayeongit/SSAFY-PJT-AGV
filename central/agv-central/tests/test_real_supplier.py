@@ -18,9 +18,9 @@ class API:
 
 class Jet:
     def __init__(self):
-        self.starts=0;self.lose_start_ack=False
+        self.starts=0;self.lose_start_ack=False;self.permit=None
         self.s=dict(mode='hardware',initialized=True,busy=False,phase='idle',carrying=None,needs_robot_review=False,
-            settings=dict(physical_heading='clockwise'),dispatch_capabilities=dict(durable_events=True),
+            settings=dict(physical_heading='clockwise'),dispatch_capabilities=dict(durable_events=True,drop_gate=True),
             preparation=dict(border_registered=True,start_confirmed=True),mission=None,dispatch_events=[],
             stations=dict(yellow=dict(role='pickup',inventory=dict(red=0,blue=1,green=0),needs_check=False),
                           orange=dict(role='dropoff',inventory=dict(red=0,blue=0,green=0),needs_check=False)))
@@ -32,13 +32,20 @@ class Jet:
         elif path=='/dispatch-ack':self.s['dispatch_events']=[e for e in self.s['dispatch_events'] if e['event_id'] not in body['event_ids']]
         elif path=='/dispatch-delete':self.s.update(mission=None,phase='idle')
         elif path=='/stop':self.s.update(busy=False,phase='stopped')
+        elif path=='/dispatch-drop-permit':
+            assert body['cycle_id']==self.s['mission']['external']['cycle_id'];self.permit=body['cycle_id']
         return copy.deepcopy(self.s)
+    def arrive(self):
+        # 12/08: at the drop station with the block, waiting for the handoff square
+        self.s.update(busy=True,phase='waiting_handoff')
     def confirmed(self,kind):
         ext=self.s['mission']['external'];u=ext['units'][0]
-        self.s['dispatch_events'].append(dict(event_id='actual-'+kind+'-12345',kind=kind,cycle_id=ext['cycle_id'],
+        if kind=='drop' and self.s['dispatch_capabilities'].get('drop_gate'):
+            assert self.permit==ext['cycle_id'], 'dropped without the handoff permit'
+        self.s['dispatch_events'].append(dict(event_id='actual-'+kind+'-'+str(self.starts)+'-12345',kind=kind,cycle_id=ext['cycle_id'],
             job_id=ext['job_id'],slot=u['slot'],attempt=u['attempt']))
         if kind=='pick':
-            self.s['stations']['yellow']['inventory']['blue']=0;self.s['carrying']={'color':'blue'}
+            self.s['stations']['yellow']['inventory']['blue']-=1;self.s['carrying']={'color':'blue'}
         else:self.s.update(busy=False,phase='completed',carrying=None)
 
 
@@ -59,6 +66,9 @@ def test_real_bridge_reports_only_actual_results_and_delays_handoff(tmp_path):
     jet.confirmed('pick');bridge.tick()
     assert s.snapshot()['stock']['counts']['blue']==0
     assert s.snapshot()['jobs'][0]['units'][0]['state']=='supplier_carry'
+    assert s.snapshot()['zone']['owner'] is None      # 12/08: no grant while fetching
+    jet.arrive();bridge.tick();assert jet.permit
+    assert s.snapshot()['zone']['owner']=='supplier'
     jet.confirmed('drop')
     with pytest.raises(APIError) as ex:bridge.tick()
     assert ex.value.body['error']=='handoff_delay'
@@ -145,7 +155,9 @@ def test_delete_retains_confirmed_carrying(tmp_path):
 
 
 def test_deleted_old_reviewed_grant_and_resolved_load_do_not_block_new_job(tmp_path):
-    now,s,collector,jet,bridge=setup(tmp_path);bridge.tick()
+    now,s,collector,jet,bridge=setup(tmp_path)
+    jet.s['dispatch_capabilities']['drop_gate']=False   # older JetBot: grant held from the cycle start
+    bridge.tick()
     jet.confirmed('pick');bridge.tick()
     j=s.snapshot()['jobs'][0];s.operator(j['id'],'delete',dict(version=j['version']))
     # Operator has already resolved the load on the real supplier UI.
@@ -191,14 +203,16 @@ def test_peer_stale_lets_current_pick_finish_then_waits(tmp_path):
     assert job['status']=='paused' and '수거·적재 AGV' in job['reason']
     assert jet.s['busy'], 'JetBot must not be stopped mid-grasp'
     jet.confirmed('pick');tick(bridge);now[0]+=1
+    jet.arrive();tick(bridge)
+    assert jet.s['busy'] and not jet.permit    # 12/08: holds the block at the drop station while paused
+    collector.tick()                          # collector back
+    j=s.snapshot()['jobs'][0]
+    s.operator(j['id'],'resume',dict(version=j['version']))
+    tick(bridge);assert jet.permit
     jet.confirmed('drop');tick(bridge);now[0]+=3;tick(bridge)
     snap=s.snapshot()
     assert snap['jobs'][0]['units'][0]['state']=='handoff'
     assert snap['zone']['owner'] is None and not snap['zone']['review']
-    assert jet.starts==1                      # no new cycle while paused
-    collector.tick()                          # collector back
-    j=s.snapshot()['jobs'][0]
-    s.operator(j['id'],'resume',dict(version=j['version']))
     collector.tick();collector.tick()
     assert s.snapshot()['jobs'][0]['status']=='completed'
 
@@ -210,26 +224,35 @@ def test_operator_pause_still_stops_at_once(tmp_path):
     assert not jet.s['busy'] and jet.s['phase']=='stopped'
 
 
-def test_second_block_waits_until_first_is_collected(tmp_path):
-    # Report #1: supplier came back with block 2 while block 1 still sat in the square.
+def test_next_block_fetched_at_once_and_waits_at_full_square(tmp_path):
+    # Report #1 (12/01) + 12/08: never two blocks in the square, but the supplier does not idle
+    # after a drop. It fetches the next block (even the next layer) and waits only at the square.
     now,s,collector,jet,bridge=setup(tmp_path)
     old=s.snapshot()['jobs'][0]
     s.operator(old['id'],'end',dict(version=old['version']));tick(bridge);tick(bridge)
     jet.s['stations']['yellow']['inventory']['blue']=2;tick(bridge)
-    j=s.create_job(dict(destination='orange',layout=[['blue','blue',None],[None]*3,[None]*3]),'two-blocks-key-1')
-    tick(bridge);jet.confirmed('pick');tick(bridge);jet.confirmed('drop');tick(bridge)
-    now[0]+=3;tick(bridge)                     # handoff done, cycle closed
+    j=s.create_job(dict(destination='orange',layout=[['blue',None,None],['blue',None,None],[None]*3]),'two-blocks-key-1')
+    tick(bridge);jet.confirmed('pick');tick(bridge);jet.arrive();tick(bridge);jet.confirmed('drop');tick(bridge)
+    now[0]+=3;tick(bridge);tick(bridge)          # (3 s is only the simulated collector's handoff timer)
+    assert jet.starts==2, 'next block (layer 2) is fetched right after the drop'
+    assert jet.s['mission']['external']['units'][0]['slot']==3
+    jet.permit=None;jet.s['carrying']=None;jet.confirmed('pick');tick(bridge)
+    jet.arrive()
     for _ in range(3):tick(bridge)
-    assert jet.starts==1, 'no second dispatch while block 1 waits in the square'
-    assert s.snapshot()['zone']['owner'] is None
-    collector.tick();collector.tick()           # collector takes block 1
-    tick(bridge);assert jet.starts==2
+    assert not jet.permit, 'block 1 still in the square: wait with block 2 in hand'
+    now[0]+=3;collector.tick()                  # collector takes block 1 out of the square
+    snap=s.snapshot();assert snap['zone']['owner'] is None
+    tick(bridge);assert jet.permit
+    jet.confirmed('drop');tick(bridge);now[0]+=3;tick(bridge)
+    for _ in range(3):collector.tick()          # stack 1, collect 2, stack 2
+    done=next(x for x in s.snapshot()['jobs'] if x['id']==j['id'])
+    assert done['status']=='completed' and done['placed']==2
 
 
 def test_drop_saved_while_bridge_down_is_accepted_after_restart(tmp_path):
     # Report #2: drop finished while the bridge was off; central paused; later report was rejected.
     now,s,collector,jet,bridge=setup(tmp_path);tick(bridge)
-    jet.confirmed('pick');tick(bridge)
+    jet.confirmed('pick');tick(bridge);jet.arrive();tick(bridge)
     jet.confirmed('drop')                       # stored on the JetBot, bridge is down now
     for _ in range(4):
         now[0]+=5;collector.tick()
@@ -280,7 +303,7 @@ def test_zone_released_by_exit_for_real_collector(tmp_path):
     collector.state['seq']+=1
     collector.api.call('/robots/me/status',dict(session=collector.state['session'],seq=collector.state['seq'],
                        ready=True,mode='hardware',reason='실물 쌓기 앱'),'PUT')
-    bridge.tick();jet.confirmed('pick');bridge.tick();jet.confirmed('drop')
+    bridge.tick();jet.confirmed('pick');bridge.tick();jet.arrive();bridge.tick();jet.confirmed('drop')
     bridge.tick()                      # 팔 복귀(completed) 확인 즉시 퇴장
     assert s.snapshot()['zone']['owner'] is None
     assert s.snapshot()['jobs'][0]['units'][0]['state']=='handoff'
@@ -290,6 +313,7 @@ def test_end_right_after_start_releases_grant_with_real_collector(tmp_path):
     # 12/08: 시작 직후 운영자 정지 -> 종료. 공급 AGV 가 예약만 하고 안 들어간 인계 칸은
     # 쌓기 쪽이 실물(mode hardware)이어도 풀려야 다음 작업을 시작할 수 있다.
     now,s,collector,jet,bridge=setup(tmp_path)
+    jet.s['dispatch_capabilities']['drop_gate']=False   # 12/08: older JetBot -> grant taken at cycle start
     collector.state['seq']+=1
     collector.api.call('/robots/me/status',dict(session=collector.state['session'],seq=collector.state['seq'],
                        ready=True,mode='hardware',reason='실물 쌓기 앱'),'PUT')
@@ -303,3 +327,40 @@ def test_end_right_after_start_releases_grant_with_real_collector(tmp_path):
     snap=s.snapshot()
     assert snap['zone']['owner'] is None
     assert not any('인계 구역' in b['text'] for b in snap['start_blockers'])
+
+
+# ---- 12/08 ----
+
+def test_jetbot_continue_resumes_central(tmp_path):
+    # 12/08 log: lap failure -> stock refilled -> '멈춘 작업 이어서 시작' on the JetBot.
+    # Central stayed paused for 3.5 min until a separate [재개].
+    now,s,collector,jet,bridge=setup(tmp_path);tick(bridge)
+    jet.s.update(busy=False,phase='error',alert='한 바퀴 동안 blue 수거 실패',
+                 preparation=dict(border_registered=True,start_confirmed=False))
+    tick(bridge);tick(bridge)
+    assert s.snapshot()['jobs'][0]['status']=='paused'
+    jet.s.update(busy=True,phase='searching',alert=None)       # continued on the JetBot screen
+    tick(bridge)
+    j=s.snapshot()['jobs'][0]
+    assert j['status']=='running' and j['reason']==''
+    jet.confirmed('pick');tick(bridge);jet.arrive();tick(bridge);assert jet.permit
+
+
+def test_operator_pause_is_not_resumed_from_jetbot(tmp_path):
+    now,s,collector,jet,bridge=setup(tmp_path);tick(bridge)
+    j=s.snapshot()['jobs'][0];s.operator(j['id'],'pause',dict(version=j['version']))
+    tick(bridge);tick(bridge)
+    jet.s.update(busy=True,phase='searching')                 # someone continues on the JetBot
+    tick(bridge)
+    assert s.snapshot()['jobs'][0]['status']=='paused'
+    assert not jet.s['busy'], 'operator stop wins'
+
+
+def test_robot_resume_only_for_own_failure(tmp_path):
+    from dispatch.domain import Conflict
+    now,s,collector,jet,bridge=setup(tmp_path);tick(bridge)
+    j=s.snapshot()['jobs'][0]
+    s.robot_fault('collector',dict(job_id=j['id'],reason='쌓기 실패'))
+    with pytest.raises(Conflict) as ex:s.robot_resume('supplier',dict(job_id=j['id']))
+    assert ex.value.code=='not_own_pause'
+    assert s.robot_resume('collector',dict(job_id=j['id']))['status']=='running'

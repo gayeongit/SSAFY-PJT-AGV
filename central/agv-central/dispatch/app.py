@@ -122,6 +122,10 @@ def create_app(data_dir='data', max_age=15, tokens=None, clock=None):
     def fault(body:dict=Body(...),role=Depends(robot)):
         return store.robot_fault(role,body)
 
+    @app.post('/api/v1/robots/me/resume')
+    def robot_resume(body:dict=Body(...),role=Depends(robot)):
+        return store.robot_resume(role,body)
+
     @app.post('/api/v1/robots/me/events')
     def event(body: dict = Body(...), role=Depends(robot)):
         return store.report(role, body)
