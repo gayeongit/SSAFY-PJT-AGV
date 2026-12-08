@@ -19,6 +19,15 @@
    - 화면 표시 전용입니다. 블록 배정·인계 칸 사용권 같은 판단에는 쓰지 않습니다.
    - 값이 이상하면 버리기만 하고 상태 보고는 그대로 받습니다(준비 상태에 영향 없음). 예전 연결 프로그램처럼 안 보내도 됩니다.
 
+## LCD 화면 `agv-display` (12/08)
+
+라즈베리파이 800×480 터치 LCD에 띄울 화면 앱(QML, PySide6로 실행)을 `central/agv-display` 에 넣었습니다. **실물 LCD 확인 전**이라 main 에는 central 을 합칠 때 같이 들어갑니다.
+
+- 모양 만들기(얹기·빼기·되돌리기·비우기) → 길게 눌러 시작 → 진행(트랙 지도, 적재 수, 탑) → 멈춤(누가·왜·할 일) → 완료 → 대기 화면
+- 운영 화면과 같은 API(`/state`, `/requests`)를 운영자 키로 씁니다. 12/02 이후 서버가 필요합니다.
+- 공급 AGV 위치는 위 4번(`robots[supplier]` 의 station·phase·heading)으로 지도에서 움직입니다. 칸 사이 시간은 실제 도착 시각으로 배워 `segment_times.ini` 에 저장(저장소에는 안 올림)
+- 실행: `cd central/agv-display` → `python run.py` (데모) / `python run.py --live --url http://서버:8900 --key 운영자키 --fullscreen`. 자세한 건 `agv-display/README.md`
+
 ## 쌓기 연결 프로그램 `collector_bridge.py` (12/07)
 
 쌓기팀 젯봇 앱(`collector/jetbot/app.py`, 포트 8080)을 통합 서버에 붙이는 프로그램입니다. 우리 젯봇의 `jetbot_supplier.py` 와 같은 역할이고, 쌓기팀 코드는 고치지 않습니다.

@@ -1,0 +1,16 @@
+singleton Theme 1.0 Theme.qml
+Store 1.0 Store.qml
+IsoCube 1.0 IsoCube.qml
+Tower 1.0 Tower.qml
+TrackMap 1.0 TrackMap.qml
+StatusBar 1.0 StatusBar.qml
+BuildPanel 1.0 BuildPanel.qml
+ProgressPanel 1.0 ProgressPanel.qml
+PausePanel 1.0 PausePanel.qml
+DonePanel 1.0 DonePanel.qml
+DeviceSheet 1.0 DeviceSheet.qml
+IdleScreen 1.0 IdleScreen.qml
+HoldButton 1.0 HoldButton.qml
+Confetti 1.0 Confetti.qml
+LogoBlocks 1.0 LogoBlocks.qml
+IconButton 1.0 IconButton.qml

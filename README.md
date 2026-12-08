@@ -7,7 +7,7 @@ SSAFY 1학기 관통 프로젝트. 공급 AGV(JETANK)가 블록을 집어 놓기
 | 폴더 | 내용 | 실행 위치 |
 |---|---|---|
 | `supplier/` | 공급 AGV 코드 (`jetank_dispatch`, 관리 화면 :8890) | 젯봇 |
-| `central/` | 통합 서버 (`agv-central`, 운영 화면 :8900) + 젯봇 연결 프로그램 | 라즈베리파이 |
+| `central/` | 통합 서버 (`agv-central`, 운영 화면 :8900) + 젯봇 연결 프로그램 + LCD 화면 (`agv-display`, 12/08) | 라즈베리파이 |
 | `collector/` | 쌓기 로봇 코드 (쌓기팀) | 쌓기 로봇 |
 
 실행 방법: [RUN_GUIDE.md](RUN_GUIDE.md)
