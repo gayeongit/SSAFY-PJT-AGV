@@ -284,3 +284,22 @@ def test_zone_released_by_exit_for_real_collector(tmp_path):
     bridge.tick()                      # 팔 복귀(completed) 확인 즉시 퇴장
     assert s.snapshot()['zone']['owner'] is None
     assert s.snapshot()['jobs'][0]['units'][0]['state']=='handoff'
+
+
+def test_end_right_after_start_releases_grant_with_real_collector(tmp_path):
+    # 12/08: 시작 직후 운영자 정지 -> 종료. 공급 AGV 가 예약만 하고 안 들어간 인계 칸은
+    # 쌓기 쪽이 실물(mode hardware)이어도 풀려야 다음 작업을 시작할 수 있다.
+    now,s,collector,jet,bridge=setup(tmp_path)
+    collector.state['seq']+=1
+    collector.api.call('/robots/me/status',dict(session=collector.state['session'],seq=collector.state['seq'],
+                       ready=True,mode='hardware',reason='실물 쌓기 앱'),'PUT')
+    bridge.tick()
+    assert s.snapshot()['zone']['owner']=='supplier' and s.snapshot()['zone']['state']=='granted'
+    j=s.snapshot()['jobs'][0];s.operator(j['id'],'pause',dict(version=j['version']))
+    tick(bridge)
+    j=s.snapshot()['jobs'][0];s.operator(j['id'],'end',dict(version=j['version']))
+    jet.s.update(busy=False,phase='idle',carrying=None,needs_robot_review=False)
+    tick(bridge)
+    snap=s.snapshot()
+    assert snap['zone']['owner'] is None
+    assert not any('인계 구역' in b['text'] for b in snap['start_blockers'])

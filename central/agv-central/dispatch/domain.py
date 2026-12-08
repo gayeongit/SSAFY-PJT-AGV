@@ -377,10 +377,11 @@ class Store:
                 if old:
                     db.execute('INSERT INTO events VALUES(?,?,?,?,?,?)', (uuid.uuid4().hex,'supplier',json.dumps(body),j['id'],'load_reconciled',self.clock()))
             z=dict(db.execute('SELECT * FROM zone').fetchone())
-            # The collector is simulated here. Cancel a never-entered grant even
-            # if restart marked it for review; an occupied zone remains intact.
+            # Cancel the supplier's never-entered grant even if restart marked it for
+            # review; an occupied zone remains intact. 12/08: not limited to a simulated
+            # collector - the grant is the supplier's own and nobody is inside.
             if (body.get('empty_confirmed') is True and z['job_id']==j['id'] and
-                z['owner']=='supplier' and z['state']=='granted' and self._robot(db,'collector')['mode']=='simulation'):
+                z['owner']=='supplier' and z['state']=='granted'):
                 db.execute("UPDATE zone SET owner=NULL,token=NULL,job_id=NULL,state='free',review=0 WHERE id=1")
             db.execute("UPDATE jobs SET deleted=2,reason='양쪽 작업 삭제 완료',version=version+1 WHERE id=? AND deleted=1", (j['id'],))
         return {'ok':True}
