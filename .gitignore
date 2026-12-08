@@ -16,3 +16,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+
+# LCD 화면: 배운 칸 사이 시간 (기기마다 다름), 파이썬 캐시
+central/agv-display/segment_times.ini
+__pycache__/

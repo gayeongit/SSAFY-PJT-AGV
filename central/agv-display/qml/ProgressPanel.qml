@@ -1,0 +1,34 @@
+import QtQuick
+
+// 진행 화면 오른쪽: 큰 숫자, (탑은 main 에서 이 자리로 옮겨 옴), 쌓기 AGV, 정지
+Item {
+    id: pp
+    width: 282; height: 416
+    property var store
+    signal stop()
+
+    Text { x: 20; y: 20; text: "적재"; color: Theme.muted; font.pixelSize: 13 }
+    Row {
+        x: 18; y: 36; spacing: 4
+        Text { text: pp.store.placed; color: Theme.ink; font.pixelSize: 64; font.weight: Font.Medium; font.features: {"tnum": 1} }
+        Text { anchors.baseline: parent.children[0].baseline; text: "/" + pp.store.total; color: Theme.faint; font.pixelSize: 30; font.features: {"tnum": 1} }
+    }
+    Text {
+        x: 262 - width; y: 58
+        text: (pp.store.stage >= 0 ? (pp.store.stage + 1) + "층 · " : "") + pp.store.mmss(pp.store.elapsed)
+        color: Theme.sub; font.pixelSize: 14; font.features: {"tnum": 1}
+    }
+
+    Text { x: 20; y: 300; text: "쌓기 AGV"; color: Theme.muted; font.pixelSize: 12 }
+    Text {
+        x: 20; y: 318; color: Theme.ink; font.pixelSize: 16
+        text: {
+            var s = pp.store
+            if (s.collectorCarry) return Theme.name(s.collectorCarry) + " 쌓는 중"
+            if (s.collectorState === "collect") return "인계 칸에서 " + Theme.name(s.handoffColor) + " 가져가는 중"
+            if (s.handoffColor) return Theme.name(s.handoffColor) + " 가지러 가는 중"
+            return "다음 블록 기다리는 중"
+        }
+    }
+    HoldButton { x: 20; y: 348; label: "길게 눌러 정지"; onActivated: pp.stop() }
+}
