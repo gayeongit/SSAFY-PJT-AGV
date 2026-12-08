@@ -2,6 +2,7 @@
 const $=id=>document.getElementById(id), names={red:'빨강',blue:'파랑',green:'초록'};
 const labels={running:'진행 중',paused:'일시정지',completed:'적재 완료',ended:'종료'};
 const OPEN=['running','paused'];
+let watchId=null;   // 12/08: open job seen by this screen; when it completes the grid is cleared
 let key='', state=null, layout=[[null,null,null],[null,null,null],[null,null,null]], paint='red', pendingKey=null, sending=false, online=false;
 function message(text,error=false){$('notice').textContent=text;$('notice').className=error?'error':'';}
 async function api(path,body,method='POST',extra={}){
@@ -54,7 +55,15 @@ function render(){
   $('resume').disabled=sending||!prepared();
   $('end').hidden=!open;$('end').disabled=sending||!online;
 }
-async function refresh(){if(!key)return;try{state=await api('/state');state.allJobs=state.jobs;online=true;$('connection').textContent='연결됨';}catch(e){online=false;$('connection').textContent='연결 끊김';message(e.message,true);}render();}
+function clearOnComplete(){
+  const j=job();
+  if(watchId&&j&&j.id===watchId&&j.status==='completed'){
+    layout=[[null,null,null],[null,null,null],[null,null,null]];pendingKey=null;watchId=null;
+    message('작업 완료 · 적재 '+j.placed+' / '+j.units.length+' · 배치를 비웠습니다.');
+  }else if(j&&j.id!==watchId&&openJob())watchId=j.id;
+  else if(watchId&&j&&j.id===watchId&&!OPEN.includes(j.status))watchId=null;
+}
+async function refresh(){if(!key)return;try{state=await api('/state');state.allJobs=state.jobs;online=true;$('connection').textContent='연결됨';clearOnComplete();}catch(e){online=false;$('connection').textContent='연결 끊김';message(e.message,true);}render();}
 async function execute(fn){sending=true;render();try{await fn();message('반영했습니다.');}catch(e){message(e.message,true);}finally{sending=false;await refresh();}}
 $('connect-form').onsubmit=async e=>{e.preventDefault();key=$('key').value.trim();await refresh();if(online){try{localStorage.setItem('agv-central-key',key);}catch{}message('중앙 서버에 연결됐습니다.');}};
 $('palette').onclick=e=>{if(!e.target.matches('button'))return;paint=e.target.dataset.color;document.querySelectorAll('[data-color]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.color===paint)));};
