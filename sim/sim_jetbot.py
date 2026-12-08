@@ -83,7 +83,8 @@ def make_handler(world):
             try:
                 body = json.loads(self.rfile.read(n) or b'{}')
                 if path == '/api/place-robot':
-                    world.place_robot(body['station'], body['direction'])
+                    # 12/08: 월드 화면 [로봇 옮기기] (사람이 들어서 선 위에 다시 놓기). 든 블록은 그대로.
+                    world.place_robot(body['station'], body['direction'], 'arrival' if body.get('pose') == 'arrival' else 'start')
                 elif path == '/api/reset-cubes':
                     world.place_cubes(mode=body.get('mode'), seed=body.get('seed'))
                 elif path == '/api/cube-mode':
