@@ -17,6 +17,17 @@ class SupplierBridge:
     def __init__(self,central,jetbot,state_path,destination):
         self.central,self.jet,self.path,self.destination=central,jetbot,Path(state_path),destination
         self.state=json.loads(self.path.read_text()) if self.path.exists() else dict(session=None,seq=0,cycle=None)
+        self.seen=dict(station=None,phase=None,station_at=time.monotonic(),phase_at=time.monotonic())
+
+    def position(self,local):
+        # 12/08: where the JetBot is, for the LCD map only. Ages (not clock times) so the server stamps them itself.
+        now=time.monotonic()
+        for k in ('station','phase'):
+            v=local.get('current_station' if k=='station' else 'phase')
+            if v!=self.seen[k]:self.seen[k]=v;self.seen[k+'_at']=now
+        return dict(station=self.seen['station'],phase=self.seen['phase'],
+                    heading=(local.get('settings') or {}).get('physical_heading'),
+                    station_age=round(now-self.seen['station_at'],2),phase_age=round(now-self.seen['phase_at'],2))
 
     def save(self):
         self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -81,7 +92,8 @@ class SupplierBridge:
         # 12/01: say why the JetBot stopped (e.g. lap without a pick) so the central pause shows the real cause.
         if local.get('phase') in ('error','stopped') and local.get('alert'):reasons.insert(0,'젯봇: '+str(local['alert'])[:200])
         self.central.call('/robots/me/status',dict(session=self.state['session'],seq=self.state['seq'],
-                          ready=ready,mode='hardware',reason=' · '.join(reasons) or '실제 JetBot 연결'),'PUT')
+                          ready=ready,mode='hardware',reason=' · '.join(reasons) or '실제 JetBot 연결',
+                          position=self.position(local)),'PUT')
         # Sync authoritative hardware inventory every tick, but never before its
         # durable physical pick/drop outbox has reached the central ledger.
         if not local.get('dispatch_events'):
