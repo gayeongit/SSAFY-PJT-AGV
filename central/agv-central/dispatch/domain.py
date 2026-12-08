@@ -447,14 +447,22 @@ class Store:
             if not peer['ready'] or not self._fresh(peer['last_seen']):
                 return dict(job=None, candidates=[])
             j = self._job(db, row['id'])
-            states = ('demand', 'supplier_carry') if actor == 'supplier' else ('handoff', 'collector_carry')
-            if actor == 'supplier' and db.execute("SELECT COUNT(*) FROM units WHERE state='handoff'").fetchone()[0] >= HANDOFF_CAPACITY:
-                states = ('supplier_carry',)   # finish a load already in hand, but take no new block
-            candidates = [u for u in j['units'] if u['layer'] == j['stage'] and u['state'] in states and
-                          (u['state']!='handoff' or self.clock()>=u['available_at'])]
+            if actor == 'supplier':
+                # 12/08: the supplier fetches the next block right after a drop, even from the next layer
+                # (bottom to top). Whether the handoff square is free is checked only before dropping
+                # (zone acquire); a full square means waiting there with the block in hand.
+                layer = self._supply_layer(j)
+                candidates = [u for u in j['units'] if u['layer'] == layer and u['state'] in ('demand', 'supplier_carry')]
+            else:
+                candidates = [u for u in j['units'] if u['layer'] == j['stage'] and u['state'] in ('handoff', 'collector_carry') and
+                              (u['state']!='handoff' or self.clock()>=u['available_at'])]
             # One object at a time per robot; do not start another pickup while carrying.
             carry = [u for u in candidates if u['state'].endswith('_carry')]
             return dict(job=j, candidates=carry or candidates)
+
+    @staticmethod
+    def _supply_layer(j):
+        return min((u['layer'] for u in j['units'] if u['state'] in ('demand', 'supplier_carry')), default=None)
 
     def reserve(self, actor, jid, slot, attempt):
         require(actor == 'collector', '적재 측만 수거를 예약할 수 있습니다.', status=403)
@@ -476,15 +484,14 @@ class Store:
             r=self._robot(db,actor)
             require(body.get('session')==r['session'],'실행 세션 오류')
             units=[dict(slot=u['slot'],color=u['color'],attempt=u['attempt']) for u in j['units']
-                   if u['state']=='demand' and u['layer']==j['stage']]
+                   if u['state']=='demand' and u['layer']==self._supply_layer(j)]
             previous=db.execute('SELECT * FROM supply_cycles WHERE id=?',(cycle_id,)).fetchone()
             if previous:
                 require(previous['job_id']==j['id'] and previous['session']==r['session'],'실행 주기 충돌')
                 return dict(cycle_id=cycle_id,units=json.loads(previous['units']))
             require(units,'현재 공급할 블록이 없습니다.')
-            z=db.execute('SELECT * FROM zone').fetchone()
-            require(z['owner']==actor and z['job_id']==j['id'] and body.get('zone_token')==z['token'] and not z['review'],
-                    '실물 공급 시작 전 인계 사용권을 먼저 확보하세요.')
+            require(not any(u['state']=='supplier_carry' for u in j['units']),'이미 공급 운반 중인 블록이 있습니다.')
+            # 12/08: no handoff grant at the start any more; the supplier acquires it right before dropping.
             db.execute('INSERT INTO supply_cycles VALUES(?,?,?,?)',(cycle_id,j['id'],json.dumps(units),r['session']))
             return dict(cycle_id=cycle_id,units=units)
 
@@ -497,6 +504,24 @@ class Store:
                 db.execute("UPDATE jobs SET status='paused',reason=?,version=version+1 WHERE id=?",
                            (ROLE_NAMES.get(actor,actor)+' · '+body['reason'][:500],j['id']))   # 12/07: 화면에 한글 로봇 이름
         return {'ok':True}
+
+    def robot_resume(self, actor, body):
+        """12/08: a robot that stopped the job by its own failure resumes it after the problem was
+        handled on the robot itself (e.g. 'continue' on the JetBot screen). Operator stops and
+        pauses caused by the other robot still need the operator's [재개]."""
+        require(actor in ROLE_NAMES, '로봇 권한이 필요합니다.', status=403)
+        other = 'collector' if actor == 'supplier' else 'supplier'
+        with self.tx() as db:
+            j = self._job(db, body.get('job_id'))
+            require(not j['deleted'] and j['status'] == 'paused', '정지된 작업이 아닙니다.')
+            reason = j['reason'] or ''
+            require(reason.startswith(ROLE_NAMES[actor]) and ROLE_NAMES[other] not in reason,
+                    '이 로봇 때문에 멈춘 작업이 아닙니다. 운영 화면에서 재개하세요.', 'not_own_pause')
+            self._prepared(db, j['id'])
+            require(j['destination'] == db.execute('SELECT destination FROM supplier_config').fetchone()[0],
+                    '공급 측 목적지가 변경됐습니다. 요청을 다시 확인하세요.', 'destination')
+            db.execute("UPDATE jobs SET status='running',reason='',version=version+1 WHERE id=?", (j['id'],))
+            return self._job(db, j['id'])
 
     def report(self, actor, body):
         event_id, kind = body.get('event_id'), body.get('kind')
@@ -541,7 +566,7 @@ class Store:
                 # the real load and debit, without restarting the ended request.
                 before='cancelled'
             if kind == 'pick':
-                require((j['status']=='running' and u['layer']==j['stage']) or physical,
+                require((j['status']=='running' and u['layer']==self._supply_layer(j)) or physical,
                         '현재 적재 단계의 물건만 집을 수 있습니다.', 'stage')
                 require(physical or (r['ready'] and self._fresh(r['last_seen'])), '장비 준비 확인이 필요합니다.')
                 if r['mode']=='hardware':

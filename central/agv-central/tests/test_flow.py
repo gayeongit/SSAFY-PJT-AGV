@@ -144,10 +144,12 @@ def test_stale_connection_blocks_start_and_commands(rig):
 
 def test_full_flow_waits_for_lower_assembly(rig):
     jid=rig.create()['id']
-    # 12/01: one block waits in the handoff square at a time; the next supply waits for collection.
+    # 12/01: one block waits in the handoff square at a time. 12/08: the supplier may already fetch
+    # the next block; only the drop (zone acquire) waits for collection.
     for slot in (0,1):
         rig.supply(jid,slot)
-        assert not rig.s.commands('supplier')['candidates']
+        nxt=rig.s.commands('supplier')['candidates']
+        assert nxt and all(u['state']=='demand' for u in nxt)
         with pytest.raises(Conflict) as full:rig.zone('supplier',jid)
         assert full.value.code=='handoff_full'
         rig.collect(jid,slot);rig.event('collector','stack',jid,slot,stable_confirmed=True)

@@ -61,7 +61,7 @@ class SupplierBridge:
         # opening or verifying the gripper. Its running worker owns that transition
         # and its retry policy. Do not turn the transient flag into an external stop.
         local_transition=bool(own and local.get('busy') and local.get('phase') in
-                              ('preparing','searching','picking','transporting','placing','recovering_transport'))
+                              ('preparing','searching','picking','transporting','waiting_handoff','placing','recovering_transport'))
         review_required=bool(local.get('needs_robot_review') and not local_transition)
         ready=bool(local.get('mode')=='hardware' and capability and local.get('initialized') and registered and
                    not review_required and
@@ -97,7 +97,7 @@ class SupplierBridge:
             local_mission=local.get('mission') or {}
             if cycle and any(j['id']==cycle['job_id'] and j['status']=='ended' for j in snap['jobs']) and not local.get('carrying'):
                 self.jet.call('/dispatch-delete',dict(job_id=cycle['job_id']))
-                if snap['zone']['owner']=='supplier' and snap['zone']['state']=='granted':
+                if cycle.get('token') and snap['zone']['owner']=='supplier' and snap['zone']['state']=='granted':
                     self.central.call('/robots/me/zone/cancel',dict(token=cycle['token']))
                 self.state['cycle']=None;self.save();return
         if cycle:
@@ -114,6 +114,27 @@ class SupplierBridge:
                     # 12/01: requirement "finish the current action, then stop at the next decision point".
                     # The cycle holds one block; it is completed and no new cycle starts while paused.
                     self.jet.call('/dispatch-heartbeat',dict(cycle_id=cycle['id']))
+                    if job and job['status']=='paused' and cycle.get('fault_sent') and ready:
+                        # 12/08: the JetBot stopped by its own failure and the operator handled it on the
+                        # JetBot screen ('멈춘 작업 이어서 시작' / 운반 재개). Resume central too.
+                        try:
+                            self.central.call('/robots/me/resume',dict(job_id=job['id']))
+                            cycle['fault_sent']=False;self.save()
+                        except APIError as exc:
+                            print('중앙 자동 재개 대기: '+str(exc),flush=True)
+                    if local.get('phase')=='waiting_handoff' and job and job['status']=='running':
+                        # 12/08: the handoff square is checked only now, with the block in hand at the drop station.
+                        if not cycle.get('token'):
+                            try:
+                                zone=self.central.call('/robots/me/zone/acquire',dict(job_id=job['id']))
+                            except APIError as exc:
+                                if cycle.get('wait')!=str(exc):
+                                    cycle['wait']=str(exc);self.save();print('인계 칸 대기: '+str(exc),flush=True)
+                                zone=None
+                            if zone:
+                                cycle['token']=zone['token'];cycle.pop('wait',None);self.save()
+                        if cycle.get('token'):
+                            self.jet.call('/dispatch-drop-permit',dict(cycle_id=cycle['id']))
             # Only physically confirmed, unacknowledged local records are forwarded.
             for event in local.get('dispatch_events',[]):
                 if event['cycle_id']!=cycle['id']:continue
@@ -126,7 +147,7 @@ class SupplierBridge:
             if own and not local.get('busy'):
                 if cycle.get('delivered') and local['phase']=='completed':
                     # A time gate for the simulated collector, not a claim that the chassis left.
-                    if snap['zone']['owner']=='supplier':
+                    if cycle.get('token') and snap['zone']['owner']=='supplier':
                         coll=next((r for r in snap.get('robots',[]) if r.get('id')=='collector'),{})
                         if coll.get('mode')=='simulation':
                             self.central.call('/robots/me/zone/simulation-handoff',dict(token=cycle['token'],arm_clear_confirmed=True))
@@ -143,7 +164,7 @@ class SupplierBridge:
                             self.jet.call('/resume-transport',{})
                             cycle['fault_sent']=False;self.save()
                         elif ready:
-                            if snap['zone']['owner']=='supplier':
+                            if cycle.get('token') and snap['zone']['owner']=='supplier' and snap['zone']['state']=='granted':
                                 self.central.call('/robots/me/zone/cancel',dict(token=cycle['token']))
                             self.state['cycle']=None;self.save()
                     elif job and job['status']=='running':
@@ -157,14 +178,17 @@ class SupplierBridge:
         job=command['job']
         candidates=[u for u in command['candidates'] if u['state']=='demand']
         if not candidates:return
-        zone=self.central.call('/robots/me/zone/acquire',dict(job_id=job['id']))
+        # 12/08: a JetBot with the drop gate waits for the handoff square at the drop station, so the
+        # square is acquired only there. An older JetBot drops at once: keep the old early grant.
+        gate=local.get('dispatch_capabilities',{}).get('drop_gate')
+        token=None if gate else self.central.call('/robots/me/zone/acquire',dict(job_id=job['id']))['token']
         cid=uuid.uuid4().hex
         accepted=self.central.call('/robots/me/supply-cycle',dict(cycle_id=cid,job_id=job['id'],
-                    session=self.state['session'],zone_token=zone['token']))
+                    session=self.state['session'],zone_token=token))
         items=[dict(color=c,quantity=sum(u['color']==c for u in accepted['units'])) for c in COLORS if any(u['color']==c for u in accepted['units'])]
         body=dict(destination=self.destination,direction=local['settings']['physical_heading'],items=items,
                   external=dict(cycle_id=cid,job_id=job['id'],units=accepted['units']))
-        self.state['cycle']=dict(id=cid,job_id=job['id'],token=zone['token'],body=body,delivered=False)
+        self.state['cycle']=dict(id=cid,job_id=job['id'],token=token,body=body,delivered=False)
         self.save()  # Persist exact request before sending; a lost start ACK must not repeat motion.
         self.jet.call('/dispatch-start',body)
 
