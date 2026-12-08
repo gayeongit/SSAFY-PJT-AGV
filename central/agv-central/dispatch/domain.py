@@ -87,6 +87,8 @@ class Store:
                 db.execute('ALTER TABLE units ADD COLUMN available_at REAL NOT NULL DEFAULT 0')
             if 'deleted' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute('ALTER TABLE jobs ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0')
+            if 'position' not in {r['name'] for r in db.execute('PRAGMA table_info(robots)')}:
+                db.execute('ALTER TABLE robots ADD COLUMN position TEXT')
             db.execute("UPDATE jobs SET deleted=1 WHERE status='completed' AND deleted=0")
             for role in ('supplier', 'collector'):
                 db.execute('INSERT OR IGNORE INTO robots(id,role) VALUES(?,?)', (role, role))
@@ -139,7 +141,25 @@ class Store:
                 self._pause_for_review(db, ROLE_NAMES[actor]+' 준비 해제'+(' · '+why[:300] if why and not body['ready'] else ' · 연결 재개됨')+' · 확인 후 재개')
             db.execute('UPDATE robots SET mode=?,ready=?,reason=?,last_seen=?,seq=? WHERE id=?',
                        (body['mode'], body['ready'], str(body.get('reason', ''))[:500], self.clock(), body['seq'], actor))
+            position = self._position(body.get('position'))
+            if position is not None:
+                db.execute('UPDATE robots SET position=? WHERE id=?', (json.dumps(position), actor))
         return {'ok': True}
+
+    def _position(self, pos):
+        # 12/08: display only (LCD map). Never used for dispatch decisions; a bad value is dropped, not rejected,
+        # so it can never make a heartbeat (and robot readiness) fail.
+        if not isinstance(pos, dict):
+            return None
+        def name(v):
+            return v if isinstance(v, str) and 0 < len(v) <= 40 and v.replace('_', '').replace('-', '').isalnum() else None
+        def age(v):
+            return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 86400 else 0.0
+        now = self.clock()
+        heading = pos.get('heading')
+        return dict(station=name(pos.get('station')), phase=name(pos.get('phase')),
+                    heading=heading if heading in ('clockwise', 'counterclockwise') else None,
+                    station_since=now - age(pos.get('station_age')), phase_since=now - age(pos.get('phase_age')))
 
     def _pause_for_review(self, db, reason):
         db.execute("UPDATE jobs SET status='paused',reason=?,version=version+1 WHERE status='running'", (reason,))
@@ -264,6 +284,8 @@ class Store:
                 r['online'] = self._fresh(r['last_seen'])
                 r['ready'] = bool(r['ready'] and r['online'])
                 r.pop('session')
+                # 12/08: flatten the display position (station / phase / heading / *_since in server time)
+                r.update(json.loads(r.pop('position') or '{}'))
             return dict(server_time=self.clock(), robots=robots, stock=self._stock(db),
                         start_blockers=self._next_blockers(db),
                         zone=dict(db.execute('SELECT id,owner,job_id,state,review FROM zone').fetchone()),

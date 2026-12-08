@@ -364,3 +364,25 @@ def test_robot_resume_only_for_own_failure(tmp_path):
     with pytest.raises(Conflict) as ex:s.robot_resume('supplier',dict(job_id=j['id']))
     assert ex.value.code=='not_own_pause'
     assert s.robot_resume('collector',dict(job_id=j['id']))['status']=='running'
+
+
+def test_position_for_lcd_map(tmp_path):
+    # 12/08: station/phase/heading pass through for the LCD map only, stamped in server time
+    now,s,collector,jet,bridge=setup(tmp_path)
+    jet.s.update(current_station='yellow',phase='searching');bridge.tick()
+    sup=next(r for r in s.snapshot()['robots'] if r['id']=='supplier')
+    assert (sup['station'],sup['phase'],sup['heading'])==('yellow','searching','clockwise')
+    assert sup['station_since']<=now[0] and now[0]-sup['station_since']<5
+    col=next(r for r in s.snapshot()['robots'] if r['id']=='collector')
+    assert 'station' not in col
+
+
+def test_bad_position_is_dropped_not_rejected(tmp_path):
+    now,s,collector,jet,bridge=setup(tmp_path)
+    st=bridge.state
+    s.heartbeat('supplier',dict(session=st['session'],seq=st['seq']+5,ready=True,mode='hardware',reason='',
+                                position=dict(station='<script>',phase=3,heading='up',station_age=-4)))
+    sup=next(r for r in s.snapshot()['robots'] if r['id']=='supplier')
+    assert sup['station'] is None and sup['phase'] is None and sup['heading'] is None
+    s.heartbeat('supplier',dict(session=st['session'],seq=st['seq']+6,ready=True,mode='hardware',reason='',position='x'))
+    assert next(r for r in s.snapshot()['robots'] if r['id']=='supplier')['station'] is None
