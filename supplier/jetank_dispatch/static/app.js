@@ -6,6 +6,7 @@ const positions = {red:[68,84],blue:[32,84],purple:[14,66],green:[14,31],orange:
 const phases = {registering_marker:"놓을 테두리 탐색",idle:"대기",initializing:"장비 초기화 중",preparing:"준비",searching:"수거 칸 탐색",picking:"집기",transporting:"목적지 이동",placing:"내려놓기",completed:"완료",stopped:"정지",error:"확인 필요"};
 phases.carrying_recovery="물건 보유 · 주행선 확인 필요";
 phases.recovering_transport="주행선·잡힘 재확인 중";
+phases.waiting_handoff="인계 칸 비기 대기 (블록 든 채)";
 let key = sessionStorage.getItem("jetank-key") || "";
 let state = null, editing = false, lastAlert = "", frameUrl = "", connected = false;
 let mapMotion = null, mapUpdatedAt = 0, stationDistances = null, routeLength = 0;

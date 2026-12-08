@@ -242,17 +242,25 @@ def S6(s):
     jid = s.request(L(('red', 'blue', None)))
     w = Watch(s, jid)
     w.until(lambda sn, j, l, ww: j and any(u['state'] == 'handoff' for u in j['units']), 240)
-    seen = {'both': False}
+    seen = {'two': False, 'carry': False, 'wait': False}
     def check(sn, j, l, ww):
         states = [u['state'] for u in j['units']] if j else []
-        if 'handoff' in states and ('supplier_carry' in states or states.count('handoff') > 1):
-            seen['both'] = True
+        if states.count('handoff') > 1:
+            seen['two'] = True
+        if 'handoff' in states and 'supplier_carry' in states:
+            seen['carry'] = True
+        if l.get('phase') == 'waiting_handoff':
+            seen['wait'] = True
         return False
     w.until(check, 150)
-    say('  첫 블록이 놓기 칸에 있는 동안 두 번째 블록 운반: {}'.format('있었음' if seen['both'] else '없음 (대기)'))
+    # 12/08: 놓은 뒤 바로 다음 블록을 가지러 가고, 인계 칸이 안 비었으면 들고 대기. 인계 칸 블록은 1개까지.
+    say('  첫 블록이 놓기 칸에 있는 동안: 두 번째 블록 {} · 놓는 칸에서 {} · 놓기 칸 블록 2개 {}'.format(
+        '가지러 감' if seen['carry'] else '안 가지러 감', '들고 대기함' if seen['wait'] else '대기 안 함',
+        '있었음' if seen['two'] else '없음'))
     s.world('/control', {'collector': 'normal'})
     ok, msg = recover_and_finish(s, w, jid)
-    return ok and not seen['both'], msg + (' · 두 번째 블록 대기함' if not seen['both'] else ' · 수거 전에 두 번째 블록을 가져옴')
+    good = seen['carry'] and seen['wait'] and not seen['two']
+    return ok and good, msg + (' · 미리 가져와서 대기' if good else ' · 대기 방식이 다름')
 
 
 def operator_fix(s, ops):
@@ -383,7 +391,30 @@ def S9(s):
     return ok and reason_ok, msg + (' · 쌓기 실패 이유 표시' if reason_ok else ' · 이유가 다름')
 
 
-ALL = dict(S1=S1, S2=S2, S3=S3, S4=S4, S5=S5, S6=S6, S7=S7, S8=S8, S9=S9)
+def S10(s):
+    say('한 바퀴 실패 → 블록 다시 놓고 젯봇 화면에서 이어서 시작 → 중앙도 자동 재개 (12/08): 빨강 1개')
+    world = s.world('/world')
+    for i in reversed([i for i, c in enumerate(world['cubes']) if c['color'] == 'red']):
+        s.world('/remove-cube', {'index': i})
+    jid = s.request(L(('red', None, None)))
+    w = Watch(s, jid)
+    w.until(lambda sn, j, l, ww: j and j['status'] != 'running' and not l.get('busy'), 300)
+    s.world('/reset-cubes', {'mode': 'basic', 'seed': 1})
+    local = s.jet('/state')
+    stations = {k: dict(role=v['role'], inventory=v['inventory']) for k, v in local['stations'].items()}
+    say('  운영자(젯봇 화면): 블록 다시 놓고 칸 재고 저장 · ' + (s.jet('/configure', {'stations': stations}).get('error') or '완료'))
+    time.sleep(3)
+    r = s.jet('/resume', {})
+    say('  운영자(젯봇 화면): 멈춘 작업 이어서 시작 · ' + (r.get('error') or '완료'))
+    resumed = w.until(lambda sn, j, l, ww: j and j['status'] == 'running', 30, every=1)
+    say('  중앙 자동 재개: ' + ('됨' if resumed else '안 됨'))
+    ok = w.until(done, 400)
+    snap, j = s.job(jid)
+    ok = ok and j['status'] == 'completed'
+    return ok and resumed, ('완료' if ok else '완료 못함') + (' · 중앙 재개 버튼 없이 진행' if resumed else ' · 중앙이 멈춤 상태로 남음')
+
+
+ALL = dict(S1=S1, S2=S2, S3=S3, S4=S4, S5=S5, S6=S6, S7=S7, S8=S8, S9=S9, S10=S10)
 
 
 def main():

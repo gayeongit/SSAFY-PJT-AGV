@@ -17,6 +17,7 @@ class MissionController:
         self.border_profiles = {}
         self.dispatch_deadline=0
         self.dispatch_completed_here=set()
+        self.drop_permit=None   # 12/08: central cycle allowed to drop into the handoff square
         old = store.snapshot()
         if old["phase"] not in ("idle", "completed", "stopped", "error"):
             self._status("error", "서버 재시작으로 작업이 중단됐습니다. 실제 물건 상태를 확인하세요")
@@ -265,6 +266,28 @@ class MissionController:
                 raise ValueError("중앙 실행 주기가 일치하지 않습니다")
             self.dispatch_deadline=time.monotonic()+10
 
+    def permit_drop(self,cycle_id):
+        """12/08: the bridge got the handoff square for this cycle; the waiting worker may place."""
+        with self.lock:
+            mission=self.store.snapshot().get("mission") or {}
+            if not cycle_id or (mission.get("external") or {}).get("cycle_id")!=cycle_id:
+                raise ValueError("중앙 실행 주기가 일치하지 않습니다")
+            self.drop_permit=cycle_id
+
+    def _wait_drop_permit(self,mission):
+        # 12/08: fetch the next block right after a drop; wait here (block in hand) only if the
+        # handoff square is still taken. The bridge keeps the dispatch lease alive meanwhile.
+        external=mission.get("external")
+        if not external or self.drop_permit==external["cycle_id"]:
+            return
+        self._status("waiting_handoff")
+        self._note("인계 칸이 비기를 기다리는 중 · 블록을 든 채 대기")
+        while self.drop_permit!=external["cycle_id"]:
+            self._check()
+            time.sleep(.2)
+        self._note("인계 칸 사용 허가 · 내려놓기 시작")
+        self._status("placing")
+
     def _watch_dispatch(self,worker):
         # Development lease: bridge refreshes every second. A bridge/network failure
         # must stop the local hardware too, rather than only changing the central UI.
@@ -449,6 +472,7 @@ class MissionController:
         self._check()
 
     def _place_with_commit(self, mission):
+        self._wait_drop_permit(mission)
         delivery_id=uuid.uuid4().hex
         previous=getattr(self.robot,"on_place_confirmed",None)
         def confirmed():
