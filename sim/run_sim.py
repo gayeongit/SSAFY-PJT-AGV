@@ -93,6 +93,53 @@ def auto_setup(world_cfg, key):
     say('    시간 초과 (젯봇 화면에서 확인하세요)')
 
 
+# 12/09: 화면 3개를 시뮬레이터 전용 브라우저 창(별도 프로필)으로 열고, 끝낼 때 그 창만 닫는다.
+# 평소 쓰는 브라우저 창·탭은 건드리지 않는다. Edge/Chrome 을 못 찾으면 예전처럼 기본 브라우저 탭(끝낼 때 안 닫힘).
+BROWSER_PROFILE = os.path.join(LOGS, 'browser')
+
+
+def find_browser():
+    if os.name == 'nt':
+        bases = [os.environ.get(k, '') for k in ('ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA')]
+        for rel in (r'Microsoft\Edge\Application\msedge.exe', r'Google\Chrome\Application\chrome.exe'):
+            for b in bases:
+                if b and os.path.exists(os.path.join(b, rel)):
+                    return os.path.join(b, rel)
+        return None
+    for name in ('microsoft-edge', 'google-chrome', 'chromium', 'chromium-browser'):
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def close_browser():
+    # 전용 프로필로 뜬 브라우저만 닫는다: 먼저 창 닫기(정상 종료) -> 3초 뒤 남은 것 강제 종료
+    if os.name == 'nt':
+        ps = ("$p = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*" + BROWSER_PROFILE + "*' };"
+              "$p | Where-Object { $_.CommandLine -notlike '*--type=*' } | ForEach-Object { (Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue).CloseMainWindow() | Out-Null };"
+              "Start-Sleep -Seconds 3;"
+              "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*" + BROWSER_PROFILE + "*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+        subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, timeout=20)
+    else:
+        subprocess.run(['pkill', '-f', BROWSER_PROFILE], capture_output=True)
+
+
+def open_pages(urls):
+    exe = find_browser()
+    if not exe:
+        for url in urls:
+            webbrowser.open(url)
+        say('[알림] Edge/Chrome 을 못 찾아 기본 브라우저로 열었습니다. 끝낼 때 탭은 직접 닫아 주세요.')
+        return False
+    close_browser()   # 지난번에 안 닫힌 전용 창이 있으면 정리
+    os.makedirs(BROWSER_PROFILE, exist_ok=True)
+    subprocess.Popen([exe, '--user-data-dir=' + BROWSER_PROFILE, '--new-window', '--no-first-run',
+                      '--no-default-browser-check', '--hide-crash-restore-bubble'] + list(urls),
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--fresh', action='store_true', help='이전 시뮬레이션 기록(상태·키 제외 데이터) 지우고 시작')
@@ -178,9 +225,9 @@ def main():
     say('프로그램 로그: ' + LOGS)
     say('끝내려면 이 창에서 Ctrl+C')
     say('=' * 70)
+    own_browser = False
     if not args.no_browser:
-        for url in ('http://127.0.0.1:8899', 'http://127.0.0.1:8890', 'http://127.0.0.1:8900'):
-            webbrowser.open(url)
+        own_browser = open_pages(('http://127.0.0.1:8899', 'http://127.0.0.1:8890', 'http://127.0.0.1:8900'))
     try:
         while True:
             time.sleep(1)
@@ -209,6 +256,12 @@ def main():
     except KeyboardInterrupt:
         say('종료 중...')
     finally:
+        if own_browser:
+            say('시뮬레이터 화면 창 닫는 중...')
+            try:
+                close_browser()
+            except Exception as e:
+                say('[알림] 화면 창을 못 닫았습니다: {}'.format(e))
         for name, proc in procs:
             proc.terminate()
         for name, proc in procs:
