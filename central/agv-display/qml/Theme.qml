@@ -40,6 +40,13 @@ QtObject {
     })
     readonly property var colors: ["red", "blue", "green"]
 
+    // 12/09: 로봇 연결 상태 색 (위 상태 줄 점과 맵의 로봇 가운데 점이 같이 씀)
+    // 빨강: 서버·로봇 연결 끊김 또는 그 로봇 때문에 멈춤 / 노랑: 연결됐지만 준비 안 됨 / 초록: 준비됨
+    function robotColor(store, r, who) {
+        if (!store || !store.online || !r || !r.online) return bad
+        if (store.pauseWho === who) return bad
+        return r.ready ? ok : "#E0A030"
+    }
     function blockColor(c) { return c && block[c] ? block[c][1] : faint }
     function name(c) { return names[c] || c || "" }
 }

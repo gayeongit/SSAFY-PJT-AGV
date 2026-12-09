@@ -6,11 +6,7 @@ Item {
     property var store
     signal openDevices()
 
-    function dotColor(r, who) {
-        if (!store.online || !r.online) return Theme.bad
-        if (store.pauseWho === who) return Theme.bad
-        return r.ready ? Theme.ok : "#E0A030"
-    }
+    function dotColor(r, who) { return Theme.robotColor(store, r, who) }
 
     Row {
         x: 16; y: 8; spacing: 8

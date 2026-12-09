@@ -10,7 +10,7 @@ Item {
     NextPanel { store: pp.store }
 
     Rectangle { y: 113; width: 282; height: 303; radius: 18; color: Theme.panel; border.color: Theme.border }
-    Text { x: 20; y: 133; text: "적재"; color: Theme.muted; font.pixelSize: 13 }
+    Text { x: 20; y: 133; text: "적재"; color: Theme.sub; font.pixelSize: 13; font.weight: Font.Medium }
     Row {
         x: 18; y: 147; spacing: 4
         Text { text: pp.store.placed; color: Theme.ink; font.pixelSize: 64; font.weight: Font.Medium; font.features: {"tnum": 1} }

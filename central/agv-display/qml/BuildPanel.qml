@@ -30,7 +30,7 @@ Item {
         return ""
     }
 
-    Text { x: 20; y: 20; text: "필요한 블록"; color: Theme.muted; font.pixelSize: 13 }
+    Text { x: 20; y: 20; text: "필요한 블록"; color: Theme.sub; font.pixelSize: 13; font.weight: Font.Medium }
     Text { x: 262 - width; y: 20; text: "총 " + bp.total + "개"; color: Theme.muted; font.pixelSize: 13 }
 
     Repeater {

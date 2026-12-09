@@ -28,40 +28,62 @@ Rectangle {
         return t
     }
 
-    TrackMap { id: map; store: td.store; x: 149; y: -16; showTitle: false }
-
-    Text {
-        x: 20; y: 20; text: "‹  돌아가기"; color: Theme.sub; font.pixelSize: 13; font.weight: Font.Medium
-        TapHandler { margin: 16; onTapped: td.close() }   // 글자보다 넓게 눌러도 됨
+    // 12/09: 맵(+칸별 재고)을 판 안에 위아래·좌우 여백이 같게 놓는다. 넘치면 조금 줄인다.
+    // 범위는 고정된 것(인계 칸, 적재 구역, 칸, 이름, 아래 칸 재고 줄)으로 잡아서 재고 개수가 바뀌어도 맵이 안 움직인다.
+    readonly property real padV: 22
+    readonly property real padH: 40
+    readonly property rect span: {
+        var half = map.off + map.cell / 2
+        var top = Math.min(20, map.handC.y - map.hand / 2, map.yt - half - (map.drop !== "orange" ? 42 : 0))
+        var bottom = Math.max(map.yb + half + 42, map.handC.y + map.hand / 2)
+        var left = Math.min(map.xl - half - 8 - 30, map.handC.x - map.hand / 2)
+        var right = Math.max(376 + 78, map.xr + half + 8 + 30, map.handC.x + map.hand / 2)
+        return Qt.rect(left, top, right - left, bottom - top)
     }
+    readonly property real k: Math.min(1, (height - 2 * padV) / span.height, (width - 2 * padH) / span.width)
+    Item {
+        id: stage
+        width: map.width; height: map.height
+        transformOrigin: Item.TopLeft
+        scale: td.k
+        x: (td.width - td.k * td.span.width) / 2 - td.k * td.span.x
+        y: (td.height - td.k * td.span.height) / 2 - td.k * td.span.y
 
-    // 칸마다: 이름 바로 밑(위 변은 이름 위)에 재고
-    Repeater {
-        model: map.stations
-        Item {
-            id: grp
-            readonly property var st: modelData
-            readonly property point c: map.center(st, map.off)
-            readonly property var items: td.itemsOf(st.n)
-            readonly property bool warnMe: !!(td.sts[st.n] && td.sts[st.n].needs_check)
-            visible: td.hasData && st.n !== map.drop && !!td.sts[st.n] && td.sts[st.n].role === "pickup"
-            width: rowc.implicitWidth; height: 20
-            x: map.x + (st.side === "left" ? c.x - map.cell / 2 - 8 - width : st.side === "right" ? c.x + map.cell / 2 + 8 : c.x - width / 2)
-            y: map.y + (st.side === "bottom" ? c.y + map.cell / 2 + 22 : st.side === "top" ? c.y - map.cell / 2 - 42 : c.y + 10)
-            Row {
-                id: rowc; spacing: 10; anchors.verticalCenter: parent.verticalCenter
-                Repeater {
-                    model: grp.items
-                    Row {
-                        spacing: 3
-                        Block { s: 8; col: modelData.col; anchors.verticalCenter: parent.verticalCenter }
-                        Text { text: "×" + modelData.n; color: Theme.ink; font.pixelSize: 12; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
+        TrackMap { id: map; store: td.store; showTitle: false }
+
+        // 칸마다: 이름 바로 밑(위 변은 이름 위)에 재고
+        Repeater {
+            model: map.stations
+            Item {
+                id: grp
+                readonly property var st: modelData
+                readonly property point c: map.center(st, map.off)
+                readonly property var items: td.itemsOf(st.n)
+                readonly property bool warnMe: !!(td.sts[st.n] && td.sts[st.n].needs_check)
+                visible: td.hasData && st.n !== map.drop && !!td.sts[st.n] && td.sts[st.n].role === "pickup"
+                width: rowc.implicitWidth; height: 20
+                x: (st.side === "left" ? c.x - map.cell / 2 - 8 - width : st.side === "right" ? c.x + map.cell / 2 + 8 : c.x - width / 2)
+                y: (st.side === "bottom" ? c.y + map.cell / 2 + 22 : st.side === "top" ? c.y - map.cell / 2 - 42 : c.y + 10)
+                Row {
+                    id: rowc; spacing: 10; anchors.verticalCenter: parent.verticalCenter
+                    Repeater {
+                        model: grp.items
+                        Row {
+                            spacing: 3
+                            Block { s: 8; col: modelData.col; anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: "×" + modelData.n; color: Theme.ink; font.pixelSize: 12; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
+                        }
                     }
+                    Text { visible: grp.items.length === 0 && !grp.warnMe; text: "없음"; color: Theme.faint; font.pixelSize: 12 }
+                    AlertMark { visible: grp.warnMe }
                 }
-                Text { visible: grp.items.length === 0 && !grp.warnMe; text: "없음"; color: Theme.faint; font.pixelSize: 12 }
-                AlertMark { visible: grp.warnMe }
             }
         }
+    }
+
+    Text {
+        x: 20; y: 20; text: "‹  돌아가기"; color: Theme.muted; font.pixelSize: 13
+        TapHandler { margin: 16; onTapped: td.close() }   // 글자보다 넓게 눌러도 됨
     }
 
     // 합계: 아래 한 줄 (오른쪽 안내와 같은 높이)
