@@ -74,7 +74,7 @@ Rectangle {
             Row {
                 spacing: 3; anchors.verticalCenter: parent.verticalCenter
                 Block { s: 8; col: modelData; anchors.verticalCenter: parent.verticalCenter }
-                Text { text: "×" + td.totals[modelData]; color: Theme.ink; font.pixelSize: 13; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
+                Text { text: "×" + td.totals[modelData]; color: td.totals[modelData] > 0 ? Theme.ink : Theme.faint; font.pixelSize: 13; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter }
             }
         }
     }
