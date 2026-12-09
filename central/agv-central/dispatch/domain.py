@@ -155,11 +155,22 @@ class Store:
             return v if isinstance(v, str) and 0 < len(v) <= 40 and v.replace('_', '').replace('-', '').isalnum() else None
         def age(v):
             return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 86400 else 0.0
+        def count(v):
+            return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 99 else 0
+        stations = {}
+        # 12/09: per-station stock from the JetBot screen (LCD detail map / NEXT guess only). Bad entries are skipped.
+        if isinstance(pos.get('stations'), dict):
+            for k, v in list(pos['stations'].items())[:12]:
+                if name(k) and isinstance(v, dict):
+                    inv = v.get('inventory') if isinstance(v.get('inventory'), dict) else {}
+                    stations[k] = dict(role=name(v.get('role')), needs_check=v.get('needs_check') is True,
+                                       inventory={c: count(inv.get(c)) for c in ('red', 'blue', 'green')})
         now = self.clock()
         heading = pos.get('heading')
         return dict(station=name(pos.get('station')), phase=name(pos.get('phase')),
                     heading=heading if heading in ('clockwise', 'counterclockwise') else None,
-                    station_since=now - age(pos.get('station_age')), phase_since=now - age(pos.get('phase_age')))
+                    station_since=now - age(pos.get('station_age')), phase_since=now - age(pos.get('phase_age')),
+                    stations=stations)
 
     def _pause_for_review(self, db, reason):
         db.execute("UPDATE jobs SET status='paused',reason=?,version=version+1 WHERE status='running'", (reason,))

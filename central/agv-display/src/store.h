@@ -52,6 +52,10 @@ class Store : public QObject, public QQmlParserStatus
     Q_PROPERTY(double segDefault READ segDefault NOTIFY modeChanged)
     Q_PROPERTY(QString pauseWho READ pauseWho NOTIFY stChanged)
     Q_PROPERTY(QString collectorState READ collectorState NOTIFY stChanged)
+    // 12/09: 칸별 재고(젯봇 화면 등록 기준)와 NEXT 예상 순서
+    Q_PROPERTY(QVariantMap stations READ stations NOTIFY stChanged)
+    Q_PROPERTY(QString destination READ destination NOTIFY stChanged)
+    Q_PROPERTY(QVariantList nextQueue READ nextQueue NOTIFY stChanged)
 
 public:
     explicit Store(QObject *parent = nullptr);
@@ -96,6 +100,9 @@ public:
     double segDefault() const { return m_mode == "demo" ? 3.0 : 8.0; }
     QString pauseWho() const;
     QString collectorState() const;
+    QVariantMap stations() const { return supplier().value("stations").toMap(); }
+    QString destination() const { return m_st.value("destination").toString(); }
+    QVariantList nextQueue() const;
 
     Q_INVOKABLE QVariantMap robot(const QString &id) const;
     Q_INVOKABLE int count(const QString &state) const;
@@ -127,6 +134,8 @@ private:
     void setOnline(bool v, const QString &reason = QString());
     bool reloadKey();
     void learn();
+    void watchPick();
+    QVariantList predictDemand() const;
     QString segmentFile() const;
     void loadSegments();
     void saveSegments();
@@ -149,6 +158,9 @@ private:
     QString m_lastStation;
     double m_lastDep = 0;
     bool m_lastMoving = false;
+
+    // 집기 실패 표시: 집는 중이던 색을 기억했다가, 못 들고 다시 찾으러 가면 그 색을 '다시 시도'로 표시
+    QString m_prevPhase, m_pickTarget, m_failColor;
 
     bool m_complete = false;
     bool m_polling = false;

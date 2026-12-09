@@ -25,9 +25,14 @@ class SupplierBridge:
         for k in ('station','phase'):
             v=local.get('current_station' if k=='station' else 'phase')
             if v!=self.seen[k]:self.seen[k]=v;self.seen[k+'_at']=now
+        # 12/09: per-station stock as registered on the JetBot screen, for the LCD detail map and NEXT guess.
+        stations={k:dict(role=v.get('role'),inventory={c:(v.get('inventory') or {}).get(c,0) for c in COLORS},
+                         needs_check=bool(v.get('needs_check')))
+                  for k,v in (local.get('stations') or {}).items() if isinstance(v,dict)}
         return dict(station=self.seen['station'],phase=self.seen['phase'],
                     heading=(local.get('settings') or {}).get('physical_heading'),
-                    station_age=round(now-self.seen['station_at'],2),phase_age=round(now-self.seen['phase_at'],2))
+                    station_age=round(now-self.seen['station_at'],2),phase_age=round(now-self.seen['phase_at'],2),
+                    stations=stations)
 
     def save(self):
         self.path.parent.mkdir(parents=True,exist_ok=True)

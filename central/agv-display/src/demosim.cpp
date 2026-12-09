@@ -10,8 +10,22 @@ const QStringList kLoop = {"orange", "yellow", "red", "blue", "purple", "green"}
 
 DemoSim::DemoSim()
 {
-    m_stock = {{"red", 5}, {"blue", 3}, {"green", 4}};
+    // 실제처럼 칸 색과 블록 색은 상관없다
+    m_inv["yellow"] = {{"red", 1}, {"blue", 1}, {"green", 0}};
+    m_inv["red"] = {{"red", 2}, {"blue", 0}, {"green", 0}};
+    m_inv["blue"] = {{"red", 0}, {"blue", 1}, {"green", 1}};
+    m_inv["purple"] = {{"red", 0}, {"blue", 0}, {"green", 2}};
+    m_inv["green"] = {{"red", 1}, {"blue", 1}, {"green", 1}};
+    m_inv["orange"] = {{"red", 0}, {"blue", 0}, {"green", 0}};
     m_stSince = m_phSince = now();
+}
+
+int DemoSim::stockOf(const QString &color) const
+{
+    int n = 0;
+    for (auto it = m_inv.begin(); it != m_inv.end(); ++it)
+        if (it.key() != m_destination) n += it.value().value(color);
+    return n;
 }
 
 double DemoSim::now() { return QDateTime::currentMSecsSinceEpoch() / 1000.0; }
@@ -55,12 +69,20 @@ int DemoSim::stage() const
 
 QVariantMap DemoSim::state() const
 {
+    QVariantMap stations;
+    for (auto it = m_inv.begin(); it != m_inv.end(); ++it) {
+        QVariantMap inv;
+        for (auto c = it.value().begin(); c != it.value().end(); ++c) inv[c.key()] = c.value();
+        stations[it.key()] = QVariantMap{{"role", it.key() == m_destination ? "dropoff" : "pickup"},
+                                         {"needs_check", m_check.value(it.key())}, {"inventory", inv}};
+    }
     QVariantMap supplier{{"id", "supplier"}, {"online", true}, {"ready", m_supReady}, {"mode", "simulation"},
                          {"reason", m_supReason}, {"heading", "clockwise"}, {"station", m_station},
-                         {"phase", m_phase}, {"station_since", m_stSince}, {"phase_since", m_phSince}};
+                         {"phase", m_phase}, {"station_since", m_stSince}, {"phase_since", m_phSince},
+                         {"stations", stations}};
     QVariantMap collector{{"id", "collector"}, {"online", true}, {"ready", m_colReady}, {"mode", "simulation"}, {"reason", ""}};
     QVariantMap counts;
-    for (auto it = m_stock.begin(); it != m_stock.end(); ++it) counts[it.key()] = it.value();
+    for (const QString &col : {QStringLiteral("red"), QStringLiteral("blue"), QStringLiteral("green")}) counts[col] = stockOf(col);
 
     QVariantMap s{
         {"destination", m_destination},
@@ -105,7 +127,7 @@ QString DemoSim::start(const QVariantList &layout)
         }
     }
     for (auto it = need.begin(); it != need.end(); ++it)
-        if (it.value() > m_stock.value(it.key())) return QStringLiteral("공급 재고가 부족합니다.");
+        if (it.value() > stockOf(it.key())) return QStringLiteral("공급 재고가 부족합니다.");
 
     m_job = Job();
     m_job.valid = true;
@@ -116,6 +138,7 @@ QString DemoSim::start(const QVariantList &layout)
     m_job.layout = layout;
     setPhase("idle");
     m_failing = false;
+    m_pickFailing = false;
     m_colState = "idle";
     return QString();
 }
@@ -138,7 +161,7 @@ void DemoSim::act(const QString &action)
         j.deleted = true;
         for (Unit &u : j.units) {
             if (u.state == "demand") u.state = "cancelled";
-            if (u.state == "supplier_carry") { u.state = "cancelled"; m_stock[u.color]++; }
+            if (u.state == "supplier_carry") { u.state = "cancelled"; m_inv[m_station][u.color]++; }
         }
         m_failing = false;
         setPhase("idle");
@@ -175,7 +198,15 @@ void DemoSim::supplierTick()
         return;
     }
     if (m_phase == "picking") {
-        if (++m_supWait >= 2) { setPhase("transporting"); m_supWait = 0; }
+        if (++m_supWait < 2) return;
+        m_supWait = 0;
+        if (m_pickFailing) {                   // 못 집음: 그 칸은 '확인 필요', 다른 칸으로 계속 찾으러 감
+            m_pickFailing = false;
+            m_check[m_station] = true;
+            setPhase("searching");
+            return;
+        }
+        setPhase("transporting");
         return;
     }
     if (m_phase == "searching" || m_phase == "transporting") {
@@ -193,14 +224,24 @@ void DemoSim::supplierTick()
                 m_autoResumeAt = now() + 12;
                 return;
             }
+            if (m_station == m_destination) return;
             const int layer = supplyLayer();
             Unit *hit = nullptr;
+            const auto &inv = m_inv[m_station];
             for (Unit *u : unitsIn("demand"))
-                if (u->layer == layer && u->color == m_station) { hit = u; break; }
-            if (hit && m_station == "green" && !m_failedOnce) { m_failedOnce = true; m_failing = true; return; }
+                if (u->layer == layer && inv.value(u->color) > 0) { hit = u; break; }
+            if (hit && hit->color == "green" && !m_failedOnce && m_pickFailedOnce) { m_failedOnce = true; m_failing = true; return; }
+            if (hit && !m_pickFailedOnce) {    // 첫 집기는 실패
+                m_pickFailedOnce = true;
+                m_pickFailing = true;
+                setPhase("picking");
+                m_supWait = 0;
+                return;
+            }
             if (hit) {
                 hit->state = "supplier_carry";
-                m_stock[hit->color]--;
+                m_inv[m_station][hit->color]--;
+                m_check[m_station] = false;
                 setPhase("picking");
                 m_supWait = 0;
             }

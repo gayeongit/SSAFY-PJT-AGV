@@ -11,6 +11,7 @@
 #include <QNetworkRequest>
 #include <QSettings>
 #include <QUuid>
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -202,11 +203,12 @@ void Store::setState(const QVariantMap &s)
     setOnline(true);
     if (s.contains("server_time")) m_clockOffset = s.value("server_time").toDouble() - clock();
     learn();
+    watchPick();
 
     const QVariantMap j = s.value("job").toMap();
     if (!j.isEmpty()) {
         const QString id = j.value("id").toString(), status = j.value("status").toString();
-        if (id != m_jobId) { m_jobId = id; m_status.clear(); m_pauseCount = 0; }
+        if (id != m_jobId) { m_jobId = id; m_status.clear(); m_pauseCount = 0; m_failColor.clear(); }
         if (status != m_status) {
             if (status == "paused" && m_status == "running") m_pauseCount++;
             if (status == "completed" && !m_status.isEmpty()) {
@@ -248,6 +250,96 @@ void Store::learn()
     }
     m_lastMoving = kMoving.contains(sup.value("phase").toString());
     m_lastDep = std::max(stSince, phSince);
+}
+
+// ---------- NEXT 예상 순서 ----------
+// 쌓일 순서대로: 쌓기 AGV가 든 것 -> 인계 칸 -> 공급 AGV가 든 것 -> 아직 안 집은 것(예상).
+// 예상: 층마다, 공급 AGV가 진행 방향으로 돌며 처음 만나는 칸에서 그 층에 필요한 색 중 그 칸에 있는 것을 집는다고 본다.
+// 한 개 집으면 놓는 칸에 내려놓고 거기서부터 다시 찾는다. 칸별 재고가 없으면(예전 서버) 슬롯 순서 그대로.
+QVariantList Store::predictDemand() const
+{
+    struct D { int slot, layer; QString color; };
+    QVector<D> left;
+    for (const QVariant &v : units()) {
+        const QVariantMap u = v.toMap();
+        if (u.value("state").toString() == "demand")
+            left.push_back({u.value("slot").toInt(), u.value("layer").toInt(), u.value("color").toString()});
+    }
+    std::sort(left.begin(), left.end(), [](const D &a, const D &b) { return a.layer != b.layer ? a.layer < b.layer : a.slot < b.slot; });
+
+    const QVariantMap sts = stations();
+    const QString dest = destination();
+    QMap<QString, QMap<QString, int>> inv;
+    for (auto it = sts.begin(); it != sts.end(); ++it) {
+        const QVariantMap st = it.value().toMap();
+        if (it.key() == dest || st.value("role").toString() != "pickup") continue;
+        const QVariantMap i = st.value("inventory").toMap();
+        for (auto c = i.begin(); c != i.end(); ++c) inv[it.key()][c.key()] = c.value().toInt();
+    }
+    const int dir = supplierDir();
+    const QString phase = supplierPhase();
+    // 지금 찾는 중이면 지금 칸부터, 들고 있거나 내려놓는 중이면 놓는 칸부터
+    QString from = (phase == "searching" || phase == "idle" || phase == "completed" || phase.isEmpty()) && supplierCarry().isEmpty()
+                       ? supplierStation() : dest;
+    if (kOrder.indexOf(from) < 0) from = dest;
+
+    QVariantList out;
+    while (!left.isEmpty()) {
+        const int layer = left.first().layer;
+        int pick = -1;
+        if (!inv.isEmpty() && kOrder.indexOf(from) >= 0) {
+            for (int step = 0; step < kOrder.size() && pick < 0; step++) {
+                const QString s = kOrder[(kOrder.indexOf(from) + dir * step + kOrder.size() * 2) % kOrder.size()];
+                if (!inv.contains(s)) continue;
+                for (int k = 0; k < left.size() && left[k].layer == layer; k++)
+                    if (inv[s].value(left[k].color) > 0) { pick = k; inv[s][left[k].color]--; break; }
+            }
+        }
+        if (pick < 0) pick = 0;   // 어느 칸에도 없음: 순서만 그대로
+        out.push_back(QVariantMap{{"color", left[pick].color}, {"slot", left[pick].slot}, {"retry", false}});
+        left.remove(pick);
+        from = dest;
+    }
+    return out;
+}
+
+QVariantList Store::nextQueue() const
+{
+    QVariantList out;
+    for (const QString &state : {QStringLiteral("collector_carry"), QStringLiteral("handoff"), QStringLiteral("supplier_carry")})
+        for (const QVariant &v : units()) {
+            const QVariantMap u = v.toMap();
+            if (u.value("state").toString() == state)
+                out.push_back(QVariantMap{{"color", u.value("color")}, {"slot", u.value("slot")}, {"retry", false}});
+        }
+    out += predictDemand();
+    if (!m_failColor.isEmpty())
+        for (QVariant &v : out) {
+            QVariantMap m = v.toMap();
+            if (m.value("color").toString() == m_failColor) { m["retry"] = true; v = m; break; }
+        }
+    return out;
+}
+
+void Store::watchPick()
+{
+    const QString phase = supplierPhase(), carry = supplierCarry();
+    if (phase == "picking" && m_prevPhase != "picking") {
+        // 집으려는 색: 들고 있으면 그 색, 아니면 이 칸에 있는 색 중 이번 층에 필요한 첫 색
+        m_pickTarget = carry;
+        if (m_pickTarget.isEmpty()) {
+            const QVariantMap inv = stations().value(supplierStation()).toMap().value("inventory").toMap();
+            const QVariantList d = predictDemand();
+            for (const QVariant &v : d)
+                if (inv.value(v.toMap().value("color").toString()).toInt() > 0) { m_pickTarget = v.toMap().value("color").toString(); break; }
+            if (m_pickTarget.isEmpty() && !d.isEmpty()) m_pickTarget = d.first().toMap().value("color").toString();
+        }
+    }
+    if (m_prevPhase == "picking" && phase != "picking" && carry.isEmpty() && !m_pickTarget.isEmpty())
+        m_failColor = m_pickTarget;                                     // 못 집고 다시 찾으러 감
+    if (!carry.isEmpty() && carry == m_failColor) m_failColor.clear();  // 다시 집음
+    if (!open()) m_failColor.clear();
+    m_prevPhase = phase;
 }
 
 // 앱 폴더 segment_times.ini, [track] times = {"서버 주소": {"orange>yellow": 13.2, ...}}

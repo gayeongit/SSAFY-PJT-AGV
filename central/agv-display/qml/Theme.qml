@@ -18,6 +18,7 @@ QtObject {
     readonly property color ok: "#2E9E6A"
     readonly property color okBg: "#E7F6EC"
     readonly property color warn: "#B9770E"
+    readonly property color alert: "#E8772E"        // 12/09: 재시도·확인 필요 표시 (블록 위·맵 위 아이콘)
     readonly property color warnBg: "#FFF4DE"
     readonly property color warnLine: "#E8C36A"
     readonly property color bad: "#D64541"
