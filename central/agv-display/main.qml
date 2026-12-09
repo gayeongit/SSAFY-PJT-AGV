@@ -26,6 +26,8 @@ Window {
     property bool showDone: false
     property bool sheet: false
     property bool idle: false
+    property bool detail: false       // 12/09: 진행 화면의 트랙 상세
+    onScreenChanged: if (screen !== "progress") detail = false
     property real lastTouch: Date.now()
     readonly property string screen: store.open ? (store.paused ? "pause" : "progress") : (showDone ? "done" : "build")
     readonly property bool mapOn: screen === "progress" || screen === "pause"
@@ -130,8 +132,10 @@ Window {
         TrackMap {
             objectName: "map"
             store: store
+            detailLink: win.screen === "progress"
+            onOpenDetail: win.detail = true
             y: 48; x: win.mapOn ? 16 : -24
-            opacity: win.mapOn ? 1 : 0; visible: opacity > 0
+            opacity: win.mapOn && !win.detail ? 1 : 0; visible: opacity > 0
             Behavior on x { NumberAnimation { duration: 600; easing.type: Easing.OutCubic } }
             Behavior on opacity { NumberAnimation { duration: 450 } }
         }
@@ -144,9 +148,11 @@ Window {
         Confetti { x: 17; y: 49; width: 468; height: 414; running: win.screen === "done" && !win.idle; visible: running }
 
         // ---------- 오른쪽 ----------
-        Rectangle {
+        Rectangle {   // 진행 화면은 NEXT·적재 두 판을 ProgressPanel 이 직접 그린다
             x: 502; y: 48; width: 282; height: 416; radius: 18; color: Theme.panel
             border.color: win.screen === "pause" ? Theme.bad : Theme.border; border.width: win.screen === "pause" ? 1.5 : 1
+            opacity: win.screen === "progress" ? 0 : 1; visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: 300 } }
         }
         BuildPanel {
             x: 502; y: 48; store: store; layout: win.layout
@@ -156,7 +162,7 @@ Window {
         }
         ProgressPanel {
             x: 502; y: 48; store: store
-            opacity: win.screen === "progress" ? 1 : 0; visible: opacity > 0
+            opacity: win.screen === "progress" && !win.detail ? 1 : 0; visible: opacity > 0
             Behavior on opacity { NumberAnimation { duration: 300 } }
             onStop: store.act("pause")
         }
@@ -187,13 +193,21 @@ Window {
             scale: big ? 1 : 0.6
             // 배치: 3층 자리 고정 / 완료: 쌓인 모양을 왼쪽 판 가운데에 / 진행: 오른쪽 작게
             readonly property bool fit: win.screen === "done"
-            x: !big ? 502 + (282 - width * 0.6) / 2 : fit ? 16 + (470 - box.width) / 2 - box.x : 16 + (470 - width) / 2
-            y: !big ? 160 : fit ? 48 + 12 + (416 - box.height) / 2 - box.y : 92
-            opacity: win.screen === "pause" ? 0 : 1
+            // 진행: 적재 판 오른쪽 위 (12/09)
+            x: !big ? 502 + 270 - width * 0.6 : fit ? 16 + (470 - box.width) / 2 - box.x : 16 + (470 - width) / 2
+            y: !big ? 165 : fit ? 48 + 12 + (416 - box.height) / 2 - box.y : 92
+            opacity: win.screen === "pause" || win.detail ? 0 : 1
             Behavior on x { NumberAnimation { duration: 650; easing.type: Easing.InOutCubic } }
             Behavior on y { NumberAnimation { duration: 650; easing.type: Easing.InOutCubic } }
             Behavior on scale { NumberAnimation { duration: 650; easing.type: Easing.InOutCubic } }
             Behavior on opacity { NumberAnimation { duration: 300 } }
+        }
+
+        TrackDetail {
+            x: 16; y: 48; store: store
+            opacity: win.detail ? 1 : 0; visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: 250 } }
+            onClose: win.detail = false
         }
 
         DeviceSheet {

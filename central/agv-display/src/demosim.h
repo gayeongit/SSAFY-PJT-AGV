@@ -41,9 +41,11 @@ private:
     void supplierTick();
     void collectorTick();
 
-    // 세계
+    // 세계: 칸별 재고 (젯봇 화면에 등록한 것처럼). 놓는 칸은 비어 있음
     QString m_destination = "orange";
-    QMap<QString, int> m_stock;
+    QMap<QString, QMap<QString, int>> m_inv;
+    QMap<QString, bool> m_check;               // 칸별 '확인 필요'
+    int stockOf(const QString &color) const;   // 놓는 칸을 뺀 칸들의 합
     QString m_zoneOwner;                       // "", "supplier", "collector"
     bool m_supReady = true, m_colReady = true;
     QString m_supReason;
@@ -54,6 +56,7 @@ private:
     double m_stSince = 0, m_phSince = 0;
     int m_supWait = 0;
     bool m_failing = false, m_failedOnce = false;
+    bool m_pickFailing = false, m_pickFailedOnce = false;   // 한 번은 집기 실패 (NEXT 다시 시도 표시 보기)
     double m_autoResumeAt = 0;
 
     // 쌓기 AGV

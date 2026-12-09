@@ -1,20 +1,23 @@
 import QtQuick
 
-// 진행 화면 오른쪽: 큰 숫자, (탑은 main 에서 이 자리로 옮겨 옴), 쌓기 AGV, 정지
+// 진행 화면 오른쪽 (12/09): 위 NEXT 판 + 아래 적재 판(큰 숫자, 탑은 main 에서 이 판 오른쪽 위로 옮겨 옴, 쌓기 AGV, 정지)
 Item {
     id: pp
     width: 282; height: 416
     property var store
     signal stop()
 
-    Text { x: 20; y: 20; text: "적재"; color: Theme.muted; font.pixelSize: 13 }
+    NextPanel { store: pp.store }
+
+    Rectangle { y: 113; width: 282; height: 303; radius: 18; color: Theme.panel; border.color: Theme.border }
+    Text { x: 20; y: 133; text: "적재"; color: Theme.muted; font.pixelSize: 13 }
     Row {
-        x: 18; y: 36; spacing: 4
+        x: 18; y: 147; spacing: 4
         Text { text: pp.store.placed; color: Theme.ink; font.pixelSize: 64; font.weight: Font.Medium; font.features: {"tnum": 1} }
         Text { anchors.baseline: parent.children[0].baseline; text: "/" + pp.store.total; color: Theme.faint; font.pixelSize: 30; font.features: {"tnum": 1} }
     }
     Text {
-        x: 262 - width; y: 58
+        x: 20; y: 225
         text: (pp.store.stage >= 0 ? (pp.store.stage + 1) + "층 · " : "") + pp.store.mmss(pp.store.elapsed)
         color: Theme.sub; font.pixelSize: 14; font.features: {"tnum": 1}
     }

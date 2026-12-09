@@ -13,3 +13,9 @@ HoldButton 1.0 HoldButton.qml
 Confetti 1.0 Confetti.qml
 LogoBlocks 1.0 LogoBlocks.qml
 IconButton 1.0 IconButton.qml
+PlasticFaces 1.0 PlasticFaces.qml
+Block 1.0 Block.qml
+RetryMark 1.0 RetryMark.qml
+AlertMark 1.0 AlertMark.qml
+NextPanel 1.0 NextPanel.qml
+TrackDetail 1.0 TrackDetail.qml

@@ -8,6 +8,9 @@ Item {
     id: m
     width: 470; height: 416
     property var store
+    property bool showTitle: true       // 상세 화면에서는 제목 대신 '돌아가기'
+    property bool detailLink: false     // 진행 화면: 제목 옆 '상세'
+    signal openDetail()
 
     // ---------- 치수 ----------
     readonly property real trackW: 18
@@ -111,7 +114,13 @@ Item {
         }
     }
 
-    Text { x: 20; y: 20; text: "트랙"; color: Theme.muted; font.pixelSize: 13 }
+    Text { x: 20; y: 20; text: "트랙"; color: Theme.muted; font.pixelSize: 13; visible: m.showTitle }
+    Text {
+        id: more
+        x: 58; y: 20; text: "상세  ›"; color: Theme.sub; font.pixelSize: 13; font.weight: Font.Medium
+        visible: m.detailLink
+        TapHandler { margin: 14; onTapped: m.openDetail() }   // 글자보다 넓게 눌러도 됨
+    }
 
     Shape {
         anchors.fill: parent
