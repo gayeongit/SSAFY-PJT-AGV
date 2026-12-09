@@ -114,10 +114,10 @@ Item {
         }
     }
 
-    Text { x: 20; y: 20; text: "트랙"; color: Theme.muted; font.pixelSize: 13; visible: m.showTitle }
+    Text { x: 20; y: 20; text: "트랙"; color: Theme.sub; font.pixelSize: 13; font.weight: Font.Medium; visible: m.showTitle }
     Text {
         id: more
-        x: 58; y: 20; text: "상세  ›"; color: Theme.sub; font.pixelSize: 13; font.weight: Font.Medium
+        x: 58; y: 20; text: "상세  ›"; color: Theme.muted; font.pixelSize: 13
         visible: m.detailLink
         TapHandler { margin: 14; onTapped: m.openDetail() }   // 글자보다 넓게 눌러도 됨
     }
@@ -199,7 +199,7 @@ Item {
         Behavior on y { NumberAnimation { duration: 1200; easing.type: Easing.InOutCubic } }
         Rectangle { anchors.centerIn: parent; width: 40; height: 40; radius: 20; color: "transparent"; border.color: Theme.bad; border.width: 2; visible: m.colAlarm }
         Rectangle { anchors.fill: parent; radius: 8; color: Theme.sub }
-        Rectangle { anchors.centerIn: parent; width: 8; height: 8; radius: 4; color: m.colAlarm ? Theme.bad : "#FFFFFF" }
+        Rectangle { anchors.centerIn: parent; width: 10; height: 10; radius: 5; color: Theme.robotColor(m.store, m.store.collector, "collector") }   // 12/09: 연결 상태 색
         Rectangle {
             x: 18; y: -8; width: 14; height: 14; radius: 3; border.color: "#FFFFFF"; border.width: 1.5
             color: Theme.blockColor(m.store.collectorCarry); visible: m.store.collectorCarry !== ""
@@ -221,7 +221,7 @@ Item {
                 NumberAnimation { to: 0.2; duration: 600 } NumberAnimation { to: 1; duration: 600 } }
         }
         Rectangle { anchors.fill: parent; radius: 15; color: Theme.ink }
-        Rectangle { anchors.centerIn: parent; width: 10; height: 10; radius: 5; color: m.supAlarm ? Theme.bad : "#7EE0A8" }
+        Rectangle { anchors.centerIn: parent; width: 10; height: 10; radius: 5; color: Theme.robotColor(m.store, m.store.supplier, "supplier") }   // 12/09: 연결 상태 색
         Rectangle {
             x: 19; y: -8; width: 15; height: 15; radius: 3; border.color: "#FFFFFF"; border.width: 1.5
             color: Theme.blockColor(m.store.supplierCarry)

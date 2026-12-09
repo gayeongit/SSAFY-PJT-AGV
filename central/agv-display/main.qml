@@ -101,7 +101,7 @@ Window {
             x: 16; y: 48; width: 470; height: 416
             opacity: win.screen === "build" ? 1 : 0; visible: opacity > 0
             Behavior on opacity { NumberAnimation { duration: 300 } }
-            Text { x: 20; y: 20; text: "모양 만들기"; color: Theme.muted; font.pixelSize: 13 }
+            Text { x: 20; y: 20; text: "모양 만들기"; color: Theme.sub; font.pixelSize: 13; font.weight: Font.Medium }
             Text { x: 450 - width; y: 20; text: "빈 칸 누르면 얹기 · 같은 색 블록 누르면 빼기"; color: Theme.muted; font.pixelSize: 13 }
             Row {
                 anchors.horizontalCenter: parent.horizontalCenter; y: 342; spacing: 16   // 오른쪽 시작 버튼과 가운데 높이 맞춤
@@ -141,7 +141,7 @@ Window {
         }
 
         Text {
-            x: 36; y: 68; text: "결과"; color: Theme.muted; font.pixelSize: 13
+            x: 36; y: 68; text: "결과"; color: Theme.sub; font.pixelSize: 13; font.weight: Font.Medium
             opacity: win.screen === "done" ? 1 : 0; visible: opacity > 0
             Behavior on opacity { NumberAnimation { duration: 300 } }
         }

@@ -6,7 +6,7 @@ Rectangle {
     property var store
     readonly property var items: store ? store.nextQueue.slice(0, 4) : []
     width: 282; height: 101; radius: 18; color: Theme.panel; border.color: Theme.border
-    Text { x: 20; y: 20; text: "NEXT"; color: Theme.muted; font.pixelSize: 13 }
+    Text { x: 20; y: 20; text: "NEXT"; color: Theme.sub; font.pixelSize: 13; font.weight: Font.Medium }
     Row {
         anchors.horizontalCenter: parent.horizontalCenter; anchors.bottom: parent.bottom; anchors.bottomMargin: 11
         spacing: np.items.length > 3 ? 20 : 28
