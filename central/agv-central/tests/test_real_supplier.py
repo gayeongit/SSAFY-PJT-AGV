@@ -375,6 +375,9 @@ def test_position_for_lcd_map(tmp_path):
     assert sup['station_since']<=now[0] and now[0]-sup['station_since']<5
     col=next(r for r in s.snapshot()['robots'] if r['id']=='collector')
     assert 'station' not in col
+    # 12/09: per-station stock as on the JetBot screen
+    assert sup['stations']['yellow']=={'role':'pickup','needs_check':False,'inventory':{'red':0,'blue':1,'green':0}}
+    assert sup['stations']['orange']['role']=='dropoff'
 
 
 def test_bad_position_is_dropped_not_rejected(tmp_path):
@@ -384,5 +387,10 @@ def test_bad_position_is_dropped_not_rejected(tmp_path):
                                 position=dict(station='<script>',phase=3,heading='up',station_age=-4)))
     sup=next(r for r in s.snapshot()['robots'] if r['id']=='supplier')
     assert sup['station'] is None and sup['phase'] is None and sup['heading'] is None
-    s.heartbeat('supplier',dict(session=st['session'],seq=st['seq']+6,ready=True,mode='hardware',reason='',position='x'))
+    s.heartbeat('supplier',dict(session=st['session'],seq=st['seq']+7,ready=True,mode='hardware',reason='',
+                                position=dict(stations={'<x>':{}, 'red':dict(role='pickup',needs_check='yes',
+                                              inventory=dict(red=-1,blue=True,green=2)), 'blue':'x'})))
+    assert next(r for r in s.snapshot()['robots'] if r['id']=='supplier')['stations']=={
+        'red':{'role':'pickup','needs_check':False,'inventory':{'red':0,'blue':0,'green':2}}}
+    s.heartbeat('supplier',dict(session=st['session'],seq=st['seq']+8,ready=True,mode='hardware',reason='',position='x'))
     assert next(r for r in s.snapshot()['robots'] if r['id']=='supplier')['station'] is None

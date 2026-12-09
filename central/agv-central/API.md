@@ -33,7 +33,7 @@
 | 메서드·경로 | 입력·의미 |
 |---|---|
 | POST /api/v1/robots/me/session | `{}`; session 발급 |
-| PUT /api/v1/robots/me/status | `{session,seq,ready,mode,reason,position?}`; position(선택, 화면 표시 전용) = `{station,phase,heading,station_age,phase_age}` → `/state` robots 에 `station,phase,heading,station_since,phase_since` |
+| PUT /api/v1/robots/me/status | `{session,seq,ready,mode,reason,position?}`; position(선택, 화면 표시 전용) = `{station,phase,heading,station_age,phase_age,stations}` → `/state` robots 에 `station,phase,heading,station_since,phase_since,stations` (stations = 칸별 `{role,needs_check,inventory{red,blue,green}}`, 젯봇 화면 등록 재고) |
 | PUT /api/v1/supplier/config | `{destination}`; 공급 측 전용 |
 | PUT /api/v1/supplier/stock | `{session,seq,counts:{red,blue,green},needs_check}`; 공급 측 전용 |
 | GET /api/v1/robots/me/commands | 현재 층에서 자기 역할이 처리할 후보. 자동 물리 동작 명령은 아님 |
