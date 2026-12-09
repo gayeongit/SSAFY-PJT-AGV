@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Window
+import AgvDisplay      // C++ Store (src/store.cpp)
 import "qml"
 
 Window {
@@ -70,10 +71,12 @@ Window {
         }
         return out
     }
+    // store.units 를 직접 읽어야 상태가 바뀔 때 다시 계산된다 (C++ 함수 호출만으로는 바뀜을 추적 못 함)
     function jobCells() {
-        var out = []
+        var us = store.units, out = []
         for (var s = 0; s < 9; s++) {
-            var u = store.unitAt(s)
+            var u = null
+            for (var i = 0; i < us.length; i++) if (us[i].slot === s) { u = us[i]; break }
             if (!u || u.state === "cancelled") out.push({mode: "none"})
             else if (u.state === "placed") out.push({mode: "solid", color: u.color})
             else if (u.state === "demand") out.push({mode: "ghost", color: u.color})

@@ -37,7 +37,7 @@ Item {
         model: Theme.colors
         Item {
             x: 20; y: 52 + index * 46; width: 242; height: 36
-            readonly property bool short: bp.need[modelData] > bp.store.stock[modelData]
+            readonly property bool lacking: bp.need[modelData] > bp.store.stock[modelData]
             Rectangle { anchors.verticalCenter: parent.verticalCenter; width: 16; height: 16; radius: 8; color: Theme.blockColor(modelData) }
             Text { x: 28; anchors.verticalCenter: parent.verticalCenter; text: Theme.name(modelData); color: Theme.ink; font.pixelSize: 17 }
             Text {
@@ -47,7 +47,7 @@ Item {
             }
             Text {
                 x: 242 - width; anchors.verticalCenter: parent.verticalCenter
-                text: "재고 " + bp.store.stock[modelData]; color: parent.short ? Theme.bad : Theme.muted; font.pixelSize: 13
+                text: "재고 " + bp.store.stock[modelData]; color: parent.lacking ? Theme.bad : Theme.muted; font.pixelSize: 13
             }
         }
     }

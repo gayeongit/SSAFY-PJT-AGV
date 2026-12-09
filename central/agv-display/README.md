@@ -1,28 +1,50 @@
-# 테트리스 · LCD 화면 (QML)
+# 테트리스 · LCD 화면 (Qt 6 C++ + QML)
 
-라즈베리파이5 + 800×480 터치 LCD에 띄울 화면. 통합 서버(`../agv-central`, :8900)에 운영자 키로 붙는다. 지금은 PySide6로 실행하고, 화면(`main.qml`, `qml/`)은 나중에 C++ 앱으로 그대로 옮길 수 있다.
+라즈베리파이5 + 800×480 터치 LCD에 띄울 화면. 통합 서버(`../agv-central`, :8900)에 운영자 키로 붙는다.
 
-- 위치: `central/agv-display` (central 브랜치, 12/08). **실물(LCD) 확인 전**이라 main 에는 central 을 합칠 때 같이 들어간다.
+- 위치: `central/agv-display` (central 브랜치). **실물(LCD) 확인 전**이라 main 에는 central 을 합칠 때 같이 들어간다.
 - 이 central 서버(12/02 이후 [작업 시작] 한 번에 시작, 12/08 공급 AGV 위치)가 있어야 동작한다. 11/27 원본 서버에는 못 붙는다.
+- 12/09: 파이썬(PySide6) 실행부를 C++ 로 바꿈. 화면(QML)·동작은 그대로
 
-## 실행 (노트북)
+## 구성
 
 | 파일 | 하는 일 |
 |---|---|
-| `run_demo.bat` | 서버 없이 가짜 작업이 돌아가는 데모. 1번은 초록 한 바퀴 실패 → 12초 뒤 젯봇에서 이어서 시작한 것처럼 자동 재개 |
+| `main.qml`, `qml/` | 화면 (블록·지도·애니메이션·터치). 실행 파일과 따로 두고 시작할 때 읽음 → 화면만 고칠 땐 다시 빌드 안 해도 됨 |
+| `src/main.cpp` | 실행 옵션, 글꼴(Pretendard) 등록, 4x 멀티샘플링, QML 엔진 시작 |
+| `src/store.cpp` | QML 타입 `Store` (`import AgvDisplay`): 서버 상태 받기(1초마다), 화면용 값 정리, 시작·정지·재개·종료 요청, 칸 사이 시간 학습·저장 |
+| `src/demosim.cpp` | 데모: 서버 없이 같은 모양의 상태를 만들어 1초마다 진행 |
+| `CMakeLists.txt` | Qt 6.5 이상 (라즈베리파이 Trixie 기본 Qt 6.8.2 기준으로 확인) |
+
+## 빌드 · 실행
+
+**노트북 (Windows)**
+
+| 파일 | 하는 일 |
+|---|---|
+| `build_windows.bat` | 처음 한 번: Qt 6.8.2 + MinGW 내려받기(aqtinstall, `%USERPROFILE%\Qt`, 수 분) → `build\agv_display.exe` 빌드. C++ 고친 뒤에도 다시 실행 |
+| `run_demo.bat` | 데모. 1번은 초록 한 바퀴 실패 → 12초 뒤 젯봇에서 이어서 시작한 것처럼 자동 재개 |
 | `run_live.bat` | 시뮬레이터 서버(127.0.0.1:8900)에 붙기. 저장소의 `sim\run_sim_fresh.bat` 먼저 실행 |
 
-직접 실행하면 옵션을 줄 수 있다.
+**라즈베리파이 (Raspberry Pi OS Trixie)**
 
 ```
-python run.py                     데모
-python run.py --live              서버 127.0.0.1:8900, 키는 저장소의 sim\logs\keys.json 에서 자동으로 읽음
-python run.py --live --url http://라즈베리파이IP:8900 --key 운영자키
-python run.py --fullscreen        전체 화면 (LCD)
-python run.py --idle 30           대기 화면까지 30초 (기본 120초)
+./build_pi.sh                     필요한 Qt 패키지 설치 + build/agv_display 빌드
+build/agv_display --live --key 운영자키 --fullscreen
 ```
 
-필요한 것: Python + PySide6 6.8 이상 (`pip install PySide6`). Qt 따로 설치 필요 없음.
+**실행 옵션** (`run_*.bat` 뒤에 붙여도 됨)
+
+```
+agv_display                       데모
+agv_display --live                서버 127.0.0.1:8900, 키는 저장소의 sim/logs/keys.json 에서 자동으로 읽음
+agv_display --live --url http://라즈베리파이IP:8900 --key 운영자키
+agv_display --fullscreen          전체 화면 (LCD)
+agv_display --idle 30             대기 화면까지 30초 (기본 120초)
+agv_display --qml-dir 폴더         main.qml 위치 (실행 파일을 다른 곳으로 옮겼을 때만)
+```
+
+**QML 주의 (라즈베리파이 Qt 6.8)**: 노트북의 최신 Qt 에서는 되는데 6.8 에서 안 되는 것이 있다. 예: `short` 같은 예약어를 속성 이름으로 쓰면 6.8 에서 화면이 안 뜸 (12/09 `BuildPanel.qml` 에서 고침). 화면을 고치면 Qt 6.8 로 빌드한 실행 파일로 한 번 띄워 볼 것.
 
 ## 화면
 
@@ -40,14 +62,8 @@ python run.py --idle 30           대기 화면까지 30초 (기본 120초)
 지도 위 공급 AGV는 서버 `robots[supplier]`의 `station`(도착한 칸)·`phase`(단계)·`heading`(진행 방향)·`station_since`·`phase_since`를 쓴다 (12/08 central, `jetbot_supplier.py`가 보냄). 놓는 칸은 `destination`.
 
 - 젯봇은 칸에 **도착했을 때만** 현재 칸을 알려 준다. 그래서 주행 단계(`searching`·`transporting`)면 출발 시각부터 다음 칸까지 예상 시간에 맞춰 미리 움직이고, 다음 칸 바로 앞에서 도착 소식을 기다렸다가 들어간다.
-- 칸 사이 시간은 실제 도착 시각으로 칸마다 배운다. 처음 한 바퀴는 8초(데모 3초)로 가정해서, 실제가 더 느리면 다음 칸 앞에서 잠깐 기다리는 것처럼 보인다.
+- 칸 사이 시간은 `Store`(C++)가 실제 도착 시각으로 칸마다 배운다. 처음 한 바퀴는 8초(데모 3초)로 가정해서, 실제가 더 느리면 다음 칸 앞에서 잠깐 기다리는 것처럼 보인다.
 - 배운 시간은 앱 폴더 `segment_times.ini`에 서버 주소별로 저장돼서(시뮬레이터 127.0.0.1 / 라즈베리파이 IP 따로), 다시 켜도 그대로 쓴다. 데모는 저장 안 함. 파일을 지우면 처음부터 다시 배운다.
 - 예전 central(위치를 안 보내는 서버)에 붙이면 놓는 칸에 서 있는 것으로 보인다.
-
-## 라즈베리파이 (Trixie, Qt 6.8)
-
-화면은 Qt 6.8 기능만 쓴다. 옮기는 방법은 두 가지.
-- 그대로: PySide6를 설치하고(apt 패키지 이름은 라즈베리파이에서 `apt search pyside6`로 확인, 없으면 pip)  `python3 run.py --live --fullscreen`
-- C++: `main.cpp`(엔진 실행 + 글꼴 등록)만 새로 쓰고 `qt6-base-dev qt6-declarative-dev cmake`로 빌드. QML 파일은 그대로
 
 글꼴: Pretendard (SIL OFL, `fonts/OFL-Pretendard.txt`)

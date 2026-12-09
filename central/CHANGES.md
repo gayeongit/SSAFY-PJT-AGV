@@ -26,7 +26,9 @@
 - 모양 만들기(얹기·빼기·되돌리기·비우기) → 길게 눌러 시작 → 진행(트랙 지도, 적재 수, 탑) → 멈춤(누가·왜·할 일) → 완료 → 대기 화면
 - 운영 화면과 같은 API(`/state`, `/requests`)를 운영자 키로 씁니다. 12/02 이후 서버가 필요합니다.
 - 공급 AGV 위치는 위 4번(`robots[supplier]` 의 station·phase·heading)으로 지도에서 움직입니다. 칸 사이 시간은 실제 도착 시각으로 배워 `segment_times.ini` 에 저장(저장소에는 안 올림)
-- 실행: `cd central/agv-display` → `python run.py` (데모) / `python run.py --live --url http://서버:8900 --key 운영자키 --fullscreen`. 자세한 건 `agv-display/README.md`
+- 실행: 노트북 `build_windows.bat` → `run_demo.bat` / `run_live.bat`, 라즈베리파이 `./build_pi.sh` → `build/agv_display --live --key 운영자키 --fullscreen`. 자세한 건 `agv-display/README.md`
+- 12/09: 실행부를 파이썬(PySide6)에서 **C++** 로 바꿈 (`src/main.cpp`, `src/store.cpp`, `src/demosim.cpp`). 서버 통신·데모·칸 사이 시간 학습이 C++ `Store` 타입으로 옮겨졌고 화면(QML)은 그대로. 라즈베리파이와 같은 Qt 6.8.2 로 빌드해 데모·시뮬레이터 연결 확인
+- 12/09: Qt 6.8 에서 화면이 안 뜨던 것 고침 (`BuildPanel.qml` 속성 이름 `short` 가 6.8 예약어)
 
 ## 쌓기 연결 프로그램 `collector_bridge.py` (12/07)
 
