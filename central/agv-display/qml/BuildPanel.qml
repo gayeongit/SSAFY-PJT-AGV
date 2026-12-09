@@ -16,7 +16,7 @@ Item {
     readonly property int total: need.red + need.blue + need.green
     readonly property string why: {
         var s = store
-        if (!s.online) return "서버에 연결되지 않았어요"
+        if (!s.online) return s.offlineReason === "운영자 키가 맞지 않음" ? "운영자 키가 맞지 않아요" : "서버에 연결되지 않았어요"
         if (s.open) return "진행 중인 작업이 있어요"
         if (!total) return "탑에 블록을 하나 이상 얹어 주세요"
         for (var i = 0; i < Theme.colors.length; i++) {

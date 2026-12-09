@@ -38,8 +38,8 @@ Item {
             Text { anchors.centerIn: parent; text: "데모"; color: Theme.warn; font.pixelSize: 13 }
         }
         Rectangle {
-            visible: !bar.store.online; height: 30; width: 98; radius: 15; color: Theme.badBg
-            Text { anchors.centerIn: parent; text: "서버 연결 끊김"; color: Theme.bad; font.pixelSize: 13 }
+            visible: !bar.store.online; height: 30; width: offText.implicitWidth + 28; radius: 15; color: Theme.badBg
+            Text { id: offText; anchors.centerIn: parent; text: bar.store.offlineReason || "서버 연결 끊김"; color: Theme.bad; font.pixelSize: 13 }
         }
         Text {
             id: clock; height: 30; verticalAlignment: Text.AlignVCenter
