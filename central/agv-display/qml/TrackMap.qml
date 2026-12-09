@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Shapes
-import QtCore
 
 // 위에서 본 트랙: 칸 6개, 놓는 칸 바깥쪽 일직선 위에 인계 칸, 적재 구역, 로봇 2대
 // 놓는 칸은 서버 destination 을 따라간다 ("orange" / "handoff-orange", 없으면 주황).
@@ -80,21 +79,11 @@ Item {
     // 서버는 칸에 "도착"했을 때만 현재 칸을 알려 준다(station_since). 그래서
     //  - 주행 단계(searching/transporting)면 출발 시각부터 다음 칸까지 예상 시간에 맞춰 트랙을 따라 미리 움직이고,
     //  - 다음 칸 바로 앞(약 93%)에서 도착 소식을 기다렸다가, 소식이 오면 마저 들어간다.
-    //  - 칸 사이 시간은 실제 도착 시각으로 칸마다 배운다(처음엔 store.segDefault).
+    //  - 칸 사이 시간은 C++ Store 가 실제 도착 시각으로 칸마다 배운다(처음엔 store.segDefault).
     readonly property var order: ["orange", "yellow", "red", "blue", "purple", "green"]    // 화면 시계 방향 = 경로 방향
     readonly property var movingPhases: ["searching", "transporting"]
     function nextOf(n, dir) { var i = order.indexOf(n); return order[(i + dir + order.length) % order.length] }
     function frac(v) { return v - Math.floor(v) }
-    property var learned: ({})            // "orange>yellow": 초
-    // 배운 시간은 앱 폴더 segment_times.ini 에 서버 주소별로 저장 (시뮬레이터·실제 장비가 안 섞임, 데모는 저장 안 함)
-    // 파일을 지우면 다음 실행 때 처음부터 다시 배운다.
-    Settings { id: saved; location: Qt.resolvedUrl("../segment_times.ini"); category: "track"; property string times: "{}" }
-    function savedAll() { try { return JSON.parse(saved.times) || {} } catch (e) { return {} } }
-    Component.onCompleted: if (store.mode === "live") learned = savedAll()[store.url] || {}
-    property string _st: ""
-    property real _dep: 0
-    property bool _moving: false
-
     function target(now) {
         var sup = store.supplier, S = sup.station
         if (!Theme.station[S]) return at(drop)
@@ -102,29 +91,12 @@ Item {
         var dir = store.supplierDir, B = nextOf(S, dir)
         // 지나치던 칸이면 도착 = 출발, 칸에 서 있다가 움직이기 시작했으면 단계가 바뀐 때가 출발
         var dep = Math.max(sup.station_since || 0, sup.phase_since || 0)
-        var D = learned[S + ">" + B] || store.segDefault
+        var D = store.segTime(S, B)       // 칸 사이 시간: C++ Store 가 실제 도착 시각으로 배워 segment_times.ini 에 저장
         var x = Math.max(0, now - dep) / D
         var f = x < 0.85 ? x : 0.85 + 0.08 * (1 - Math.exp(-(x - 0.85) / 0.12))
         var seg = frac(dir > 0 ? at(B) - at(S) : at(S) - at(B))
         return frac(at(S) + dir * f * seg)
     }
-    function learn() {
-        var sup = store.supplier, S = sup.station || ""
-        if (S !== _st) {
-            if (_moving && _dep > 0 && S === nextOf(_st, store.supplierDir) && sup.station_since) {
-                var d = sup.station_since - _dep, k = _st + ">" + S
-                if (d > 0.5 && d < 120) {
-                    var L = learned; L[k] = Math.round((L[k] ? L[k] * 0.5 + d * 0.5 : d) * 100) / 100; learned = L
-                    if (store.mode === "live") { var all = savedAll(); all[store.url] = L; saved.times = JSON.stringify(all); saved.sync() }
-                }
-            }
-            _st = S
-        }
-        _moving = movingPhases.indexOf(sup.phase) >= 0
-        _dep = Math.max(sup.station_since || 0, sup.phase_since || 0)
-    }
-    Connections { target: m.store; function onStChanged() { m.learn() } }
-
     property real track: at(drop)         // 화면에 그리는 위치(경로 비율). 목표를 부드럽게 따라간다
     property bool snapped: false
     onVisibleChanged: snapped = false
@@ -267,7 +239,7 @@ Item {
                     if (s.supplierPhase === "picking") return Theme.name(s.supplierStation) + " 칸에서 집는 중"
                     if (s.supplierPhase === "placing") return "인계 칸에 놓는 중"
                     if (s.supplierCarry) return Theme.name(s.supplierCarry) + " 들고 이동 중"
-                    if (s.count("demand") > 0) return "다음 블록 찾는 중"
+                    if (s.units.some(function(u) { return u.state === "demand" })) return "다음 블록 찾는 중"
                     return "할 일 끝 · 대기"
                 }
             }
