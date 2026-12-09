@@ -18,7 +18,7 @@ QtObject {
     readonly property color ok: "#2E9E6A"
     readonly property color okBg: "#E7F6EC"
     readonly property color warn: "#B9770E"
-    readonly property color alert: bad              // 12/09: 재시도·확인 필요 표시 (정지 버튼과 같은 빨강)
+    readonly property color alert: "#E5736F"        // 12/09: 재시도·확인 필요 표시 (정지 버튼 빨강을 살짝 연하게)
     readonly property color warnBg: "#FFF4DE"
     readonly property color warnLine: "#E8C36A"
     readonly property color bad: "#D64541"
