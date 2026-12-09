@@ -24,6 +24,7 @@ class Store : public QObject, public QQmlParserStatus
 
     Q_PROPERTY(QVariant st READ st NOTIFY stChanged)
     Q_PROPERTY(bool online READ online NOTIFY onlineChanged)
+    Q_PROPERTY(QString offlineReason READ offlineReason NOTIFY onlineChanged)   // "" / 서버 응답 없음 / 운영자 키가 맞지 않음 …
     Q_PROPERTY(int pauseCount READ pauseCount NOTIFY stChanged)
     Q_PROPERTY(QVariant lastResult READ lastResult NOTIFY lastResultChanged)
 
@@ -68,6 +69,7 @@ public:
 
     QVariant st() const;
     bool online() const { return m_online; }
+    QString offlineReason() const { return m_online ? QString() : m_offlineReason; }
     int pauseCount() const { return m_pauseCount; }
     QVariant lastResult() const;
 
@@ -122,7 +124,8 @@ signals:
 
 private:
     void post(const QString &path, const QVariantMap &body, const QList<QPair<QByteArray, QByteArray>> &headers);
-    void setOnline(bool v);
+    void setOnline(bool v, const QString &reason = QString());
+    bool reloadKey();
     void learn();
     QString segmentFile() const;
     void loadSegments();
@@ -135,6 +138,7 @@ private:
 
     QVariantMap m_st;                          // 비었으면 아직 못 받음
     bool m_online = false;
+    QString m_offlineReason = QStringLiteral("서버 연결 중");
     int m_pauseCount = 0;
     QVariantMap m_lastResult;                  // {blocks, seconds, endedAt}
     QString m_jobId, m_status;

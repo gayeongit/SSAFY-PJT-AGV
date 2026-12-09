@@ -42,22 +42,28 @@ static QString findAppDir(const QString &given)
 }
 
 // 저장소 안(central/agv-display)이면 저장소의 sim/logs/keys.json (시뮬레이터가 켤 때마다 새로 씀)
-static QString findKey(const QString &appDir)
+static QStringList keyFiles(const QString &appDir)
 {
     const QDir app(appDir);
-    const QStringList paths = {
+    return {
         app.filePath("../../sim/logs/keys.json"),
         app.filePath("../SSAFY-PJT-AGV/sim/logs/keys.json"),
         app.filePath("../../SSAFY-PJT-AGV/sim/logs/keys.json"),
         app.filePath("../sim/logs/keys.json"),
     };
+}
+
+// 찾은 키와 그 파일. 없으면 키는 비우고 파일은 저장소 자리(시뮬레이터를 나중에 켜면 거기 생김)
+static QPair<QString, QString> findKey(const QString &appDir)
+{
+    const QStringList paths = keyFiles(appDir);
     for (const QString &p : paths) {
         QFile f(p);
         if (!f.open(QIODevice::ReadOnly)) continue;
         const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
-        if (o.contains("operator")) return o.value("operator").toString();
+        if (o.contains("operator")) return {o.value("operator").toString(), QFileInfo(p).absoluteFilePath()};
     }
-    return QString();
+    return {QString(), QFileInfo(paths.first()).absoluteFilePath()};
 }
 
 int main(int argc, char *argv[])
@@ -100,7 +106,13 @@ int main(int argc, char *argv[])
     const bool live = p.isSet("live");
     QString url = p.value("url");
     while (url.endsWith('/')) url.chop(1);
-    const QString key = p.isSet("key") ? p.value("key") : (live ? findKey(appDir) : QString());
+    QString key = p.value("key");
+    if (live && !p.isSet("key")) {
+        // 시뮬레이터 키 자동: 키가 틀리면(401) Store 가 이 파일을 다시 읽음 → LCD를 시뮬레이터보다 먼저 켜도 됨
+        const auto found = findKey(appDir);
+        key = found.first;
+        app.setProperty("agvKeyFile", found.second);
+    }
 
     QQmlApplicationEngine engine;
     engine.setInitialProperties({

@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -58,7 +59,28 @@ void Store::componentComplete()
 void Store::setMode(const QString &v) { if (v != m_mode) { m_mode = v; emit modeChanged(); } }
 void Store::setUrl(const QString &v) { if (v != m_url) { m_url = v; emit urlChanged(); } }
 void Store::setKey(const QString &v) { if (v != m_key) { m_key = v; emit keyChanged(); } }
-void Store::setOnline(bool v) { if (v != m_online) { m_online = v; emit onlineChanged(); } }
+void Store::setOnline(bool v, const QString &reason)
+{
+    if (v == m_online && (v || reason == m_offlineReason)) return;
+    m_online = v;
+    if (!v) m_offlineReason = reason;
+    emit onlineChanged();
+}
+
+// 키를 시뮬레이터 keys.json 에서 자동으로 읽은 경우(main.cpp 가 agvKeyFile 로 알려 줌)
+// 401 이 오면 파일을 다시 읽는다: 시뮬레이터를 LCD보다 늦게 켰거나 다시 켜서 키가 바뀌었을 때 알아서 붙음
+bool Store::reloadKey()
+{
+    const QString path = qApp->property("agvKeyFile").toString();
+    if (path.isEmpty()) return false;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QString k = QJsonDocument::fromJson(f.readAll()).object().value("operator").toString();
+    if (k.isEmpty() || k == m_key) return false;
+    qInfo("운영자 키가 바뀌어서 다시 읽음: %s", qPrintable(path));
+    setKey(k);
+    return true;
+}
 
 // ---------- 정리된 값 ----------
 QVariant Store::st() const { return m_st.isEmpty() ? null() : QVariant(m_st); }
@@ -290,10 +312,16 @@ void Store::poll()
         r->deleteLater();
         m_polling = false;
         const int code = r->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (code != 200) { setOnline(false); return; }
+        if (code == 401 || code == 403) {
+            if (reloadKey()) { QTimer::singleShot(0, this, &Store::poll); return; }
+            setOnline(false, QStringLiteral("운영자 키가 맞지 않음"));
+            return;
+        }
+        if (code == 0) { setOnline(false, QStringLiteral("서버 응답 없음")); return; }   // 안 켜짐·주소 틀림·시간 초과
+        if (code != 200) { setOnline(false, QString("서버 오류 %1").arg(code)); return; }
         QJsonParseError err;
         const QJsonDocument doc = QJsonDocument::fromJson(r->readAll(), &err);
-        if (err.error != QJsonParseError::NoError || !doc.isObject()) { setOnline(false); return; }
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) { setOnline(false, QStringLiteral("서버 응답 오류")); return; }
         setState(doc.object().toVariantMap());
     });
 }
