@@ -35,7 +35,6 @@ Window {
     Connections {
         target: store
         function onCompleted() { win.showDone = true }
-        function onNotice(text, error) { toast.show(text, error) }
         function onOpenChanged() { if (store.open) { win.showDone = false; win.idle = false } }
     }
 
@@ -221,19 +220,6 @@ Window {
             cells: store.lastResult && store.job ? win.jobCells() : [{mode: "solid", color: "red"}, {mode: "solid", color: "blue"}, {mode: "solid", color: "red"}, {mode: "none"}, {mode: "solid", color: "green"}, {mode: "none"}, {mode: "none"}, {mode: "solid", color: "green"}, {mode: "none"}]
             opacity: win.idle ? 1 : 0; visible: opacity > 0
             Behavior on opacity { NumberAnimation { duration: 500 } }
-        }
-
-        Rectangle {
-            id: toast
-            z: 40
-            property bool error: false
-            function show(t, e) { label.text = t; error = e; opacity = 1; hide.restart() }
-            anchors.horizontalCenter: parent.horizontalCenter; y: 6      // 위쪽 (아래 버튼을 가리지 않게)
-            width: label.implicitWidth + 40; height: 32; radius: 16
-            color: error ? Theme.bad : Theme.ink; opacity: 0; visible: opacity > 0
-            Behavior on opacity { NumberAnimation { duration: 200 } }
-            Text { id: label; anchors.centerIn: parent; color: "#FFFFFF"; font.pixelSize: 14 }
-            Timer { id: hide; interval: 3000; onTriggered: toast.opacity = 0 }
         }
 
         // 아무 터치나: 대기 화면 해제 + 대기 타이머 초기화 (아래 화면으로는 그대로 전달)

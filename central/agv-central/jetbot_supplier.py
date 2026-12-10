@@ -105,12 +105,25 @@ class SupplierBridge:
             self.central.call('/supplier/stock',dict(session=self.state['session'],seq=self.state['seq'],counts=counts,
                               needs_check=stock_check,events_drained=True),'PUT')
         if not local.get('busy') and not local.get('dispatch_events'):
+            empty=bool(local.get('initialized') and not local.get('carrying') and not local.get('needs_robot_review'))
             for deleted in [j for j in snap['jobs'] if j.get('deleted')==1]:
                 self.jet.call('/dispatch-delete',dict(job_id=deleted['id']))
                 if cycle and cycle['job_id']==deleted['id']:
                     self.state['cycle']=None;self.save();cycle=None;own=False
                 self.central.call('/supplier/delete-ack',dict(job_id=deleted['id'],session=self.state['session'],
-                    empty_confirmed=bool(local.get('initialized') and not local.get('carrying') and not local.get('needs_robot_review'))))
+                    empty_confirmed=empty))
+                if not empty:
+                    # 12/10: ended while holding a block. Remember it and confirm again once the JetBot is
+                    # empty ('물건 내려놓음 · 운반 상태 정리'), so the old carry record stops blocking new jobs.
+                    self.state.setdefault('carry_left',[]);self.state['carry_left'].append(deleted['id']);self.save()
+            if empty and self.state.get('carry_left'):
+                for job_id in list(self.state['carry_left']):
+                    try:
+                        self.central.call('/supplier/delete-ack',dict(job_id=job_id,session=self.state['session'],empty_confirmed=True))
+                    except APIError as exc:
+                        print('운반 기록 정리 실패: '+str(exc),flush=True)
+                    self.state['carry_left'].remove(job_id)
+                self.save()
             local_mission=local.get('mission') or {}
             if cycle and any(j['id']==cycle['job_id'] and j['status']=='ended' for j in snap['jobs']) and not local.get('carrying'):
                 self.jet.call('/dispatch-delete',dict(job_id=cycle['job_id']))

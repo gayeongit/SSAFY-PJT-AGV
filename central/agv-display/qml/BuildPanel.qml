@@ -23,10 +23,10 @@ Item {
             var c = Theme.colors[i]
             if (need[c] > s.stock[c]) return Theme.name(c) + " 재고가 " + (need[c] - s.stock[c]) + "개 부족해요"
         }
-        if (!s.stockTrusted) return "공급 재고 확인이 필요해요"
+        if (!s.stockTrusted) return "공급 재고 확인 필요 · 젯봇 칸별 재고에서 '확인 완료'"
         if (!s.supplier.online || !s.supplier.ready) return "공급 AGV 준비가 안 됐어요"
         if (!s.collector.online || !s.collector.ready) return "쌓기 AGV 준비가 안 됐어요"
-        if (s.blockers.length) return s.blockers[0].text
+        if (s.blockers.length) return s.blockers[0].text + (s.blockers[0].fix ? " · " + s.blockers[0].fix : "")
         return ""
     }
 
@@ -74,7 +74,7 @@ Item {
 
     Text {
         x: 20; y: 318; width: 242; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight
-        text: bp.why; color: Theme.warn; font.pixelSize: 13
+        text: bp.store.alert || bp.why; color: bp.store.alert ? Theme.alert : Theme.warn; font.pixelSize: 13
     }
     HoldButton {
         x: 20; y: 340; width: 242; height: 56; radius: 28

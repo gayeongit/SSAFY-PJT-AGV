@@ -19,3 +19,4 @@ RetryMark 1.0 RetryMark.qml
 AlertMark 1.0 AlertMark.qml
 NextPanel 1.0 NextPanel.qml
 TrackDetail 1.0 TrackDetail.qml
+AlarmRipple 1.0 AlarmRipple.qml

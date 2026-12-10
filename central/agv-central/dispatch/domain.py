@@ -360,6 +360,8 @@ class Store:
         carry = db.execute("SELECT job_id FROM units WHERE job_id<>? AND state IN ('supplier_carry','collector_carry')", (jid or '',)).fetchone()
         if carry:
             add('carrying', '이전 작업('+carry['job_id'][:8]+') 운반 중 기록이 남아 있음',
+                '젯봇 화면에서 물건을 내려놓고 \'물건 내려놓음 · 운반 상태 정리\' → 빈손 확인 뒤 자동 정리'
+                if self._job(db, carry['job_id'])['status'] == 'ended' else
                 '이전 작업을 종료하면 공급 AGV가 빈손인지 확인 뒤 자동 정리')
         return out
         stock = self._stock(db)
