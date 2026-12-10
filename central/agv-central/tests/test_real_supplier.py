@@ -154,6 +154,24 @@ def test_delete_retains_confirmed_carrying(tmp_path):
     assert jet.s['carrying'] is not None
 
 
+def test_ended_while_carrying_is_cleaned_after_load_resolved(tmp_path):
+    # 12/10 (12/09 시뮬레이터): 블록을 든 채 작업 종료 -> 그때는 운반 기록이 남지만,
+    # 젯봇에서 '물건 내려놓음 · 운반 상태 정리' 하면 다시 확인해서 정리 -> 다음 작업이 안 막힘
+    now,s,collector,jet,bridge=setup(tmp_path);bridge.tick()
+    jet.confirmed('pick');bridge.tick()
+    j=s.snapshot()['jobs'][0];s.operator(j['id'],'end',dict(version=j['version']))
+    bridge.tick();bridge.tick()
+    snap=s.snapshot()
+    assert snap['jobs'][0]['deleted']==2 and snap['jobs'][0]['units'][0]['state']=='supplier_carry'
+    assert any(b['code']=='carrying' and '운반 상태 정리' in b['fix'] for b in snap['start_blockers'])
+    jet.s.update(carrying=None)          # 운반 상태 정리
+    bridge.tick()
+    snap=s.snapshot()
+    assert snap['jobs'][0]['units'][0]['state']=='cancelled'
+    assert not any(b['code']=='carrying' for b in snap['start_blockers'])
+    assert not bridge.state.get('carry_left')
+
+
 def test_deleted_old_reviewed_grant_and_resolved_load_do_not_block_new_job(tmp_path):
     now,s,collector,jet,bridge=setup(tmp_path)
     jet.s['dispatch_capabilities']['drop_gate']=False   # older JetBot: grant held from the cycle start
