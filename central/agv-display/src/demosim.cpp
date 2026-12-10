@@ -230,7 +230,8 @@ void DemoSim::supplierTick()
             const auto &inv = m_inv[m_station];
             for (Unit *u : unitsIn("demand"))
                 if (u->layer == layer && inv.value(u->color) > 0) { hit = u; break; }
-            if (hit && hit->color == "green" && !m_failedOnce && m_pickFailedOnce) { m_failedOnce = true; m_failing = true; return; }
+            // 한 번은 한 바퀴 실패 -> 멈춤 화면 보기 (보라 칸에서 초록을 못 찾은 것으로)
+            if (hit && m_station == "purple" && !m_failedOnce && m_pickFailedOnce) { m_failedOnce = true; m_failing = true; return; }
             if (hit && !m_pickFailedOnce) {    // 첫 집기는 실패
                 m_pickFailedOnce = true;
                 m_pickFailing = true;

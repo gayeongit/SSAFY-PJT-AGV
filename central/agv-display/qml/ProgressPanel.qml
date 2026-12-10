@@ -22,11 +22,12 @@ Item {
         color: Theme.sub; font.pixelSize: 14; font.features: {"tnum": 1}
     }
 
-    Text { x: 20; y: 300; text: "쌓기 AGV"; color: Theme.muted; font.pixelSize: 12 }
+    Text { x: 20; y: 300; text: pp.store.alert ? "정지 안 됨" : "쌓기 AGV"; color: pp.store.alert ? Theme.alert : Theme.muted; font.pixelSize: 12 }
     Text {
-        x: 20; y: 318; color: Theme.ink; font.pixelSize: 16
+        x: 20; y: 318; width: 242; elide: Text.ElideRight; color: pp.store.alert ? Theme.alert : Theme.ink; font.pixelSize: pp.store.alert ? 13 : 16
         text: {
             var s = pp.store
+            if (s.alert) return s.alert
             if (s.collectorCarry) return Theme.name(s.collectorCarry) + " 쌓는 중"
             if (s.collectorState === "collect") return "인계 칸에서 " + Theme.name(s.handoffColor) + " 가져가는 중"
             if (s.handoffColor) return Theme.name(s.handoffColor) + " 가지러 가는 중"

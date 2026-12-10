@@ -365,6 +365,21 @@ void Store::saveSegments()
 }
 
 // ---------- 동작 ----------
+void Store::showAlert(const QString &text)
+{
+    // 서버 문구가 여러 줄(젯봇 멈춤 사유 등)이면 첫 줄만
+    QString t = text.section('\n', 0, 0).trimmed();
+    if (!m_alertTimer) {
+        m_alertTimer = new QTimer(this);
+        m_alertTimer->setSingleShot(true);
+        connect(m_alertTimer, &QTimer::timeout, this, [this] { m_alert.clear(); emit alertChanged(); });
+    }
+    m_alert = t;
+    emit alertChanged();
+    emit notice(t, true);
+    m_alertTimer->start(6000);
+}
+
 void Store::setDemoDrop(const QString &color)
 {
     if (m_demo) { m_demo->setDrop(color); setState(m_demo->state()); }
@@ -374,7 +389,7 @@ void Store::startJob(const QVariantList &layout)
 {
     if (m_demo) {
         const QString err = m_demo->start(layout);
-        if (!err.isEmpty()) emit notice(err, true);
+        if (!err.isEmpty()) showAlert(err);
         setState(m_demo->state());
         return;
     }
@@ -434,6 +449,6 @@ void Store::post(const QString &path, const QVariantMap &body, const QList<QPair
         QString msg = QString("요청 실패 (%1)").arg(code);
         const QJsonDocument doc = QJsonDocument::fromJson(r->readAll());
         if (doc.isObject() && doc.object().contains("message")) msg = doc.object().value("message").toString();
-        emit notice(msg, true);
+        showAlert(msg);
     });
 }

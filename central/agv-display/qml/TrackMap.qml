@@ -70,13 +70,6 @@ Item {
 
     readonly property bool supAlarm: store.pauseWho === "supplier"
     readonly property bool colAlarm: store.pauseWho === "collector"
-    // 공급 AGV가 못 찾은 칸: 젯봇 사유("한 바퀴 동안 초록 수거 실패")에 든 색
-    readonly property string missed: {
-        if (!supAlarm) return ""
-        var r = store.supplier.reason || ""
-        for (var i = 0; i < stations.length; i++) if (r.indexOf(Theme.name(stations[i].n)) >= 0) return stations[i].n
-        return ""
-    }
 
     // ---------- 공급 AGV 움직임 ----------
     // 서버는 칸에 "도착"했을 때만 현재 칸을 알려 준다(station_since). 그래서
@@ -143,13 +136,6 @@ Item {
             readonly property bool isDrop: modelData.n === m.drop
             x: c.x - m.cell / 2; y: c.y - m.cell / 2; width: m.cell; height: m.cell
             Rectangle { anchors.fill: parent; radius: 5; color: Theme.station[modelData.n] }
-            Rectangle {   // 공급 AGV가 못 찾은 칸
-                anchors.centerIn: parent; width: 36; height: 36; radius: 18; color: "transparent"
-                border.color: Theme.bad; border.width: 2.5
-                visible: m.missed === modelData.n
-                SequentialAnimation on opacity { running: m.missed !== ""; loops: Animation.Infinite
-                    NumberAnimation { to: 0.2; duration: 700 } NumberAnimation { to: 1; duration: 700 } }
-            }
             // 이름: 바깥쪽. 놓는 칸은 바깥쪽에 인계 칸이 있으니 진행 방향 반대쪽 옆에
             Text {
                 id: lab
@@ -197,8 +183,8 @@ Item {
         x: spot.x - 14; y: spot.y - 14
         Behavior on x { NumberAnimation { duration: 1200; easing.type: Easing.InOutCubic } }
         Behavior on y { NumberAnimation { duration: 1200; easing.type: Easing.InOutCubic } }
-        Rectangle { anchors.centerIn: parent; width: 40; height: 40; radius: 20; color: "transparent"; border.color: Theme.bad; border.width: 2; visible: m.colAlarm }
-        Rectangle { anchors.fill: parent; radius: 8; color: Theme.sub }
+        AlarmRipple { anchors.centerIn: parent; size: 28; round: 8; running: m.colAlarm }   // 12/10: 멈춤 원인이면 퍼지는 원
+        Rectangle { anchors.fill: parent; radius: 8; color: Theme.ink }   // 12/10: 공급 AGV와 같은 색 (모양은 네모 그대로)
         Rectangle { anchors.centerIn: parent; width: 10; height: 10; radius: 5; color: Theme.robotColor(m.store, m.store.collector, "collector") }   // 12/09: 연결 상태 색
         Rectangle {
             x: 18; y: -8; width: 14; height: 14; radius: 3; border.color: "#FFFFFF"; border.width: 1.5
@@ -214,12 +200,7 @@ Item {
     }
     Item {
         x: pi.x - 15; y: pi.y - 15; width: 30; height: 30
-        Rectangle {
-            anchors.centerIn: parent; width: 40; height: 40; radius: 20; color: "transparent"
-            border.color: Theme.bad; border.width: 2; visible: m.supAlarm
-            SequentialAnimation on opacity { running: m.supAlarm; loops: Animation.Infinite
-                NumberAnimation { to: 0.2; duration: 600 } NumberAnimation { to: 1; duration: 600 } }
-        }
+        AlarmRipple { anchors.centerIn: parent; size: 30; round: 15; running: m.supAlarm }   // 12/10: 멈춤 원인이면 퍼지는 원
         Rectangle { anchors.fill: parent; radius: 15; color: Theme.ink }
         Rectangle { anchors.centerIn: parent; width: 10; height: 10; radius: 5; color: Theme.robotColor(m.store, m.store.supplier, "supplier") }   // 12/09: 연결 상태 색
         Rectangle {

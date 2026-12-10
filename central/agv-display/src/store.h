@@ -56,6 +56,8 @@ class Store : public QObject, public QQmlParserStatus
     Q_PROPERTY(QVariantMap stations READ stations NOTIFY stChanged)
     Q_PROPERTY(QString destination READ destination NOTIFY stChanged)
     Q_PROPERTY(QVariantList nextQueue READ nextQueue NOTIFY stChanged)
+    // 12/10: 버튼을 서버가 거절한 이유 한 줄 (맨 위 알림 대신 누른 버튼 바로 위에 표시, 6초 뒤 지움)
+    Q_PROPERTY(QString alert READ alert NOTIFY alertChanged)
 
 public:
     explicit Store(QObject *parent = nullptr);
@@ -103,6 +105,7 @@ public:
     QVariantMap stations() const { return supplier().value("stations").toMap(); }
     QString destination() const { return m_st.value("destination").toString(); }
     QVariantList nextQueue() const;
+    QString alert() const { return m_alert; }
 
     Q_INVOKABLE QVariantMap robot(const QString &id) const;
     Q_INVOKABLE int count(const QString &state) const;
@@ -128,6 +131,7 @@ signals:
     void lastResultChanged();
     void completed();
     void notice(const QString &text, bool error);
+    void alertChanged();
 
 private:
     void post(const QString &path, const QVariantMap &body, const QList<QPair<QByteArray, QByteArray>> &headers);
@@ -161,6 +165,9 @@ private:
 
     // 집기 실패 표시: 집는 중이던 색을 기억했다가, 못 들고 다시 찾으러 가면 그 색을 '다시 시도'로 표시
     QString m_prevPhase, m_pickTarget, m_failColor;
+    QString m_alert;
+    QTimer *m_alertTimer = nullptr;
+    void showAlert(const QString &text);
 
     bool m_complete = false;
     bool m_polling = false;
