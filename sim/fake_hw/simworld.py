@@ -430,6 +430,17 @@ class World:
                 self.servos[4].block = None
             self.events.append((time.time(), '{} 블록 치움'.format(c['color'])))
 
+    def take_carried(self):
+        # 12/10: 사람이 집게에 든 블록을 손으로 빼서 치움 (젯봇 화면 '물건 내려놓음 · 운반 상태 정리' 전에)
+        with self.lock:
+            c = self.carried
+            if c is None:
+                raise ValueError('집게에 든 블록이 없습니다')
+            self.cubes.remove(c)
+            self.carried = None
+            self.servos[4].block = None
+            self.events.append((time.time(), '사람이 집게에서 {} 블록 빼냄'.format(c['color'])))
+
     def status(self):
         with self.lock:
             g = self.servos[4]

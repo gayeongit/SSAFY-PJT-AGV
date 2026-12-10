@@ -60,6 +60,10 @@
         <select id="mvpose"><option value="start">칸 앞 선 위 (출발 자세)</option><option value="arrival">칸에 선 자세 (도착 자세)</option></select>
         <button onclick="post('/api/place-robot',{station:val('mvstation'),direction:val('mvdir'),pose:val('mvpose')})">로봇 옮기기</button>
       </div>
+      <div class="row" style="margin-top:6px">
+        <button onclick="post('/api/take-carried',{})">집게에 든 블록 빼기</button>
+        <small>사람이 손으로 빼는 것과 같습니다. 그다음 젯봇 화면에서 [물건 내려놓음 · 운반 상태 정리]</small>
+      </div>
       <small>주행 선을 놓쳤을 때 사람이 로봇을 들어서 다시 놓는 것과 같습니다. 든 블록은 그대로 들고 있습니다.
         블록을 든 채 멈췄으면 <b>마지막으로 지난 칸 · 칸 앞 선 위</b>로 옮긴 뒤 젯봇 화면에서 [운반 재개]를 누르세요.
         블록이 없으면 젯봇 화면의 [출발 위치 적용]으로 옮겨도 됩니다.</small>

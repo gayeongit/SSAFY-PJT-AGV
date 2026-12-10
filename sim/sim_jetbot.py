@@ -91,6 +91,8 @@ def make_handler(world):
                     world.place_cubes(mode=body['mode'])
                 elif path == '/api/clear-drop':
                     world.clear_drop_zone()
+                elif path == '/api/take-carried':
+                    world.take_carried()
                 elif path == '/api/remove-cube':
                     world.remove_cube(int(body['index']))
                 elif path == '/api/fail-grip':
