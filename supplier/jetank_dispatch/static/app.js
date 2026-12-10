@@ -138,9 +138,12 @@ function render() {
   // 11/18: resume a stopped/failed mission with its progress
   const resumable=!!(m&&!m.ended_by_operator&&m.delivered<m.quantity&&["stopped","error","idle"].includes(state.phase));
   $("resume").hidden=!resumable;
-  $("resume").disabled=busy||!!state.carrying||state.needs_robot_review;
-  $("resume-note").hidden=!(resumable&&state.carrying);
-  $("resume-note").textContent=state.carrying?"들고 있는 물건이 있습니다. 놓기 재시도 또는 운반 상태 정리 후 이어서 시작할 수 있습니다.":"";
+  // 12/10: 중앙 연동 작업은 재고 '확인 필요' 칸이 남아 있으면 이어서 시작 불가 (중앙도 재개를 막기 때문)
+  const unchecked=m&&m.external?Object.entries(state.stations||{}).filter(([n,r])=>r.role==="pickup"&&n!==m.destination&&r.needs_check&&Object.values(r.inventory).some(v=>v>0)).map(([n])=>names[n]||n):[];
+  $("resume").disabled=busy||!!state.carrying||state.needs_robot_review||unchecked.length>0;
+  $("resume-note").hidden=!(resumable&&(state.carrying||unchecked.length));
+  $("resume-note").textContent=state.carrying?"들고 있는 물건이 있습니다. 놓기 재시도 또는 운반 상태 정리 후 이어서 시작할 수 있습니다."
+    :unchecked.length?"재고 확인이 남은 칸: "+unchecked.join(", ")+" · 아래 칸별 재고에서 블록을 확인하고 ‘확인 완료’를 누르세요.":"";
   const prep=state.preparation||{};
   const borderSides=prep.border_sides||{};
   for(const [side,label] of [["left","좌측"],["right","우측"]]){
@@ -201,7 +204,12 @@ function renderStations(){
       input.addEventListener("input",()=>editing=true);label.append(input);inventory.append(label);
     }
     el.append(name,role,inventory);
-    if(row.needs_check)el.append(text("div",row.note,"station-warning"));
+    if(row.needs_check){
+      // 12/10: 그 칸의 블록·재고를 확인했으면 '확인 완료' (재고 숫자는 그대로, 확인 필요 표시만 지움)
+      const warn=text("div",row.note,"station-warning"), ok=text("button","확인 완료","subtle");
+      ok.type="button";ok.disabled=!!state.busy;ok.onclick=()=>command("/api/station-check",{station:color});
+      warn.append(" ",ok);el.append(warn);
+    }
     $("stations").append(el);
   }
 }

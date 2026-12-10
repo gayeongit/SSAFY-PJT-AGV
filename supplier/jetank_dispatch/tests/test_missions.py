@@ -106,6 +106,27 @@ class Missions(unittest.TestCase):
         self.assertEqual(s["stations"]["purple"]["inventory"]["blue"],0)
         self.assertTrue(any("이어서 시작" in e["message"] for e in s["events"]))
 
+    def test_central_resume_waits_for_stock_check(self):
+        # 12/10: 중앙 연동 작업은 '확인 필요' 칸이 남으면 이어서 시작 불가 (중앙도 재개를 막음) -> 확인 완료 후 가능
+        self.stations["purple"]["inventory"]["blue"] = 1
+        self.controller.configure(self.stations)
+        self.robot.missing.add("purple")
+        self.request["quantity"] = 3
+        s = self.complete()
+        self.assertEqual(s["phase"],"error")
+        self.assertTrue(s["stations"]["purple"]["needs_check"])
+        self.store.change(lambda st: st["mission"].update(external=dict(cycle_id="c"*8,job_id="j"*8,units=[])))
+        self.robot.missing.clear()
+        with self.assertRaises(ValueError) as e:
+            self.controller.resume()
+        self.assertIn("보라 칸", str(e.exception))
+        self.controller.clear_check("purple")
+        s = self.store.snapshot()
+        self.assertFalse(s["stations"]["purple"]["needs_check"])
+        self.assertEqual(s["stations"]["purple"]["inventory"]["blue"],1)   # 재고 숫자는 그대로
+        self.controller.resume()   # 이제는 막히지 않음 (중앙 연동 작업이라 이후 진행은 중앙 허가를 기다림)
+        self.assertTrue(any("이어서 시작" in e["message"] for e in self.store.snapshot()["events"]))
+
     def test_resume_refused_while_carrying_or_completed(self):
         s = self.complete()
         self.assertEqual(s["phase"],"completed")

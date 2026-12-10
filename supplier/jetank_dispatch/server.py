@@ -288,6 +288,8 @@ class Handler(BaseHTTPRequestHandler):
                 app.controller.configure(body["stations"])
             elif path == "/api/start-station":
                 app.controller.set_start_station(body["station"])
+            elif path == "/api/station-check":
+                app.controller.clear_check(body.get("station"))
             elif path == "/api/register-border":
                 if app.mode!="hardware":
                     raise ValueError("실물 모드에서 테두리 자동 등록을 실행하세요")

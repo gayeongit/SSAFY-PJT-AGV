@@ -60,6 +60,37 @@ class MissionController:
             clean = validate_stations(stations)
             self.store.change(lambda s: s.update(stations=clean))
 
+    def clear_check(self, station):
+        # 12/10: 현장에서 그 칸의 블록·재고를 확인했다는 표시. 재고 숫자는 그대로 두고 '확인 필요'만 지운다.
+        # 들고 있는 물건이 있어도 할 수 있다(초기 설정 저장은 운반 중에 막혀 있음).
+        with self.lock:
+            if self.worker and self.worker.is_alive():
+                raise ValueError("진행 중에는 확인 완료를 누를 수 없습니다. 정지 후 확인하세요")
+            if station not in COLORS:
+                raise ValueError("칸 이름 오류")
+            def update(s):
+                if not s["stations"][station]["needs_check"]:
+                    return
+                s["stations"][station].update(needs_check=False, note="")
+                Store.event(s, "{} 재고 확인 완료".format(station))
+            self.store.change(update)
+
+    def _unchecked_sources(self, state, mission):
+        # 12/10: 중앙과 같은 기준(수거 칸 중 재고가 있는데 '확인 필요'인 칸). 중앙 연동 작업에서만 이어서 시작을 막는다.
+        if not mission.get("external"):
+            return []
+        return [name for name, row in state["stations"].items()
+                if row["role"] == "pickup" and name != mission["destination"] and row.get("needs_check")
+                and any(row["inventory"].values())]
+
+    def _require_checked(self, state, mission):
+        names = dict(red="빨강", blue="파랑", green="초록", purple="보라", orange="주황", yellow="노랑")
+        left = self._unchecked_sources(state, mission)
+        if left:
+            raise ValueError("재고 확인이 남은 칸이 있어 이어서 시작할 수 없습니다: {}. "
+                             "칸의 블록·재고를 확인하고 '확인 완료'를 누른 뒤 다시 시작하세요"
+                             .format(", ".join(names.get(n, n) + " 칸" for n in left)))
+
     def register_border(self,save_marker):
         with self.lock:
             self._idle()
@@ -442,6 +473,7 @@ class MissionController:
                 raise ValueError("현재 작업에서 잡힘이 확인된 운반 물건이 없습니다")
             if state["stations"][mission["destination"]]["role"]!="dropoff":
                 raise ValueError("목적지 설정을 확인하세요")
+            self._require_checked(state, mission)
             self.cancel.clear()
             self._status("recovering_transport")
             self._note("주행선·잡힘 확인 후 기존 목적지 운반 재개 요청")
@@ -592,6 +624,7 @@ class MissionController:
                     short.append("{}: 남은 요청 {}개, 등록 재고 {}개".format(korean.get(color,color),need,stock))
             if short:
                 raise ValueError("등록 재고가 부족해 이어서 시작할 수 없습니다. 칸별 재고를 확인하세요 · "+" / ".join(short))
+            self._require_checked(state, mission)
             self.robot.preflight(self.settings,mission["destination"],mission["direction"])
             resumed=copy.deepcopy(mission)
             def update(s):
@@ -656,7 +689,7 @@ class MissionController:
         return ("현재 단계의 물건을 한 바퀴 동안 수거하지 못해 작업을 정지했습니다.\n"
                 "{}\n남은 요청: {}순위 · {}\n"
                 "다음 순위로 넘어가지 않으며, 완료 수량과 재고는 유지됩니다.\n"
-                "수거 칸의 재고와 블록 위치를 확인한 뒤 ‘멈춘 작업 이어서 시작’을 눌러주세요.").format(position,stage+1,remaining)
+                "수거 칸의 재고와 블록 위치를 확인하고, 확인 필요 칸은 ‘확인 완료’를 누른 뒤 ‘멈춘 작업 이어서 시작’을 눌러주세요.").format(position,stage+1,remaining)
 
     def _run(self, mission, verify_preparation=False, resume_load=False):
         try:
