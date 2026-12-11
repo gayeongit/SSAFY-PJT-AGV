@@ -131,3 +131,45 @@ def summary(store, since=None, until=None):
         picks={k: p[k] for k in ('attempts', 'picked', 'rate', 'by_reason', 'avg_duration_s')},
         pauses={k: s[k] for k in ('count', 'by_code', 'avg_resume_s', 'open')},
         links={k: l[k] for k in ('count', 'total_s')})
+
+
+def photos(store, since=None, until=None, job_id=None, limit=30):
+    """Failure photos grouped by the failure they belong to (newest first)."""
+    lo, hi = _period(since, until)
+    sql, args = 'SELECT * FROM photos WHERE ts>=? AND ts<?', [lo, hi]
+    if job_id:
+        sql += ' AND job_id=?'
+        args.append(job_id)
+    with store.tx() as db:
+        rows = [dict(r) for r in db.execute(sql + ' ORDER BY ts DESC, event_id, name', args)]
+        groups = {}
+        for r in rows:
+            g = groups.get(r['event_id'])
+            if g is None:
+                if len(groups) >= limit:
+                    continue
+                g = groups[r['event_id']] = dict(event_id=r['event_id'], kind=r['kind'], job_id=r['job_id'],
+                                                 robot=r['robot'], ts=r['ts'], photos=[])
+                pick = db.execute('SELECT station,result,reason_code,detail,ts FROM pick_attempts WHERE event_id=?',
+                                  (r['event_id'],)).fetchone()
+                if pick:
+                    g.update(station=pick['station'], result=pick['result'], reason_code=pick['reason_code'],
+                             detail=pick['detail'], ts=pick['ts'])
+                else:
+                    event = db.execute('SELECT fingerprint FROM events WHERE event_id=?', (r['event_id'],)).fetchone()
+                    body = json.loads(event['fingerprint']) if event else {}
+                    g.update(station=(body.get('data') or {}).get('station'), result=r['kind'], reason_code=r['kind'],
+                             detail='', ts=body.get('ts') or r['ts'])
+            g['photos'].append(dict(id=r['id'], name=r['name'], size=r['size']))
+    for g in groups.values():
+        g['photos'].sort(key=lambda p: p['name'])
+    return dict(failures=list(groups.values()))
+
+
+def photo_file(store, photo_id):
+    with store.tx() as db:
+        row = db.execute('SELECT file,name FROM photos WHERE id=?', (photo_id,)).fetchone()
+    require(row is not None, '사진이 없습니다.', 'not_found', status=404)
+    path = store.photo_dir()/row['file']
+    require(path.is_file(), '사진 파일이 없습니다.', 'not_found', status=404)
+    return path, 'image/png' if row['name'].endswith('.png') else 'image/jpeg'

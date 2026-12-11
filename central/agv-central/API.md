@@ -43,6 +43,7 @@
 | POST /api/v1/robots/me/zone/exit | `{token,exit_confirmed:true}`; 완전 퇴장 보고 |
 | POST /api/v1/robots/me/events | 아래 결과 이벤트; 영속 저장 후 ACK |
 | POST /api/v1/robots/me/records | 12/11 운영 기록 (아래); 작업·재고·구역은 바꾸지 않음 |
+| POST /api/v1/robots/me/photos | 12/11 실패 사진 1장 (아래) |
 
 이벤트 공통: `{event_id,session,kind,job_id,slot,attempt}`.
 `pick`(공급 잡힘), `drop`(공급 인계 놓기), `collect`(적재 측 잡힘), `stack`(안정적 적재). 12/02: 낙하·무너짐 복구는 지원하지 않아 `loss`·`restock` 보고는 받지 않는다 (403).
@@ -68,6 +69,10 @@ slot+attempt가 과거인 결과는 거절한다.
 
 집기 `reason_code`: `picked`, `not_found`, `aim_*`, `no_distance`, `out_of_reach`, `empty`, `no_stop` (젯봇 pick_log.csv 결과 그대로. 시뮬레이터는 `missed`/`not_found`까지만).
 
+실패 사진 `POST /robots/me/photos?event_id=&name=&sha256=`: 본문은 JPEG/PNG 그대로(최대 1MB). 이미 받은 `pick_attempt`·`lap_fail` 기록에만 붙는다.
+기록이 아직 없으면 409 `record_missing`(연결 프로그램이 다음에 다시 보냄), 체크섬·형식·이름이 틀리면 422. 같은 event_id+name+체크섬은 1회만 저장.
+파일은 `data/photos/<날짜>/<event_id>_<name>`, 목록은 `photos` 테이블. 젯봇은 집기 실패 때 탐색 진단 사진(칸 방향별 후보 표시)과 마지막 조준 사진, 한 바퀴 실패 때 멈춘 칸의 카메라 사진을 보낸다(1건당 최대 4장, 가로 640 이하 JPEG).
+
 중앙이 스스로 남기는 기록:
 
 | 테이블 | 언제 |
@@ -90,6 +95,8 @@ slot+attempt가 과거인 결과는 거절한다.
 | /api/v1/records/pauses | 멈춤 목록(멈춰 있던 시간) + 이유별 건수, 재개까지 평균 |
 | /api/v1/records/links | 연결 끊김 목록과 합계 시간 |
 | /api/v1/records/runs | 실행 목록(끝난 이유, 주행 폴더, 집기 수) |
+| /api/v1/records/photos | 실패 사진 목록: 실패 1건(집기 실패·한 바퀴 실패)마다 시각·칸·이유·사진 ID. `job_id` 로 거르기, `limit` 은 실패 건수(기본 30) |
+| /api/v1/records/photos/{id} | 사진 파일 |
 
 집기 성공률은 정지로 중단된 시도(`interrupted`)를 빼고 계산한다. 진행 중인 작업은 완료율에 넣지 않는다.
 

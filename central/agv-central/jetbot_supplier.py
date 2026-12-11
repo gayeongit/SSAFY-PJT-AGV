@@ -4,6 +4,7 @@ Uses the existing JetBot vision, grasp and road controller; no simulated success
 Local commits create durable events before any arm/road recovery can fail.
 """
 import argparse
+import hashlib
 import json
 import time
 import uuid
@@ -47,6 +48,30 @@ class SupplierBridge:
                 print('기록 전송 제외: '+str(exc),flush=True)         # malformed record: drop it, never retry forever
             done.append(rec['event_id'])
         if done:self.jet.call('/record-ack',dict(event_ids=done))
+
+    def forward_photos(self,local):
+        # 12/11: failure photos, after their records. A few per tick so the dispatch loop stays quick.
+        done=[]
+        for p in (local.get('photo_events') or [])[:3]:
+            try:
+                data=self.jet.fetch('/record-photo?id=%d'%p['id'])
+            except APIError as exc:
+                if exc.status==404:done.append(p['id']);print('사진 없음(젯봇에서 지워짐): '+p['event_id'],flush=True);continue
+                break
+            except OSError:
+                break
+            if hashlib.sha256(data).hexdigest()!=p.get('sha256'):break          # damaged on the way: fetch again next tick
+            try:
+                self.central.upload('/robots/me/photos',data,dict(event_id=p['event_id'],name=p['name'],sha256=p['sha256']),
+                                    'image/png' if p['name'].endswith('.png') else 'image/jpeg')
+            except APIError as exc:
+                if exc.status>=500 or exc.status in (401,403):break                # central not ready: keep it
+                if exc.body.get('error')=='record_missing':continue               # its record is not in yet: next tick
+                print('사진 전송 제외: '+str(exc),flush=True)                       # malformed: drop, never retry forever
+            except OSError:
+                break
+            done.append(p['id'])
+        if done:self.jet.call('/photo-ack',dict(ids=done))
 
     def save(self):
         self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -114,6 +139,7 @@ class SupplierBridge:
                           ready=ready,mode='hardware',reason=' · '.join(reasons) or '실제 JetBot 연결',
                           position=self.position(local)),'PUT')
         self.forward_records(local)
+        self.forward_photos(local)
         # Sync authoritative hardware inventory every tick, but never before its
         # durable physical pick/drop outbox has reached the central ledger.
         if not local.get('dispatch_events'):
@@ -249,6 +275,17 @@ class JetBotClient(Client):
             with urllib.request.urlopen(r,timeout=self.timeout) as res:return json.load(res)
         except urllib.error.HTTPError as exc:
             data=json.load(exc);raise APIError(exc.code,dict(message=data.get('error') or data.get('message') or str(exc.code)))
+
+    def fetch(self,path):
+        # 12/11: raw bytes (failure photo)
+        import urllib.request,urllib.error
+        r=urllib.request.Request(self.url+'/api'+path,headers={'Authorization':'Bearer '+self.key})
+        try:
+            with urllib.request.urlopen(r,timeout=max(self.timeout,15)) as res:return res.read()
+        except urllib.error.HTTPError as exc:
+            try:data=json.load(exc)
+            except ValueError:data={}
+            raise APIError(exc.code,dict(message=data.get('error') or str(exc.code)))
 
 
 def main():

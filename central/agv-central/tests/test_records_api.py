@@ -80,3 +80,28 @@ def test_viewer_key_added_to_old_credentials(tmp_path):
     keys = credentials(tmp_path)
     assert keys['operator'] == 'a' and len(keys['viewer']) > 20
     assert json.loads((tmp_path/'credentials.json').read_text())['viewer'] == keys['viewer']
+
+
+def test_failure_photos_list_and_file(rig, tmp_path):
+    import hashlib
+    now, s, collector, jet, bridge, c = rig
+    job = s.snapshot()['job']
+    s.record('supplier', dict(event_id='pick-fail-xxxx', kind='pick_attempt', run_id='run-00000001', job_id=job['id'], ts=1010.0,
+                              data=dict(station='yellow', wanted=['blue'], result='missed', reason_code='aim_lost', detail='aim_lost')))
+    s.record('supplier', dict(event_id='lap-fail-xxxx', kind='lap_fail', run_id='run-00000001', job_id=job['id'], ts=1020.0,
+                              data=dict(station='orange', wanted=['blue'])))
+    jpg = b'\xff\xd8\xff' + b'a' * 30
+    for event, name in (('pick-fail-xxxx', '2.jpg'), ('pick-fail-xxxx', '1.jpg'), ('lap-fail-xxxx', '1.jpg')):
+        s.store_photo('supplier', event, name, hashlib.sha256(jpg).hexdigest(), jpg)
+    code, body = get(c, 'photos')
+    assert code == 200
+    lap, pick = body['failures']
+    assert (pick['kind'], pick['station'], pick['reason_code'], [p['name'] for p in pick['photos']]) == \
+        ('pick_attempt', 'yellow', 'aim_lost', ['1.jpg', '2.jpg'])
+    assert (lap['kind'], lap['station'], lap['ts'], len(lap['photos'])) == ('lap_fail', 'orange', 1020.0, 1)
+    assert get(c, 'photos', job_id='nope')[1]['failures'] == []
+    r = c.get('/api/v1/records/photos/%d' % pick['photos'][0]['id'], headers={'Authorization': 'Bearer viewer'})
+    assert r.status_code == 200 and r.content == jpg and r.headers['content-type'] == 'image/jpeg'
+    assert c.get('/api/v1/records/photos/999', headers={'Authorization': 'Bearer viewer'}).status_code == 404
+    assert c.get('/api/v1/records/photos/1', headers={'Authorization': 'Bearer supplier'}).status_code == 403
+    assert get(c, 'photos', role='collector')[0] == 403
