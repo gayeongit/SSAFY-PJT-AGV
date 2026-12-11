@@ -24,6 +24,10 @@ class Store:
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+        # 12/11: operation-record outbox for the central dashboard. Kept out of the state JSON so the
+        # state stays small; the bridge reads the oldest ones and acknowledges them.
+        self.db.execute("CREATE TABLE IF NOT EXISTS records (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "event_id TEXT UNIQUE NOT NULL, body TEXT NOT NULL)")
         row = self.db.execute("SELECT body FROM state WHERE id=1").fetchone()
         self.state = json.loads(row[0]) if row else initial_state()
         self.change(lambda s: None)
@@ -42,6 +46,25 @@ class Store:
                 self.db.execute("INSERT OR REPLACE INTO state(id,body) VALUES(1,?)", (body,))
             self.state = candidate
             return copy.deepcopy(candidate)
+
+    RECORD_LIMIT = 2000   # oldest records are dropped past this (central unreachable for a long time)
+
+    def add_record(self, body):
+        with self.lock:
+            with self.db:
+                self.db.execute("INSERT OR IGNORE INTO records(event_id,body) VALUES(?,?)",
+                                (body["event_id"], json.dumps(body, ensure_ascii=False, allow_nan=False)))
+                self.db.execute("DELETE FROM records WHERE seq <= (SELECT MAX(seq) FROM records) - ?", (self.RECORD_LIMIT,))
+
+    def pending_records(self, limit=20):
+        with self.lock:
+            rows = self.db.execute("SELECT body FROM records ORDER BY seq LIMIT ?", (limit,)).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def ack_records(self, event_ids):
+        with self.lock:
+            with self.db:
+                self.db.executemany("DELETE FROM records WHERE event_id=?", [(i,) for i in event_ids])
 
     @staticmethod
     def event(state, text):

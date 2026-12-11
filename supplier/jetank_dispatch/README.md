@@ -54,6 +54,7 @@ data/admin-key.txt 값을 관리자 연결 키에 입력합니다. 키는 Jupyte
 - build_vendor.py가 필요한 함수·클래스 정의만 추출합니다. 노트북 UI, 조이스틱, 자동 시작 셀은 실행하지 않습니다.
 - config/road.json은 Copy5의 주행 설정입니다. config/pick.json은 ver9의 팔·탐색·집기 보정입니다.
 - data/state.sqlite3에 칸별 재고와 작업 상태를 저장합니다. data/logs, data/scans에 사진·서보 기록을 저장합니다.
+- (12/11) 운영 기록: 실행 시작·끝(주행 로그 폴더 이름 포함), 집기 시도마다 결과·실패 이유·걸린 시간, 한 바퀴 실패를 data/state.sqlite3의 records 표에 쌓습니다. 실패 이유는 data/pick_log.csv에 그 시도 동안 추가된 줄에서 읽습니다. `/api/state`의 `record_events`(오래된 순 20개)를 연결 프로그램이 중앙으로 보내고 `/api/record-ack`로 지웁니다. 기록만 하며 작업·재고·운반 상태는 바꾸지 않고, 기록이 실패해도 작업은 계속됩니다. 주행·비전 코드(hardware.py)는 바꾸지 않았습니다.
 - JETANK-3D-MODEL.step은 기구 참고 자료로 확인했습니다. STEP 치수에서 서보 원점·바닥 좌표·카메라 외부 보정값을 임의 산출하지 않았습니다.
 
 실물 통합에서는 ver9의 grasp_target, 접근 경로, 거리 보정, 빈손 판정·추가 닫힘을 사용하고, 집은 자리에서 바로 놓는 시험 동작은 운반/목적지 놓기로 연결했습니다.

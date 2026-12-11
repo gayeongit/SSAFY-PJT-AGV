@@ -85,7 +85,8 @@ class App:
             registered_directions=list(self.border_profiles))
         state["place_slots"]=self.place_slots()
         state["place_align"]=self.place_align()
-        state["dispatch_capabilities"]={"version":1,"single_delivery_candidates":True,"durable_events":True,"drop_gate":True}
+        state["dispatch_capabilities"]={"version":1,"single_delivery_candidates":True,"durable_events":True,"drop_gate":True,"records":True}
+        state["record_events"]=self.store.pending_records(20)   # 12/11: oldest operation records for the bridge
         state["dispatch_capabilities"]["continuation_ready"]=(
             ((state.get("mission") or {}).get("external") or {}).get("cycle_id") in self.controller.dispatch_completed_here)
         if not state.get("dispatch_destination"):
@@ -432,6 +433,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("이벤트 확인 ID 오류")
                 with app.controller.lock:
                     app.store.change(lambda s:s.update(dispatch_events=[e for e in s.get("dispatch_events",[]) if e["event_id"] not in ids]))
+            elif path == "/api/record-ack":
+                ids=body.get("event_ids")
+                if not isinstance(ids,list) or not all(isinstance(i,str) for i in ids) or len(ids)>50:
+                    raise ValueError("기록 확인 ID 오류")
+                app.store.ack_records(ids)
             elif path == "/api/dispatch-heartbeat":
                 app.controller.renew_dispatch(body.get("cycle_id"))
             elif path == "/api/dispatch-drop-permit":
