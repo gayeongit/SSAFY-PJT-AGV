@@ -215,6 +215,7 @@ def main():
 
     keys = ('젯봇 관리 화면  http://127.0.0.1:8890   관리자 키: {}\n'
             '라즈베리파이 운영 화면  http://127.0.0.1:8900   운영자 키: {}\n'
+            '운영 기록 확인  http://127.0.0.1:8900/records   (운영자 키 그대로)\n'
             '월드 화면  http://127.0.0.1:8899   (키 없음)\n').format(jet_key, creds['operator'])
     open(os.path.join(LOGS, '접속키.txt'), 'w', encoding='utf-8').write(keys)
     json.dump({'jetbot': jet_key, 'operator': creds['operator']}, open(os.path.join(LOGS, 'keys.json'), 'w', encoding='utf-8'))
