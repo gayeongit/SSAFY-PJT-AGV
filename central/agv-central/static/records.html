@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>운영 기록 확인</title><link rel="stylesheet" href="/static/style.css">
+<style>
+.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:15px}
+.cards div{background:#f4f6fa;border-radius:10px;padding:14px}
+.cards strong{display:block;font-size:23px;font-weight:500}
+table{margin:8px 0 0;font-size:13px}td,th{padding:7px 4px;white-space:nowrap}td.wrap{white-space:normal}
+.bad{color:#b1283c}.ok{color:#21774c}
+@media(max-width:760px){.cards{grid-template-columns:1fr 1fr}}
+</style></head>
+<body><header><div class="between"><h1>운영 기록 확인</h1><a class="link-button" href="/">← 운영 화면</a></div><p>개발용 · 라즈베리파이 기록 DB를 그대로 보여 줍니다 · 5초마다 새로고침</p>
+<form id="connect-form"><label>연결 키 (운영자 또는 조회용) <input id="key" type="password" autocomplete="off" required></label><button>연결</button>
+<label>기간 <select id="period"><option value="3600">최근 1시간</option><option value="today" selected>오늘</option><option value="all">전체</option></select></label>
+<span id="connection" class="muted">연결 대기</span></form></header>
+<main>
+<section><h2>QA 지표</h2><div class="cards">
+<div>집기 성공률<strong id="m-pick">-</strong><span class="muted" id="m-pick-n"></span></div>
+<div>작업 완료율<strong id="m-done">-</strong><span class="muted" id="m-done-n"></span></div>
+<div>사람 개입 없이 완료<strong id="m-free">-</strong><span class="muted" id="m-free-n"></span></div>
+<div>평균 작업 시간<strong id="m-time">-</strong><span class="muted" id="m-block"></span></div>
+<div>멈춤<strong id="m-pause">-</strong><span class="muted" id="m-pause-n"></span></div>
+<div>재개까지 평균<strong id="m-resume">-</strong></div>
+<div>연결 끊김<strong id="m-link">-</strong><span class="muted" id="m-link-n"></span></div>
+<div>집기 실패 이유<strong id="m-reason" style="font-size:15px">-</strong></div>
+</div></section>
+<section><h2>작업</h2><table><thead><tr><th>시작</th><th>상태</th><th>걸린 시간</th><th>블록</th><th>멈춤</th><th>마지막 사유</th></tr></thead><tbody id="jobs"></tbody></table></section>
+<section><h2>집기 시도</h2><p class="muted" id="by-station"></p><table><thead><tr><th>시각</th><th>칸</th><th>찾던 색</th><th>결과</th><th>이유</th><th>과정</th><th>걸린 시간</th></tr></thead><tbody id="picks"></tbody></table></section>
+<section><h2>멈춤</h2><table><thead><tr><th>멈춘 시각</th><th>원인</th><th>이유</th><th>재개</th><th>멈춰 있던 시간</th><th>내용</th></tr></thead><tbody id="pauses"></tbody></table></section>
+<div class="columns">
+<section><h2>연결 끊김</h2><table><thead><tr><th>로봇</th><th>끊김</th><th>다시 연결</th><th>시간</th></tr></thead><tbody id="links"></tbody></table></section>
+<section><h2>실행 (주행 폴더)</h2><table><thead><tr><th>시작</th><th>끝난 이유</th><th>시간</th><th>집기</th><th>주행 폴더</th></tr></thead><tbody id="runs"></tbody></table></section>
+</div>
+</main><footer>API: /api/v1/records/summary · jobs · picks · pauses · links · runs (since, until = 초 단위 시각)</footer>
+<script>
+const $=id=>document.getElementById(id);
+const COLORS={red:'빨강',blue:'파랑',green:'초록',purple:'보라',orange:'주황',yellow:'노랑'};
+const ROBOTS={supplier:'공급 AGV',collector:'적재 AGV',operator:'운영자'};
+const STATUS={running:'진행 중',paused:'멈춤',completed:'완료',ended:'종료'};
+const PICK={picked:'성공',not_found:'블록 못 찾음',missed:'못 집음',no_distance:'거리 계산 불가',out_of_reach:'팔이 안 닿음',
+  empty:'집었는데 빈손',no_stop:'집게 확인 실패',interrupted:'정지로 중단',error:'오류'};
+const PAUSE={user_stop:'운영자 정지',link_lost:'통신 끊김',server_restart:'서버 재시작',reconnect:'장비 재연결',lap_fail:'한 바퀴 실패',
+  carrying:'블록 든 채 멈춤',stock_shortage:'재고 부족',stock_unknown:'재고 확인 필요',not_ready:'준비 해제',robot_error:'로봇 오류',other:'기타'};
+const RESUMED={operator:'운영자',supplier:'공급 AGV',collector:'적재 AGV',job_completed:'(작업 완료)',job_ended:'(작업 종료)',unknown:'?'};
+let key='';try{key=localStorage.getItem('agv-records-key')||localStorage.getItem('agv-central-key')||'';}catch{}
+$('key').value=key;
+const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pct=v=>v==null?'-':(v*100).toFixed(1)+'%';
+const dur=s=>s==null?'-':s<60?s.toFixed(1)+'초':Math.floor(s/60)+'분 '+Math.round(s%60)+'초';
+const two=n=>String(n).padStart(2,'0');
+const clock=t=>{if(!t)return '-';const d=new Date(t*1000),n=new Date();const hm=two(d.getHours())+':'+two(d.getMinutes())+':'+two(d.getSeconds());
+  return d.toDateString()===n.toDateString()?hm:(d.getMonth()+1)+'/'+d.getDate()+' '+hm;};
+const END={completed:'완료',error:'오류로 정지',stopped:'정지',carrying_recovery:'블록 든 채 정지',unknown:'?'};
+const pick=c=>PICK[c]||(c&&c.startsWith('aim_')?'조준 실패('+c.slice(4)+')':c);
+const colors=s=>(s||'').split(',').filter(Boolean).map(c=>COLORS[c]||c).join('/');
+function since(){const p=$('period').value;if(p==='all')return '';if(p==='today'){const d=new Date();d.setHours(0,0,0,0);return '?since='+d.getTime()/1000;}
+  return '?since='+(Date.now()/1000-Number(p));}
+async function get(path){const r=await fetch('/api/v1/records/'+path+since(),{headers:{Authorization:'Bearer '+key}});
+  const body=await r.json();if(!r.ok)throw new Error(body.message||r.status);return body;}
+function rows(id,list,fn,empty){$(id).innerHTML=list.length?list.map(fn).join(''):'<tr><td colspan="7" class="muted">'+empty+'</td></tr>';}
+async function refresh(){
+  if(!key)return;
+  try{
+    const [s,j,p,pa,l,r]=await Promise.all(['summary','jobs','picks','pauses','links','runs'].map(get));
+    $('connection').textContent='연결됨 · '+clock(Date.now()/1000);$('connection').className='good';
+    $('m-pick').textContent=pct(s.picks.rate);$('m-pick-n').textContent=s.picks.picked+' / '+s.picks.attempts+'회';
+    $('m-done').textContent=pct(s.jobs.completion_rate);$('m-done-n').textContent=s.jobs.completed+' / '+s.jobs.finished+'개 (진행 중 '+s.jobs.open+')';
+    $('m-free').textContent=pct(s.jobs.unattended_rate);$('m-free-n').textContent=s.jobs.unattended+'개';
+    $('m-time').textContent=dur(s.jobs.avg_duration_s);$('m-block').textContent=s.jobs.avg_block_s==null?'':'블록당 '+dur(s.jobs.avg_block_s);
+    $('m-pause').textContent=s.pauses.count+'회';$('m-pause-n').textContent=Object.entries(s.pauses.by_code).map(([k,v])=>(PAUSE[k]||k)+' '+v).join(' · ');
+    $('m-resume').textContent=dur(s.pauses.avg_resume_s);
+    $('m-link').textContent=s.links.count+'회';$('m-link-n').textContent=s.links.count?'합계 '+dur(s.links.total_s):'';
+    $('m-reason').textContent=Object.entries(s.picks.by_reason).map(([k,v])=>pick(k)+' '+v).join(' · ')||'없음';
+    rows('jobs',j.jobs,x=>`<tr><td>${clock(x.started)}</td><td>${STATUS[x.status]||esc(x.status)}</td><td>${dur(x.duration_s)}</td><td>${x.placed} / ${x.blocks}</td><td>${x.pauses}</td><td class="wrap muted">${esc((x.reason||'').split('\n')[0].slice(0,80))}</td></tr>`,'작업 없음');
+    $('by-station').textContent=Object.entries(p.by_station).map(([k,v])=>(COLORS[k]||k)+' 칸 '+v.picked+'/'+v.attempts).join(' · ');
+    rows('picks',p.rows,x=>`<tr><td>${clock(x.ts)}</td><td>${COLORS[x.station]||esc(x.station)}</td><td>${esc(colors(x.wanted))}</td><td class="${x.result==='picked'?'ok':'bad'}">${esc(pick(x.result))}</td><td>${esc(pick(x.reason_code))}</td><td class="muted">${esc(x.detail)}</td><td>${dur(x.duration_s)}</td></tr>`,'집기 기록 없음');
+    rows('pauses',pa.rows,x=>`<tr><td>${clock(x.started)}</td><td>${ROBOTS[x.robot]||esc(x.robot||'-')}</td><td>${PAUSE[x.reason_code]||esc(x.reason_code)}</td><td>${x.ended?RESUMED[x.resumed_by]||esc(x.resumed_by):'<span class="bad">멈춰 있음</span>'}</td><td>${dur(x.duration_s)}</td><td class="wrap muted">${esc((x.reason||'').split('\n')[0].slice(0,90))}</td></tr>`,'멈춤 없음');
+    rows('links',l.rows,x=>`<tr><td>${ROBOTS[x.robot]||esc(x.robot)}</td><td>${clock(x.lost)}</td><td>${clock(x.back)}</td><td>${dur(x.duration_s)}</td></tr>`,'끊김 없음');
+    rows('runs',r.rows,x=>`<tr><td>${clock(x.started)}</td><td>${x.end_reason?END[x.end_reason]||esc(x.end_reason):'진행 중'}${x.resumed?' (재개)':''}</td><td>${dur(x.duration_s)}</td><td>${x.picks}</td><td class="muted">${esc(x.drive_dirs.join(', '))}</td></tr>`,'실행 기록 없음');
+  }catch(e){$('connection').textContent='연결 실패: '+e.message;$('connection').className='error';}
+}
+$('connect-form').onsubmit=e=>{e.preventDefault();key=$('key').value.trim();try{localStorage.setItem('agv-records-key',key);}catch{}refresh();};
+$('period').onchange=refresh;
+refresh();setInterval(refresh,5000);
+</script></body></html>
