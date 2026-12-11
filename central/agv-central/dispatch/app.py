@@ -130,6 +130,10 @@ def create_app(data_dir='data', max_age=15, tokens=None, clock=None):
     def event(body: dict = Body(...), role=Depends(robot)):
         return store.report(role, body)
 
+    @app.post('/api/v1/robots/me/records')
+    def records(body: dict = Body(...), role=Depends(robot)):
+        return store.record(role, body)
+
     static = Path(__file__).resolve().parents[1]/'static'
     app.mount('/static', StaticFiles(directory=static), name='static')
 

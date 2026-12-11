@@ -34,6 +34,20 @@ class SupplierBridge:
                     station_age=round(now-self.seen['station_at'],2),phase_age=round(now-self.seen['phase_at'],2),
                     stations=stations)
 
+    def forward_records(self,local):
+        # 12/11: operation records (run start/end, pick attempts, lap failures) -> central.
+        # Separate from the pick/drop outbox, so a record problem never holds back stock sync or dispatch.
+        done=[]
+        for rec in (local.get('record_events') or [])[:20]:
+            body={k:rec.get(k) for k in ('event_id','kind','run_id','job_id','ts','data')}
+            try:
+                self.central.call('/robots/me/records',body)
+            except APIError as exc:
+                if exc.status>=500 or exc.status in (401,403):break   # central not ready: keep it, try next tick
+                print('기록 전송 제외: '+str(exc),flush=True)         # malformed record: drop it, never retry forever
+            done.append(rec['event_id'])
+        if done:self.jet.call('/record-ack',dict(event_ids=done))
+
     def save(self):
         self.path.parent.mkdir(parents=True,exist_ok=True)
         tmp=self.path.with_suffix('.tmp');tmp.write_text(json.dumps(self.state),encoding='utf-8');tmp.replace(self.path)
@@ -99,6 +113,7 @@ class SupplierBridge:
         self.central.call('/robots/me/status',dict(session=self.state['session'],seq=self.state['seq'],
                           ready=ready,mode='hardware',reason=' · '.join(reasons) or '실제 JetBot 연결',
                           position=self.position(local)),'PUT')
+        self.forward_records(local)
         # Sync authoritative hardware inventory every tick, but never before its
         # durable physical pick/drop outbox has reached the central ledger.
         if not local.get('dispatch_events'):
