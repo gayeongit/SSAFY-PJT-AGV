@@ -12,6 +12,21 @@ ROLE_NAMES = dict(supplier='공급 AGV', collector='수거·적재 AGV')
 HANDOFF_CAPACITY = 1   # 12/01: blocks allowed to wait in the handoff square at once
 NAMES = dict(red='빨강', blue='파랑', green='초록')
 ACTIVE = ('running', 'paused')   # 12/02: 낙하·보충 대기(waiting_stock) 없음
+RECORD_KINDS = ('run_started', 'run_ended', 'pick_attempt', 'lap_fail')
+
+def pause_cause(reason):
+    """12/11: (robot, code) for a pause reason text. Codes are fixed so the chatbot / dashboard can count them."""
+    t = reason or ''
+    robot = next((role for role, name in ROLE_NAMES.items() if name in t), None)
+    if '운영자' in t:
+        return 'operator', 'user_stop'
+    for key, code in (('서버 재시작', 'server_restart'), ('재연결', 'reconnect'), ('연결 끊김', 'link_lost'),
+                      ('연결 재개', 'link_lost'), ('한 바퀴', 'lap_fail'), ('물건은 잡았', 'carrying'),
+                      ('물건을 잡은', 'carrying'), ('부족', 'stock_shortage'), ('재고', 'stock_unknown'), ('준비 해제', 'not_ready')):
+        if key in t:
+            return robot, code
+    return robot, 'robot_error' if robot and t.startswith(ROLE_NAMES[robot]) else 'other'
+
 
 
 class Conflict(Exception):
@@ -82,6 +97,24 @@ class Store:
               job_id TEXT, state TEXT NOT NULL DEFAULT 'free', review INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS supply_cycles (
               id TEXT PRIMARY KEY, job_id TEXT NOT NULL, units TEXT NOT NULL, session TEXT NOT NULL);
+            -- 12/11: operation records for the dashboard / chatbot / QA (read only; never used for dispatch)
+            CREATE TABLE IF NOT EXISTS runs (
+              run_id TEXT PRIMARY KEY, robot TEXT NOT NULL, job_id TEXT, started REAL, ended REAL,
+              end_reason TEXT, resumed INTEGER NOT NULL DEFAULT 0, drive_dirs TEXT NOT NULL DEFAULT '[]',
+              upload_status TEXT NOT NULL DEFAULT 'none');
+            CREATE TABLE IF NOT EXISTS pick_attempts (
+              event_id TEXT PRIMARY KEY, robot TEXT NOT NULL, run_id TEXT, job_id TEXT, station TEXT,
+              wanted TEXT NOT NULL DEFAULT '', color TEXT, result TEXT NOT NULL, reason_code TEXT NOT NULL,
+              detail TEXT NOT NULL DEFAULT '', duration_s REAL, ts REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS pauses (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL, started REAL NOT NULL, ended REAL,
+              robot TEXT, reason_code TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', resumed_by TEXT);
+            CREATE TABLE IF NOT EXISTS links (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, robot TEXT NOT NULL, lost REAL NOT NULL, back REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS positions (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, robot TEXT NOT NULL, station TEXT NOT NULL, at REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS pick_attempts_job ON pick_attempts(job_id);
+            CREATE INDEX IF NOT EXISTS pauses_job ON pauses(job_id);
             ''')
             if 'available_at' not in {r['name'] for r in db.execute('PRAGMA table_info(units)')}:
                 db.execute('ALTER TABLE units ADD COLUMN available_at REAL NOT NULL DEFAULT 0')
@@ -89,6 +122,12 @@ class Store:
                 db.execute('ALTER TABLE jobs ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0')
             if 'position' not in {r['name'] for r in db.execute('PRAGMA table_info(robots)')}:
                 db.execute('ALTER TABLE robots ADD COLUMN position TEXT')
+            cols = {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}
+            for col in ('started', 'finished'):
+                if col not in cols:
+                    db.execute('ALTER TABLE jobs ADD COLUMN %s REAL' % col)
+            if 'run_id' not in {r['name'] for r in db.execute('PRAGMA table_info(events)')}:
+                db.execute('ALTER TABLE events ADD COLUMN run_id TEXT')
             db.execute("UPDATE jobs SET deleted=1 WHERE status='completed' AND deleted=0")
             for role in ('supplier', 'collector'):
                 db.execute('INSERT OR IGNORE INTO robots(id,role) VALUES(?,?)', (role, role))
@@ -104,20 +143,52 @@ class Store:
             db.execute('UPDATE zone SET review=1 WHERE owner IS NOT NULL')
 
     @contextmanager
-    def tx(self):
+    def tx(self, by=None):
+        # by: who caused a resume in this transaction (operator / supplier / collector), for the pause record
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA journal_mode=WAL')
         db.execute('BEGIN IMMEDIATE')
         try:
+            try:
+                before = {r['id']: r['status'] for r in db.execute("SELECT id,status FROM jobs WHERE status IN ('running','paused')")}
+            except sqlite3.OperationalError:   # first start: tables not created yet
+                before = None
             yield db
+            if before is not None:
+                self._log_transitions(db, before, by)
             db.commit()
         except BaseException:
             db.rollback()
             raise
         finally:
             db.close()
+
+    def _log_transitions(self, db, before, by):
+        """12/11: job start/finish and every pause/resume, wherever in this module the status changed.
+        Records only; nothing here feeds back into dispatch decisions."""
+        now = self.clock()
+        ids = list(before)
+        rows = db.execute("SELECT id,status,reason FROM jobs WHERE status IN ('running','paused') OR id IN (%s)"
+                          % ','.join('?' * len(ids)), ids).fetchall()
+        for r in rows:
+            old, new = before.get(r['id']), r['status']
+            if old == new:
+                continue
+            if old is None:
+                if new == 'running':
+                    db.execute('UPDATE jobs SET started=? WHERE id=? AND started IS NULL', (now, r['id']))
+                continue
+            if new == 'paused':
+                robot, code = pause_cause(r['reason'])
+                db.execute('INSERT INTO pauses(job_id,started,robot,reason_code,reason) VALUES(?,?,?,?,?)',
+                           (r['id'], now, robot, code, (r['reason'] or '')[:500]))
+            elif new == 'running':
+                db.execute('UPDATE pauses SET ended=?,resumed_by=? WHERE job_id=? AND ended IS NULL', (now, by or 'unknown', r['id']))
+            else:   # completed / ended
+                db.execute('UPDATE pauses SET ended=?,resumed_by=? WHERE job_id=? AND ended IS NULL', (now, 'job_' + new, r['id']))
+                db.execute('UPDATE jobs SET finished=? WHERE id=? AND finished IS NULL', (now, r['id']))
 
     def _robot(self, db, actor):
         r = db.execute('SELECT * FROM robots WHERE id=?', (actor,)).fetchone()
@@ -139,11 +210,17 @@ class Store:
                 # 12/01: name the robot and pass on its own reason (e.g. JetBot alert) instead of a generic text.
                 why = str(body.get('reason') or '').strip()
                 self._pause_for_review(db, ROLE_NAMES[actor]+' 준비 해제'+(' · '+why[:300] if why and not body['ready'] else ' · 연결 재개됨')+' · 확인 후 재개')
+            if r['last_seen'] and not self._fresh(r['last_seen']):
+                # 12/11: record the outage once, when the robot is heard again
+                db.execute('INSERT INTO links(robot,lost,back) VALUES(?,?,?)', (actor, r['last_seen'], self.clock()))
             db.execute('UPDATE robots SET mode=?,ready=?,reason=?,last_seen=?,seq=? WHERE id=?',
                        (body['mode'], body['ready'], str(body.get('reason', ''))[:500], self.clock(), body['seq'], actor))
             position = self._position(body.get('position'))
             if position is not None:
                 db.execute('UPDATE robots SET position=? WHERE id=?', (json.dumps(position), actor))
+                previous = json.loads(r['position'] or '{}').get('station')
+                if position['station'] and position['station'] != previous:
+                    db.execute('INSERT INTO positions(robot,station,at) VALUES(?,?,?)', (actor, position['station'], self.clock()))
         return {'ok': True}
 
     def _position(self, pos):
@@ -185,7 +262,9 @@ class Store:
 
     def new_session(self, actor):
         with self.tx() as db:
-            self._robot(db, actor)
+            r = self._robot(db, actor)
+            if r['last_seen'] and not self._fresh(r['last_seen']):
+                db.execute('INSERT INTO links(robot,lost,back) VALUES(?,?,?)', (actor, r['last_seen'], self.clock()))
             session = uuid.uuid4().hex
             db.execute("UPDATE robots SET session=?,seq=-1,ready=0,last_seen=0,reason='재연결 후 준비 확인 필요' WHERE id=?", (session, actor))
             db.execute("UPDATE jobs SET status='paused',reason='장비 재연결 · 상태 재확인 필요',version=version+1 WHERE status='running'")
@@ -268,8 +347,8 @@ class Store:
             # (both robots ready, zone clear, no other job); otherwise nothing is stored.
             self._prepared(db)
             jid = uuid.uuid4().hex
-            db.execute('INSERT INTO jobs(id,request_key,fingerprint,layout,destination,status,created) VALUES(?,?,?,?,?,?,?)',
-                       (jid, request_key, fingerprint, json.dumps(body['layout']), body['destination'].strip(), 'running', self.clock()))
+            db.execute('INSERT INTO jobs(id,request_key,fingerprint,layout,destination,status,created,started) VALUES(?,?,?,?,?,?,?,?)',
+                       (jid, request_key, fingerprint, json.dumps(body['layout']), body['destination'].strip(), 'running', self.clock(), self.clock()))
             for c in check['cells']:
                 db.execute('INSERT INTO units(job_id,slot,color,layer) VALUES(?,?,?,?)', (jid, c['slot'], c['color'], c['row']))
             return self._job(db, jid)
@@ -369,7 +448,7 @@ class Store:
         require(all(stock['counts'][c] >= stock['allocated'][c] for c in COLORS), '할당된 공급 재고가 부족합니다.', 'stock_shortage')
 
     def operator(self, jid, action, body):
-        with self.tx() as db:
+        with self.tx(by='operator') as db:
             j = self._job(db, jid)
             require(type(body.get('version')) is int and body['version'] == j['version'], '작업 상태가 바뀌었습니다. 새로 확인하세요.', 'version')
             if action == 'delete':
@@ -410,7 +489,7 @@ class Store:
                 old=list(db.execute("SELECT slot FROM units WHERE job_id=? AND state='supplier_carry'",(j['id'],)))
                 db.execute("UPDATE units SET state='cancelled' WHERE job_id=? AND state='supplier_carry'", (j['id'],))
                 if old:
-                    db.execute('INSERT INTO events VALUES(?,?,?,?,?,?)', (uuid.uuid4().hex,'supplier',json.dumps(body),j['id'],'load_reconciled',self.clock()))
+                    db.execute('INSERT INTO events(event_id,actor,fingerprint,job_id,kind,created) VALUES(?,?,?,?,?,?)', (uuid.uuid4().hex,'supplier',json.dumps(body),j['id'],'load_reconciled',self.clock()))
             z=dict(db.execute('SELECT * FROM zone').fetchone())
             # Cancel the supplier's never-entered grant even if restart marked it for
             # review; an occupied zone remains intact. 12/08: not limited to a simulated
@@ -546,7 +625,7 @@ class Store:
         pauses caused by the other robot still need the operator's [재개]."""
         require(actor in ROLE_NAMES, '로봇 권한이 필요합니다.', status=403)
         other = 'collector' if actor == 'supplier' else 'supplier'
-        with self.tx() as db:
+        with self.tx(by=actor) as db:
             j = self._job(db, body.get('job_id'))
             require(not j['deleted'] and j['status'] == 'paused', '정지된 작업이 아닙니다.')
             reason = j['reason'] or ''
@@ -628,5 +707,51 @@ class Store:
                 if not remaining and j['status'] != 'ended':
                     db.execute("UPDATE jobs SET status='completed',deleted=1,reason='작업 완료 · 자동 정리 대기' WHERE id=?", (jid,))
             db.execute('UPDATE jobs SET version=version+1 WHERE id=?', (jid,))
-            db.execute('INSERT INTO events VALUES(?,?,?,?,?,?)', (event_id, actor, payload, jid, kind, self.clock()))
+            db.execute('INSERT INTO events(event_id,actor,fingerprint,job_id,kind,created) VALUES(?,?,?,?,?,?)', (event_id, actor, payload, jid, kind, self.clock()))
             return {'ok': True, 'duplicate': False}
+
+    def record(self, actor, body):
+        """12/11: operation records from a robot (run start/end, every pick attempt, lap failure).
+        Idempotent by event_id like report(), but never changes jobs, units, stock or the zone,
+        so a late or repeated record cannot affect dispatch. No session check: records may arrive
+        after a reconnect and must still be kept."""
+        def text(v, n):
+            return v[:n] if isinstance(v, str) else None
+        def number(v):
+            return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        event_id, kind = body.get('event_id'), body.get('kind')
+        require(isinstance(event_id, str) and 8 <= len(event_id) <= 128, '이벤트 ID 오류', status=422)
+        require(kind in RECORD_KINDS, '지원하지 않는 기록 종류입니다.', status=422)
+        run_id, job_id, ts = body.get('run_id'), body.get('job_id'), number(body.get('ts'))
+        require(run_id is None or (isinstance(run_id, str) and 8 <= len(run_id) <= 128), '실행 ID 오류', status=422)
+        require(job_id is None or (isinstance(job_id, str) and 0 < len(job_id) <= 128), '작업 ID 오류', status=422)
+        require(ts is not None and ts > 0, '기록 시각이 필요합니다.', status=422)
+        data = body.get('data') if body.get('data') is not None else {}
+        require(isinstance(data, dict), '기록 내용 오류', status=422)
+        payload = json.dumps(body, sort_keys=True)
+        require(len(payload) <= 8000, '기록이 너무 깁니다.', status=422)
+        with self.tx() as db:
+            self._robot(db, actor)
+            old = db.execute('SELECT * FROM events WHERE event_id=?', (event_id,)).fetchone()
+            if old:
+                require(old['actor'] == actor and old['fingerprint'] == payload, '같은 이벤트 ID의 내용이 다릅니다.', 'idempotency')
+                return {'ok': True, 'duplicate': True}
+            db.execute('INSERT INTO events(event_id,actor,fingerprint,job_id,kind,created,run_id) VALUES(?,?,?,?,?,?,?)',
+                       (event_id, actor, payload, job_id, kind, self.clock(), run_id))
+            if kind in ('run_started', 'run_ended') and run_id:
+                db.execute('INSERT OR IGNORE INTO runs(run_id,robot,job_id) VALUES(?,?,?)', (run_id, actor, job_id))
+                if kind == 'run_started':
+                    db.execute('UPDATE runs SET started=?,resumed=? WHERE run_id=?', (ts, int(data.get('resumed') is True), run_id))
+                else:
+                    dirs = [d[:80] for d in (data.get('drive_dirs') or []) if isinstance(d, str)][:50]
+                    db.execute('UPDATE runs SET ended=?,end_reason=?,drive_dirs=? WHERE run_id=?',
+                               (ts, text(data.get('end_reason'), 40) or 'unknown', json.dumps(dirs), run_id))
+            elif kind == 'pick_attempt':
+                wanted = [c for c in (data.get('wanted') or []) if isinstance(c, str)][:6]
+                db.execute('INSERT INTO pick_attempts(event_id,robot,run_id,job_id,station,wanted,color,result,reason_code,detail,duration_s,ts)'
+                           ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                           (event_id, actor, run_id, job_id, text(data.get('station'), 40), ','.join(c[:20] for c in wanted),
+                            text(data.get('color'), 20), text(data.get('result'), 40) or 'unknown',
+                            text(data.get('reason_code'), 40) or text(data.get('result'), 40) or 'unknown',
+                            text(data.get('detail'), 300) or '', number(data.get('duration_s')), ts))
+        return {'ok': True, 'duplicate': False}

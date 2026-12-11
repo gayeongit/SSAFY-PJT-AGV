@@ -412,3 +412,103 @@ def test_bad_position_is_dropped_not_rejected(tmp_path):
         'red':{'role':'pickup','needs_check':False,'inventory':{'red':0,'blue':0,'green':2}}}
     s.heartbeat('supplier',dict(session=st['session'],seq=st['seq']+8,ready=True,mode='hardware',reason='',position='x'))
     assert next(r for r in s.snapshot()['robots'] if r['id']=='supplier')['station'] is None
+
+
+# ---------- 12/11: operation records ----------
+import sqlite3
+
+
+def rows(tmp_path, sql, args=()):
+    db = sqlite3.connect(str(tmp_path/'central.sqlite3')); db.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in db.execute(sql, args)]
+    finally:
+        db.close()
+
+
+def test_records_forwarded_once_and_acked(tmp_path):
+    now,s,collector,jet,bridge=setup(tmp_path)
+    acked=[]
+    original=jet.call
+    def call(path,body=None):
+        if path=='/record-ack':
+            acked.extend(body['event_ids']);jet.s['record_events']=[r for r in jet.s['record_events'] if r['event_id'] not in body['event_ids']]
+            return {}
+        return original(path,body)
+    jet.call=call
+    jid=s.snapshot()['job']['id']
+    jet.s['record_events']=[
+        dict(event_id='run-start-0001',kind='run_started',run_id='run-0000001',job_id=jid,ts=1001.0,data=dict(resumed=False)),
+        dict(event_id='pick-try-0001',kind='pick_attempt',run_id='run-0000001',job_id=jid,ts=1002.0,
+             data=dict(station='yellow',wanted=['blue'],color=None,result='missed',reason_code='out_of_reach',detail='팔이 안 닿음',duration_s=4.2)),
+        dict(event_id='pick-try-0002',kind='pick_attempt',run_id='run-0000001',job_id=jid,ts=1003.0,
+             data=dict(station='yellow',wanted=['blue'],color='blue',result='picked',reason_code='picked',duration_s=3.1)),
+        dict(event_id='lap-fail-0001',kind='lap_fail',run_id='run-0000001',job_id=jid,ts=1004.0,data=dict(station='yellow',wanted=['blue'])),
+        dict(event_id='run-end-00001',kind='run_ended',run_id='run-0000001',job_id=jid,ts=1005.0,
+             data=dict(end_reason='error',drive_dirs=['1211_090000','1211_090200'])),
+        dict(event_id='bad-kind-0001',kind='teleport',run_id=None,job_id=None,ts=1006.0,data={})]
+    bridge.tick()
+    assert jet.s['record_events']==[] and len(acked)==6          # malformed one is dropped, not retried forever
+    picks=rows(tmp_path,'SELECT * FROM pick_attempts ORDER BY ts')
+    assert [(p['result'],p['reason_code']) for p in picks]==[('missed','out_of_reach'),('picked','picked')]
+    assert picks[0]['wanted']=='blue' and picks[0]['duration_s']==4.2 and picks[0]['job_id']==jid
+    run=rows(tmp_path,'SELECT * FROM runs')[0]
+    assert run['started']==1001.0 and run['ended']==1005.0 and run['end_reason']=='error'
+    assert run['drive_dirs']=='["1211_090000", "1211_090200"]'
+    assert rows(tmp_path,"SELECT COUNT(*) n FROM events WHERE kind='lap_fail'")[0]['n']==1
+    # same event again (lost ACK) is accepted as a duplicate and stored once
+    assert s.record('supplier',dict(event_id='pick-try-0001',kind='pick_attempt',run_id='run-0000001',job_id=jid,ts=1002.0,
+        data=dict(station='yellow',wanted=['blue'],color=None,result='missed',reason_code='out_of_reach',detail='팔이 안 닿음',duration_s=4.2)))['duplicate']
+    assert len(rows(tmp_path,'SELECT * FROM pick_attempts'))==2
+    # records never touch the job or stock
+    assert s.snapshot()['stock']['counts']['blue']==1 and s.snapshot()['job']['status']=='running'
+
+
+def test_records_wait_while_central_rejects_auth(tmp_path):
+    now,s,collector,jet,bridge=setup(tmp_path)
+    jet.s['record_events']=[dict(event_id='run-start-0002',kind='run_started',run_id='run-0000002',job_id=None,ts=1.0,data={})]
+    real=bridge.central.call
+    def deny(path,body=None,method=None):
+        if path=='/robots/me/records':raise APIError(503,{'message':'busy'})
+        return real(path,body,method)
+    bridge.central.call=deny
+    bridge.tick()
+    assert len(jet.s['record_events'])==1                       # kept for the next tick
+    assert s.snapshot()['job']['status']=='running'              # dispatch unaffected
+
+
+def test_pause_resume_and_job_times_are_recorded(tmp_path):
+    now,s,collector,jet,bridge=setup(tmp_path)
+    j=s.snapshot()['job'];jid=j['id']
+    assert rows(tmp_path,'SELECT started FROM jobs')[0]['started']==1000
+    now[0]=1004;j=s.operator(jid,'pause',dict(version=j['version']))
+    now[0]=1010;j=s.operator(jid,'resume',dict(version=j['version']))
+    now[0]=1012;s.robot_fault('supplier',dict(job_id=jid,reason='현재 단계의 물건을 한 바퀴 동안 수거하지 못해 작업을 정지했습니다.'))
+    now[0]=1014;j=s.snapshot()['job'];s.operator(jid,'end',dict(version=j['version']))
+    p=rows(tmp_path,'SELECT * FROM pauses ORDER BY id')
+    assert [(x['reason_code'],x['robot'],x['started'],x['ended'],x['resumed_by']) for x in p]==[
+        ('user_stop','operator',1004,1010,'operator'),('lap_fail','supplier',1012,1014,'job_ended')]
+    assert rows(tmp_path,'SELECT finished FROM jobs')[0]['finished']==1014
+
+
+def test_link_loss_and_position_changes_are_recorded(tmp_path):
+    now,s,collector,jet,bridge=setup(tmp_path)
+    jet.s['current_station']='yellow';bridge.tick()
+    jet.s['current_station']='yellow';bridge.tick()              # same station: no new row
+    jet.s['current_station']='orange';bridge.tick()
+    assert [r['station'] for r in rows(tmp_path,"SELECT station FROM positions WHERE robot='supplier' ORDER BY id")]==['yellow','orange']
+    now[0]+=40;s.snapshot()                                      # 40 s silent -> paused as link lost
+    bridge.tick()
+    link=rows(tmp_path,"SELECT * FROM links WHERE robot='supplier'")
+    assert len(link)==1 and link[0]['back']-link[0]['lost']==40
+    assert rows(tmp_path,'SELECT reason_code FROM pauses')[0]['reason_code']=='link_lost'
+
+
+def test_pause_cause_codes():
+    from dispatch.domain import pause_cause
+    assert pause_cause('운영자 정지')==('operator','user_stop')
+    assert pause_cause('공급 AGV, 수거·적재 AGV 연결 끊김(15초 이상 보고 없음) · 연결되면 재개')[1]=='link_lost'
+    assert pause_cause('공급 AGV 준비 해제 · 젯봇: 현재 단계의 물건을 한 바퀴 동안 수거하지 못해')==('supplier','lap_fail')
+    assert pause_cause('공급 AGV · 물건은 잡았지만 주행선 복귀 또는 운반 준비에 실패했습니다.')==('supplier','carrying')
+    assert pause_cause('서버 재시작 · 상태 재확인 필요')==(None,'server_restart')
+    assert pause_cause('공급 AGV · 집게 서보 응답 없음')==('supplier','robot_error')

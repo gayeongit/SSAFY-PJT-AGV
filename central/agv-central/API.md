@@ -42,6 +42,7 @@
 | POST /api/v1/robots/me/zone/enter | `{token}`; 실제 진입 보고 |
 | POST /api/v1/robots/me/zone/exit | `{token,exit_confirmed:true}`; 완전 퇴장 보고 |
 | POST /api/v1/robots/me/events | 아래 결과 이벤트; 영속 저장 후 ACK |
+| POST /api/v1/robots/me/records | 12/11 운영 기록 (아래); 작업·재고·구역은 바꾸지 않음 |
 
 이벤트 공통: `{event_id,session,kind,job_id,slot,attempt}`.
 `pick`(공급 잡힘), `drop`(공급 인계 놓기), `collect`(적재 측 잡힘), `stack`(안정적 적재). 12/02: 낙하·무너짐 복구는 지원하지 않아 `loss`·`restock` 보고는 받지 않는다 (403).
@@ -52,6 +53,31 @@ drop/collect에는 `zone_token`, stack에는 `stable_confirmed:true`가 추가�
 slot+attempt가 과거인 결과는 거절한다.
 아래층 전체의 stack 확인 전 다음 층 pick을 거절한다.
 재고 예약만으로 물리 재고를 줄이지 않고, 실물 성공 이벤트에서만 차감한다.
+
+## 운영 기록 (12/11, 대시보드·챗봇·QA용)
+
+`/robots/me/records` 공통: `{event_id,kind,run_id,job_id,ts,data}`. 같은 event_id+내용은 1회만 저장(중복은 `duplicate:true`).
+세션을 확인하지 않는다(재연결 뒤 늦게 와도 보관). 작업·블록·재고·구역은 바꾸지 않아 배차에 영향이 없다.
+
+| kind | data | 저장 |
+|---|---|---|
+| `run_started` | `{resumed}` | `runs` 시작 |
+| `run_ended` | `{end_reason, drive_dirs[]}` | `runs` 끝, 주행 로그 폴더 이름 |
+| `pick_attempt` | `{station, wanted[], color, result, reason_code, detail, duration_s}` | `pick_attempts` 1줄 |
+| `lap_fail` | `{station, wanted[], stage}` | `events` 1줄 |
+
+집기 `reason_code`: `picked`, `not_found`, `aim_*`, `no_distance`, `out_of_reach`, `empty`, `no_stop` (젯봇 pick_log.csv 결과 그대로. 시뮬레이터는 `missed`/`not_found`까지만).
+
+중앙이 스스로 남기는 기록:
+
+| 테이블 | 언제 |
+|---|---|
+| `jobs.started`, `jobs.finished` | 작업 시작, 완료·종료 |
+| `pauses` | running→paused 때 1줄 (`reason_code`, `robot`, `reason`), paused→running 때 `ended`·`resumed_by`(operator/supplier/collector), 정지 중 종료면 `job_ended` |
+| `links` | 15초 넘게 끊겼던 로봇이 다시 보고할 때 `lost`(마지막 보고)·`back` |
+| `positions` | 로봇의 칸이 바뀔 때만 |
+
+멈춤 `reason_code`: `user_stop`, `link_lost`, `server_restart`, `reconnect`, `lap_fail`, `carrying`, `stock_shortage`, `stock_unknown`, `not_ready`, `robot_error`, `other`.
 
 ## 상태와 장애
 
