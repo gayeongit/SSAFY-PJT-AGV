@@ -2,6 +2,7 @@ import threading
 import uuid
 import copy
 import csv
+import hashlib
 import os
 import time
 
@@ -34,10 +35,12 @@ class MissionController:
             if add is None:
                 return
             run=self._run_info or {}
-            add(dict(event_id=uuid.uuid4().hex,kind=kind,run_id=run.get("id"),
+            event_id=uuid.uuid4().hex
+            add(dict(event_id=event_id,kind=kind,run_id=run.get("id"),
                      job_id=job_id if job_id is not None else run.get("job_id"),ts=time.time(),data=data))
+            return event_id
         except Exception:
-            pass
+            return None
 
     def _run_begin(self, mission, resumed):
         external=mission.get("external") or {}
@@ -108,7 +111,106 @@ class MissionController:
                   duration_s=round(time.time()-started,2))
         if rows and rows[-1][4:5] and rows[-1][4]:
             data["reach_mm"]=rows[-1][4]
-        self._record("pick_attempt",**data)
+        event_id=self._record("pick_attempt",**data)
+        if event_id and result not in ("picked","interrupted"):
+            self._save_photos(event_id,self._scan_photos(started))
+
+    # ---------- 12/11: failure photos (copies of what the vision code already saved) ----------
+    PHOTO_MAX=4          # per failure
+    PHOTO_WIDTH=640      # larger frames are scaled down before sending
+
+    def _data_dir(self):
+        root=getattr(self.robot,"root",None)
+        return None if root is None else os.path.join(str(root),"data")
+
+    def _scan_photos(self, started):
+        """The scan folder this attempt opened (data/scans/<ms>): per-side candidate overlays + the last aim view."""
+        data=self._data_dir()
+        if data is None:
+            return []
+        try:
+            scans=os.path.join(data,"scans")
+            names=[n for n in os.listdir(scans) if n.isdigit() and int(n)>=int(started*1000)-1000]
+            if not names:
+                return []
+            folder=os.path.join(scans,max(names,key=int))
+            def by_time(paths):
+                return sorted(paths,key=os.path.getmtime)
+            sides=[]
+            diag=os.path.join(folder,"diagnostics")
+            if os.path.isdir(diag):
+                for sub in os.listdir(diag):
+                    path=os.path.join(diag,sub)
+                    if os.path.isdir(path):
+                        sides+=[os.path.join(path,n) for n in os.listdir(path) if n.endswith("_00_debug.png")]
+            if not sides:
+                sides=[os.path.join(folder,n) for n in os.listdir(folder) if n.endswith("_0.jpg")]
+            aims=[os.path.join(folder,n) for n in os.listdir(folder) if n.startswith("target_aim") and n.endswith(".png")]
+            picked=by_time(sides)[:self.PHOTO_MAX-(1 if aims else 0)]
+            if aims:
+                picked.append(by_time(aims)[-1])
+            return picked
+        except OSError:
+            return []
+
+    def _camera_photo(self):
+        """Current camera view (lap failure: the station the robot stopped at)."""
+        try:
+            image=self.robot.camera_jpeg() if hasattr(self.robot,"camera_jpeg") else None
+            if image:
+                return [bytes(image)]
+        except Exception:
+            pass
+        folder=getattr(self.robot,"drive_dir",None)
+        try:
+            if folder:
+                frames=[os.path.join(str(folder),n) for n in os.listdir(str(folder)) if n.endswith(".jpg")]
+                if frames:
+                    return [max(frames,key=os.path.getmtime)]
+        except OSError:
+            pass
+        return []
+
+    def _save_photos(self, event_id, sources):
+        # Never raises: a photo problem must not change the mission.
+        data=self._data_dir()
+        add=getattr(self.store,"add_photo",None)
+        if data is None or add is None or not sources:
+            return
+        try:
+            folder=os.path.join(data,"record_photos")
+            os.makedirs(folder,exist_ok=True)
+            for index,source in enumerate(sources[:self.PHOTO_MAX]):
+                try:
+                    body=self._photo_bytes(source)
+                    if not body:
+                        continue
+                    name="{}.{}".format(index+1,"png" if body[:4]==b"\x89PNG" else "jpg")
+                    path=os.path.join(folder,event_id+"_"+name)
+                    with open(path,"wb") as f:
+                        f.write(body)
+                    add(event_id,name,path,len(body),hashlib.sha256(body).hexdigest())
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    def _photo_bytes(self, source):
+        """JPEG bytes, scaled to PHOTO_WIDTH. Without OpenCV the file is sent as it is."""
+        raw=source if isinstance(source,bytes) else open(source,"rb").read()
+        try:
+            import cv2
+            import numpy as np
+        except Exception:
+            return raw
+        image=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR)
+        if image is None:
+            return raw
+        if image.shape[1]>self.PHOTO_WIDTH:
+            scale=self.PHOTO_WIDTH/float(image.shape[1])
+            image=cv2.resize(image,(self.PHOTO_WIDTH,int(image.shape[0]*scale)),interpolation=cv2.INTER_AREA)
+        ok,encoded=cv2.imencode(".jpg",image,[int(cv2.IMWRITE_JPEG_QUALITY),80])
+        return bytes(encoded) if ok else raw
 
     def _note(self, text):
         self.store.change(lambda s: Store.event(s, text))
@@ -832,7 +934,9 @@ class MissionController:
                     self.store.change(lambda s: s.update(current_station=station,location_source="detected"))
                     if station in seen:
                         self.robot.stop_at_station()
-                        self._record("lap_fail",station=station,wanted=list(wanted),stage=stage)
+                        event_id=self._record("lap_fail",station=station,wanted=list(wanted),stage=stage)
+                        if event_id:
+                            self._save_photos(event_id,self._camera_photo())
                         raise RuntimeError(self._collection_lap_message(mission,stage,station))
                     seen.add(station)
                     row = self.store.snapshot()["stations"][station]

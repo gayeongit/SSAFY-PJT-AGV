@@ -1,6 +1,7 @@
 """Durable mission state. A single transaction commits inventory and progress."""
 import copy
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -28,6 +29,10 @@ class Store:
         # state stays small; the bridge reads the oldest ones and acknowledges them.
         self.db.execute("CREATE TABLE IF NOT EXISTS records (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
                         "event_id TEXT UNIQUE NOT NULL, body TEXT NOT NULL)")
+        # 12/11: failure-photo outbox (copies under data/record_photos; deleted once central has them)
+        self.db.execute("CREATE TABLE IF NOT EXISTS photos (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                        "event_id TEXT NOT NULL, name TEXT NOT NULL, path TEXT NOT NULL, "
+                        "size INTEGER NOT NULL, sha256 TEXT NOT NULL, UNIQUE(event_id, name))")
         row = self.db.execute("SELECT body FROM state WHERE id=1").fetchone()
         self.state = json.loads(row[0]) if row else initial_state()
         self.change(lambda s: None)
@@ -65,6 +70,44 @@ class Store:
         with self.lock:
             with self.db:
                 self.db.executemany("DELETE FROM records WHERE event_id=?", [(i,) for i in event_ids])
+
+    PHOTO_LIMIT = 200    # oldest photo copies are dropped past this (central unreachable for a long time)
+
+    def add_photo(self, event_id, name, path, size, sha256):
+        dropped = []
+        with self.lock:
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO photos(event_id,name,path,size,sha256) VALUES(?,?,?,?,?)",
+                                (event_id, name, str(path), int(size), sha256))
+                limit = "SELECT MAX(id) - ? FROM photos"
+                dropped = [r[0] for r in self.db.execute("SELECT path FROM photos WHERE id <= (" + limit + ")", (self.PHOTO_LIMIT,))]
+                self.db.execute("DELETE FROM photos WHERE id <= (" + limit + ")", (self.PHOTO_LIMIT,))
+        self._remove_files(dropped)
+
+    def pending_photos(self, limit=5):
+        with self.lock:
+            rows = self.db.execute("SELECT id,event_id,name,size,sha256 FROM photos ORDER BY id LIMIT ?", (limit,)).fetchall()
+        return [dict(id=r[0], event_id=r[1], name=r[2], size=r[3], sha256=r[4]) for r in rows]
+
+    def photo_path(self, photo_id):
+        with self.lock:
+            row = self.db.execute("SELECT path FROM photos WHERE id=?", (photo_id,)).fetchone()
+        return row[0] if row else None
+
+    def ack_photos(self, ids):
+        with self.lock:
+            with self.db:
+                paths = [r[0] for i in ids for r in self.db.execute("SELECT path FROM photos WHERE id=?", (i,))]
+                self.db.executemany("DELETE FROM photos WHERE id=?", [(i,) for i in ids])
+        self._remove_files(paths)
+
+    @staticmethod
+    def _remove_files(paths):
+        for path in paths:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
     @staticmethod
     def event(state, text):

@@ -12,7 +12,7 @@ from pathlib import Path
 import secrets
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from controller import MissionController
 from simulation import SimRobot
@@ -85,8 +85,9 @@ class App:
             registered_directions=list(self.border_profiles))
         state["place_slots"]=self.place_slots()
         state["place_align"]=self.place_align()
-        state["dispatch_capabilities"]={"version":1,"single_delivery_candidates":True,"durable_events":True,"drop_gate":True,"records":True}
+        state["dispatch_capabilities"]={"version":1,"single_delivery_candidates":True,"durable_events":True,"drop_gate":True,"records":True,"photos":True}
         state["record_events"]=self.store.pending_records(20)   # 12/11: oldest operation records for the bridge
+        state["photo_events"]=self.store.pending_photos(5)      # 12/11: failure photos waiting for the bridge
         state["dispatch_capabilities"]["continuation_ready"]=(
             ((state.get("mission") or {}).get("external") or {}).get("cycle_id") in self.controller.dispatch_completed_here)
         if not state.get("dispatch_destination"):
@@ -260,6 +261,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/state":
             self.reply(200,self.server.app.status())
+        elif path == "/api/record-photo":
+            # 12/11: one failure photo for the bridge (by outbox id)
+            try:
+                photo_id=int(parse_qs(urlsplit(self.path).query).get("id",[""])[0])
+            except ValueError:
+                self.reply(400,{"error":"사진 ID 오류"})
+                return
+            file=self.server.app.store.photo_path(photo_id)
+            try:
+                data=open(file,"rb").read() if file else None
+            except OSError:
+                data=None
+            if data is None:
+                self.reply(404,{"error":"사진이 없습니다"})
+            else:
+                self.reply(200,data,"image/png" if file.endswith(".png") else "image/jpeg")
         elif path == "/api/camera":
             try:
                 image = self.server.app.controller.robot.camera_jpeg()
@@ -438,6 +455,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(ids,list) or not all(isinstance(i,str) for i in ids) or len(ids)>50:
                     raise ValueError("기록 확인 ID 오류")
                 app.store.ack_records(ids)
+            elif path == "/api/photo-ack":
+                ids=body.get("ids")
+                if not isinstance(ids,list) or not all(isinstance(i,int) and not isinstance(i,bool) for i in ids) or len(ids)>50:
+                    raise ValueError("사진 확인 ID 오류")
+                app.store.ack_photos(ids)
             elif path == "/api/dispatch-heartbeat":
                 app.controller.renew_dispatch(body.get("cycle_id"))
             elif path == "/api/dispatch-drop-permit":
