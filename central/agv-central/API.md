@@ -77,6 +77,22 @@ slot+attempt가 과거인 결과는 거절한다.
 | `links` | 15초 넘게 끊겼던 로봇이 다시 보고할 때 `lost`(마지막 보고)·`back` |
 | `positions` | 로봇의 칸이 바뀔 때만 |
 
+### 조회 (읽기 전용, 대시보드·챗봇용)
+
+운영자 키 또는 조회용 키(`credentials.json`의 `viewer`, 없으면 서버 시작 때 자동 추가)로 호출한다. 기록을 바꾸지 않는다.
+공통 쿼리: `since`, `until`(서버 시각 초, [since, until)), `limit`(0~500, 기본 100). 브라우저 확인 페이지: `GET /records`.
+
+| GET 경로 | 내용 |
+|---|---|
+| /api/v1/records/summary | QA 지표 한 번에: 작업(완료율, 사람 개입 없이 완료율 = 멈춤 0회 완료 ÷ 끝난 작업, 평균 작업·블록당 시간), 집기(성공률, 실패 이유별), 멈춤(이유별, 재개까지 평균), 연결 끊김 |
+| /api/v1/records/jobs | 작업별 시작·끝·걸린 시간·블록·멈춤 횟수 |
+| /api/v1/records/picks | 집기 시도 목록 + 칸별 성공률·실패 이유별 건수. `station`, `color`, `result` 로 거르기 |
+| /api/v1/records/pauses | 멈춤 목록(멈춰 있던 시간) + 이유별 건수, 재개까지 평균 |
+| /api/v1/records/links | 연결 끊김 목록과 합계 시간 |
+| /api/v1/records/runs | 실행 목록(끝난 이유, 주행 폴더, 집기 수) |
+
+집기 성공률은 정지로 중단된 시도(`interrupted`)를 빼고 계산한다. 진행 중인 작업은 완료율에 넣지 않는다.
+
 멈춤 `reason_code`: `user_stop`, `link_lost`, `server_restart`, `reconnect`, `lap_fail`, `carrying`, `stock_shortage`, `stock_unknown`, `not_ready`, `robot_error`, `other`.
 
 ## 상태와 장애

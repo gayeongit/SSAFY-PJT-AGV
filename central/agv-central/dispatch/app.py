@@ -3,10 +3,13 @@ import json
 import secrets
 from pathlib import Path
 
-from fastapi import Body, Depends, FastAPI, Header, Request
+from typing import Optional
+
+from fastapi import Body, Depends, FastAPI, Header, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import records as rec
 from .domain import Conflict, Store, require
 
 
@@ -15,9 +18,17 @@ def credentials(data_dir):
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('x', encoding='utf-8') as f:
-            json.dump({r: secrets.token_urlsafe(32) for r in ('operator','supplier','collector')}, f)
+            json.dump({r: secrets.token_urlsafe(32) for r in ('operator','supplier','collector','viewer')}, f)
         path.chmod(0o600)
-    return json.loads(path.read_text(encoding='utf-8'))
+    keys = json.loads(path.read_text(encoding='utf-8'))
+    if 'viewer' not in keys:
+        # 12/11: read-only key for the local PC dashboard / chatbot (records only, no commands)
+        keys['viewer'] = secrets.token_urlsafe(32)
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(json.dumps(keys), encoding='utf-8')
+        tmp.chmod(0o600)
+        tmp.replace(path)
+    return keys
 
 
 def create_app(data_dir='data', max_age=15, tokens=None, clock=None):
@@ -52,6 +63,10 @@ def create_app(data_dir='data', max_age=15, tokens=None, clock=None):
 
     def operator(role=Depends(actor)):
         require(role == 'operator', '운영자 권한이 필요합니다.', status=403)
+        return role
+
+    def reader(role=Depends(actor)):
+        require(role in ('operator', 'viewer'), '조회 권한이 필요합니다.', status=403)
         return role
 
     def robot(role=Depends(actor)):
@@ -134,11 +149,47 @@ def create_app(data_dir='data', max_age=15, tokens=None, clock=None):
     def records(body: dict = Body(...), role=Depends(robot)):
         return store.record(role, body)
 
+    # ---------- 12/11: read-only operation records (dashboard, chatbot tools, QA) ----------
+    Since = Query(default=None, ge=0)
+    Until = Query(default=None, ge=0)
+    Limit = Query(default=100, ge=0, le=500)
+
+    @app.get('/api/v1/records/summary')
+    def records_summary(since: Optional[float] = Since, until: Optional[float] = Until, _=Depends(reader)):
+        return rec.summary(store, since, until)
+
+    @app.get('/api/v1/records/jobs')
+    def records_jobs(since: Optional[float] = Since, until: Optional[float] = Until, limit: int = Limit, _=Depends(reader)):
+        return rec.jobs(store, since, until, limit)
+
+    @app.get('/api/v1/records/picks')
+    def records_picks(since: Optional[float] = Since, until: Optional[float] = Until, limit: int = Limit,
+                      station: Optional[str] = Query(default=None, max_length=40),
+                      color: Optional[str] = Query(default=None, max_length=20),
+                      result: Optional[str] = Query(default=None, max_length=40), _=Depends(reader)):
+        return rec.picks(store, since, until, station, color, result, limit)
+
+    @app.get('/api/v1/records/pauses')
+    def records_pauses(since: Optional[float] = Since, until: Optional[float] = Until, limit: int = Limit, _=Depends(reader)):
+        return rec.pauses(store, since, until, limit)
+
+    @app.get('/api/v1/records/links')
+    def records_links(since: Optional[float] = Since, until: Optional[float] = Until, limit: int = Limit, _=Depends(reader)):
+        return rec.links(store, since, until, limit)
+
+    @app.get('/api/v1/records/runs')
+    def records_runs(since: Optional[float] = Since, until: Optional[float] = Until, limit: int = Limit, _=Depends(reader)):
+        return rec.runs(store, since, until, limit)
+
     static = Path(__file__).resolve().parents[1]/'static'
     app.mount('/static', StaticFiles(directory=static), name='static')
 
     @app.get('/')
     def index():
         return FileResponse(static/'index.html')
+
+    @app.get('/records')
+    def records_page():
+        return FileResponse(static/'records.html')
 
     return app

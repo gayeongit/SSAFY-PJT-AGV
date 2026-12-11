@@ -50,7 +50,7 @@ class Jet:
 
 
 def setup(tmp_path):
-    now=[1000];app=create_app(tmp_path,tokens={x:x for x in ('operator','supplier','collector')},clock=lambda:now[0])
+    now=[1000];app=create_app(tmp_path,tokens={x:x for x in ('operator','supplier','collector','viewer')},clock=lambda:now[0])
     client=TestClient(app);collector=Simulator(API(client,'collector'),'collector',tmp_path/'collector.json');collector.connect()
     jet=Jet();bridge=SupplierBridge(API(client,'supplier'),jet,tmp_path/'bridge.json','orange');bridge.connect();bridge.tick()
     s=app.state.store
