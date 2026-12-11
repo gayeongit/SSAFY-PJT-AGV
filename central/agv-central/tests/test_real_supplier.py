@@ -14,6 +14,11 @@ class API:
                          headers={'Authorization':'Bearer '+self.role})
         if r.status_code>=400:raise APIError(r.status_code,r.json())
         return r.json()
+    def upload(self,path,data,params,content_type='image/jpeg'):
+        r=self.c.post('/api/v1'+path,params=params,content=data,
+                      headers={'Authorization':'Bearer '+self.role,'Content-Type':content_type})
+        if r.status_code>=400:raise APIError(r.status_code,r.json())
+        return r.json()
 
 
 class Jet:
@@ -512,3 +517,91 @@ def test_pause_cause_codes():
     assert pause_cause('공급 AGV · 물건은 잡았지만 주행선 복귀 또는 운반 준비에 실패했습니다.')==('supplier','carrying')
     assert pause_cause('서버 재시작 · 상태 재확인 필요')==(None,'server_restart')
     assert pause_cause('공급 AGV · 집게 서보 응답 없음')==('supplier','robot_error')
+
+
+# ---------- 12/11: failure photos ----------
+import hashlib
+
+JPEG=b'\xff\xd8\xff\xe0'+b'photo'*50
+
+
+def photo_rig(tmp_path):
+    now,s,collector,jet,bridge=setup(tmp_path)
+    jid=s.snapshot()['job']['id']
+    files={1:JPEG,2:JPEG+b'2',3:b'\x89PNG'+b'x'*20}
+    acked=[]
+    original=jet.call
+    def call(path,body=None):
+        if path=='/record-ack':
+            jet.s['record_events']=[r for r in jet.s['record_events'] if r['event_id'] not in body['event_ids']];return {}
+        if path=='/photo-ack':
+            acked.extend(body['ids']);jet.s['photo_events']=[p for p in jet.s['photo_events'] if p['id'] not in body['ids']];return {}
+        return original(path,body)
+    def fetch(path):
+        pid=int(path.split('=')[1])
+        if pid not in files:raise APIError(404,{'message':'사진이 없습니다'})
+        return files[pid]
+    jet.call=call;jet.fetch=fetch
+    jet.s['record_events']=[dict(event_id='pick-fail-0001',kind='pick_attempt',run_id='run-0000001',job_id=jid,ts=1002.0,
+        data=dict(station='yellow',wanted=['blue'],result='not_found',reason_code='not_found'))]
+    jet.s['photo_events']=[dict(id=i,event_id='pick-fail-0001',name='%d.%s'%(i,'png' if i==3 else 'jpg'),size=len(b),
+                                sha256=hashlib.sha256(b).hexdigest()) for i,b in files.items()]
+    return now,s,jet,bridge,acked,files,jid
+
+
+def test_failure_photos_follow_their_record_and_are_acked(tmp_path):
+    now,s,jet,bridge,acked,files,jid=photo_rig(tmp_path)
+    bridge.tick()
+    assert acked==[1,2,3] and jet.s['photo_events']==[]
+    stored=rows(tmp_path,'SELECT * FROM photos ORDER BY name')
+    assert [(p['name'],p['kind'],p['job_id'],p['size']) for p in stored]==[
+        ('1.jpg','pick_attempt',jid,len(files[1])),('2.jpg','pick_attempt',jid,len(files[2])),('3.png','pick_attempt',jid,len(files[3]))]
+    assert (tmp_path/'photos'/stored[0]['file']).read_bytes()==files[1]
+    # a lost ACK sends the same photo again: kept once
+    assert s.store_photo('supplier','pick-fail-0001','1.jpg',hashlib.sha256(files[1]).hexdigest(),files[1])['duplicate']
+    assert len(rows(tmp_path,'SELECT * FROM photos'))==3
+    assert s.snapshot()['stock']['counts']['blue']==1 and s.snapshot()['job']['status']=='running'
+
+
+def test_photo_waits_for_its_record_and_for_central(tmp_path):
+    now,s,jet,bridge,acked,files,jid=photo_rig(tmp_path)
+    records=jet.s['record_events'];jet.s['record_events']=[]
+    bridge.tick()
+    assert acked==[] and len(jet.s['photo_events'])==3            # record not in yet: kept
+    jet.s['record_events']=records
+    real=bridge.central.upload
+    def busy(*a,**k):raise APIError(503,{'message':'busy'})
+    bridge.central.upload=busy;bridge.tick()
+    assert acked==[] and len(jet.s['photo_events'])==3            # central busy: kept
+    bridge.central.upload=real;bridge.tick()
+    assert acked==[1,2,3]
+
+
+def test_damaged_or_missing_photo(tmp_path):
+    now,s,jet,bridge,acked,files,jid=photo_rig(tmp_path)
+    files[1]=b'\xff\xd8\xff damaged on the way'
+    del files[2]
+    bridge.tick()
+    assert acked==[]                                              # checksum mismatch: fetch again next tick
+    files[1]=JPEG;bridge.tick()
+    assert acked==[1,2,3]                                         # deleted on the robot: acked without a photo
+    assert [p['name'] for p in rows(tmp_path,'SELECT name FROM photos ORDER BY name')]==['1.jpg','3.png']
+
+
+def test_photo_upload_is_checked(tmp_path):
+    now,s,jet,bridge,acked,files,jid=photo_rig(tmp_path)
+    bridge.tick()
+    api=bridge.central
+    def up(name,data,sha=None,event='pick-fail-0001',role='supplier'):
+        try:
+            API(api.c,role).upload('/robots/me/photos',data,dict(event_id=event,name=name,sha256=sha or hashlib.sha256(data).hexdigest()))
+            return 200
+        except APIError as exc:return exc.status
+    assert up('9.jpg',JPEG,sha='0'*64)==422                       # checksum
+    assert up('9.jpg',b'<html>not a photo')==422                  # not a JPEG
+    assert up('../x.jpg',JPEG)==422                                # file name
+    assert up('9.jpg',JPEG,role='operator')==403
+    assert up('1.jpg',JPEG+b'other')==409                          # same name, different content
+    assert up('9.jpg',JPEG,event='run-start-none')==409            # no such record
+    big=b'\xff\xd8\xff'+b'x'*(1_000_001)
+    assert up('9.jpg',big)==413

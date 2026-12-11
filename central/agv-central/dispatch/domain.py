@@ -1,5 +1,7 @@
 """Transactional request, stock, handoff-zone and assembly state machine."""
+import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -115,6 +117,11 @@ class Store:
               id INTEGER PRIMARY KEY AUTOINCREMENT, robot TEXT NOT NULL, station TEXT NOT NULL, at REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS pick_attempts_job ON pick_attempts(job_id);
             CREATE INDEX IF NOT EXISTS pauses_job ON pauses(job_id);
+            CREATE TABLE IF NOT EXISTS photos (
+              id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, robot TEXT NOT NULL, kind TEXT NOT NULL,
+              job_id TEXT, run_id TEXT, name TEXT NOT NULL, file TEXT NOT NULL, size INTEGER NOT NULL,
+              sha256 TEXT NOT NULL, ts REAL NOT NULL, UNIQUE(event_id, name));
+            CREATE INDEX IF NOT EXISTS photos_ts ON photos(ts);
             ''')
             if 'available_at' not in {r['name'] for r in db.execute('PRAGMA table_info(units)')}:
                 db.execute('ALTER TABLE units ADD COLUMN available_at REAL NOT NULL DEFAULT 0')
@@ -754,4 +761,40 @@ class Store:
                             text(data.get('color'), 20), text(data.get('result'), 40) or 'unknown',
                             text(data.get('reason_code'), 40) or text(data.get('result'), 40) or 'unknown',
                             text(data.get('detail'), 300) or '', number(data.get('duration_s')), ts))
+        return {'ok': True, 'duplicate': False}
+
+    PHOTO_MAX_BYTES = 1_000_000
+    PHOTO_KINDS = ('pick_attempt', 'lap_fail')
+
+    def photo_dir(self):
+        return Path(self.path).parent/'photos'
+
+    def store_photo(self, actor, event_id, name, sha256, data):
+        """12/11: one failure photo for a record already received (pick attempt or lap failure).
+        The file is written under photos/<day>/ before its row, so a listed photo always exists.
+        Idempotent by (event_id, name) + checksum."""
+        require(isinstance(event_id, str) and 8 <= len(event_id) <= 128, '이벤트 ID 오류', status=422)
+        require(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,40}\.(jpg|png)', name or ''), '사진 이름 오류', status=422)
+        require(isinstance(sha256, str) and re.fullmatch(r'[0-9a-f]{64}', sha256 or ''), '체크섬 형식 오류', status=422)
+        require(0 < len(data) <= self.PHOTO_MAX_BYTES, '사진 크기 오류', status=422)
+        require(hashlib.sha256(data).hexdigest() == sha256, '체크섬이 맞지 않습니다.', 'checksum', status=422)
+        png = name.endswith('.png')
+        require(data[:4] == b'\x89PNG' if png else data[:3] == b'\xff\xd8\xff', '사진 형식 오류', status=422)
+        with self.tx() as db:
+            event = db.execute('SELECT actor,kind,job_id,run_id FROM events WHERE event_id=?', (event_id,)).fetchone()
+            require(event is not None, '기록이 아직 없습니다.', 'record_missing', status=409)
+            require(event['actor'] == actor and event['kind'] in self.PHOTO_KINDS, '사진을 붙일 수 없는 기록입니다.', status=422)
+            old = db.execute('SELECT sha256 FROM photos WHERE event_id=? AND name=?', (event_id, name)).fetchone()
+            if old:
+                require(old['sha256'] == sha256, '같은 사진 이름의 내용이 다릅니다.', 'idempotency')
+                return {'ok': True, 'duplicate': True}
+            now = self.clock()
+            rel = '%s/%s_%s' % (time.strftime('%Y%m%d', time.localtime(now)), event_id, name)
+            target = self.photo_dir()/rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix('.part')
+            tmp.write_bytes(data)
+            tmp.replace(target)
+            db.execute('INSERT INTO photos(event_id,robot,kind,job_id,run_id,name,file,size,sha256,ts) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                       (event_id, actor, event['kind'], event['job_id'], event['run_id'], name, rel, len(data), sha256, now))
         return {'ok': True, 'duplicate': False}

@@ -30,3 +30,18 @@ class Client:
             except (ValueError, UnicodeDecodeError):
                 data = {'message': 'API 오류 '+str(exc.code)}
             raise APIError(exc.code, data)
+
+    def upload(self, path, data, params, content_type='image/jpeg'):
+        """12/11: raw file body (failure photo) with its fields in the query string."""
+        from urllib.parse import urlencode
+        req = urllib.request.Request(self.url+'/api/v1'+path+'?'+urlencode(params), data=data,
+            headers={'Authorization': 'Bearer '+self.key, 'Content-Type': content_type}, method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=max(self.timeout, 15)) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            try:
+                body = json.load(exc)
+            except (ValueError, UnicodeDecodeError):
+                body = {'message': 'API 오류 '+str(exc.code)}
+            raise APIError(exc.code, body)
