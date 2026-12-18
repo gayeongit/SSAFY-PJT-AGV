@@ -117,7 +117,7 @@ class LookAround:
     def start(self, payload):
         request_id = self._request_id(payload)
         direction = payload.get('direction')
-        if 'direction' in payload and direction not in ('center', 'left', 'right', 'warehouse',
+        if 'direction' in payload and direction not in ('center', 'left', 'right', 'warehouse', 'loading_view',
                                                         'warehouse_teach', 'tilt_up', 'tilt_down',
                                                         'carry_raise', 'carry_return') + tuple(STACK_COMMANDS):
             raise ValueError('지원하지 않는 카메라 동작입니다.')
@@ -531,9 +531,15 @@ class LookAround:
                     return
                 warehouse_job = direction in ('warehouse', 'warehouse_teach')
                 bus = self.bus_factory
-                if warehouse_job or combined_center:
+                if warehouse_job or combined_center or direction == 'loading_view':
                     bus = self.warehouse_bus_factory or bus
                 motion = self.motion_factory(bus_factory=bus, cancel=cancel, emit=lambda _: None)
+                if direction == 'loading_view':
+                    result = motion.loading_view(front_pan_deg, other_front_pan_deg=other_front_pan_deg)
+                    observe(1, direction)
+                    with self._lock:
+                        job.update(result)
+                    return
                 if direction == 'warehouse':
                     self._align_warehouse(job, cancel, motion, front_pan_deg, other_front_pan_deg, next_frame)
                     return
@@ -563,7 +569,8 @@ class LookAround:
             with self._lock:
                 if phase == 'done':
                     if direction not in ('carry_raise', 'carry_return') and direction not in STACK_COMMANDS:
-                        job['side'] = 'right' if direction in ('warehouse', 'warehouse_teach') else (direction or 'center')
+                        job['side'] = ('right' if direction in ('warehouse', 'warehouse_teach')
+                                       else 'left' if direction == 'loading_view' else (direction or 'center'))
                     if cancel.is_set() and not job.get('reference_written'):
                         phase = 'stopped'
                 job.update(busy=False, phase=phase, error=error, error_code=error_code)

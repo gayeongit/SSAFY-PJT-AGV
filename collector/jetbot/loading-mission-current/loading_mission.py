@@ -17,11 +17,17 @@ if (HERE.parent / 'look-around' / 'app').is_dir():
     sys.path.insert(0, str(HERE.parent / 'loading-test'))
 else:
     sys.path.insert(0, str(HERE.parent))
+if (HERE/'control_diagnostics.py').is_file():
+    sys.path.insert(0,str(HERE))
+
+from control_diagnostics import control_stop_fields, observe_control_failures
 
 
 class Stop(RuntimeError):
-    def __init__(self, code, message):
-        self.code = code
+    def __init__(self, code, message, *, details=None):
+        self.code=code
+        if details is not None:
+            self.details=details
         super().__init__(message)
 
 
@@ -39,9 +45,10 @@ class PickTargetLost(Stop):
 
 class JawLateralTrim(Stop):
     """An open, supported cube needs its measured sideways error corrected."""
-    def __init__(self,mm):
+    def __init__(self,mm,*,near_base_realign=False):
         super().__init__('JAW_CENTER_NOT_VERIFIED','집게와 큐브의 좌우 중심이 아직 맞지 않습니다.')
         self.mm=float(mm)
+        self.near_base_realign=near_base_realign
 
 
 class Slot(NamedTuple):
@@ -60,6 +67,17 @@ def transfer(robot, source, dest, emit, selected=None):
 
 def pick_from_source(robot, source, dest, emit, selected=None):
     if source=='warehouse' and hasattr(robot,'pick_from_warehouse'):
+        if selected is None and hasattr(robot,'detect_warehouse_cube'):
+            emit('mission_stage',stage='warehouse_align')
+            face=getattr(robot,'face_warehouse',None)
+            if face is None:
+                robot.view('warehouse')
+            else:
+                face()
+            emit('mission_stage',stage='recognize_cube')
+            first=robot.detect_warehouse_cube()
+            emit('mission_stage',stage='grasp_cube')
+            return robot.pick_from_warehouse(dest,emit,first=first)
         return robot.pick_from_warehouse(dest,emit,selected)
     # Preflight happens before the first closing command, including on retry.
     if selected is None:
@@ -89,8 +107,11 @@ def pick_from_source(robot, source, dest, emit, selected=None):
 
 def deliver(robot,source,dest,hold,emit):
     # A transport failure is not a grasp retry. A dropped object could be anywhere.
+    emit('mission_stage',stage='lift_to_transport')
     robot.raise_for_transport(hold)
+    emit('mission_stage',stage='align_loading_zone',dest=dest)
     robot.view(dest, hold=hold)
+    emit('mission_stage',stage='stack_cube',dest=dest)
     record = robot.place(dest, hold)
     emit('placed', source=source, dest=dest, evidence=record)
     return record
@@ -227,7 +248,7 @@ def main(argv=None):
         if isinstance(data, (list,tuple)):
             return [public(v) for v in data]
         return data
-    with args.log.open('x', encoding='utf-8', buffering=1) as log:
+    with args.log.open('x',encoding='utf-8',buffering=1) as log, observe_control_failures(lambda *a,**kw:emit(*a,**kw)):
         def emit(event, **data):
             row = {'event': event, 'seconds': round(time.monotonic()-start, 3), **data}
             line = json.dumps(public(row), ensure_ascii=False)
@@ -254,7 +275,7 @@ def main(argv=None):
             emit('finished', **result)
             return 0
         except (Stop, OSError, RuntimeError, ValueError, InterruptedError) as err:
-            emit('stopped', code=getattr(err, 'code', 'STOPPED'), reason=str(err))
+            emit('stopped',code=getattr(err,'code','STOPPED'),**control_stop_fields(err))
             return 2
 
 

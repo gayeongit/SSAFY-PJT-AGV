@@ -6,10 +6,51 @@
     344
   ],
   "warehouse_pan": 970,
+  "warehouse_pick_pan": 940,
+  "warehouse_pick_frame": {
+    "pan_tick": 940, "pan_tolerance": 5, "tilt_ticks": [617, 635],
+    "axis_x_mm": 15.281, "radius_origin_mm": 63.271, "height_origin_mm": 108.672,
+    "median_error_mm": [1.270, 0.903], "samples": 26, "runs": 16
+  },
   "warehouse_tilt": 621,
   "warehouse_near_tilts": [639, 643],
   "warehouse_near_min_radial_mm": 133,
   "warehouse_use_metric_midface": true,
+  "warehouse_open_reach_extra_mm": 5,
+  "warehouse_level_reach_lower_cap_mm": 150.0,
+  "warehouse_midface_forward_bias_mm": 1.5,
+  "warehouse_midface_lower_bias_mm": 1.0,
+  "warehouse_grip_offset_mm": {"forward": 5.0, "down": 5.0},
+  "warehouse_right_jaw_height_calibration": {
+    "id": "right-jaw-ruler-630-2026-12-09-v2",
+    "pan_tick": 935,
+    "observed_pan_ticks": [935, 936],
+    "tilt_tick": 630,
+    "jaw_tick": 472,
+    "preferred_contact_mm": 18,
+    "shoulder_ticks": [858, 879],
+    "elbow_ticks": [511, 527],
+    "warehouse_reacquired_view": {
+      "pan_ticks": [925, 984],
+      "tilt_ticks": [627, 633],
+      "elbow_ticks": [511, 541],
+      "raw_endpoint_margin_mm": 0.6
+    },
+    "samples": [
+      {"raw_screw_mm": 7.53813, "ruler_screw_mm": 20, "ruler_contact_mm": 18},
+      {"raw_screw_mm": 9.39045, "ruler_screw_mm": 23, "ruler_contact_mm": 21},
+      {"raw_screw_mm": 16.46, "ruler_screw_mm": 27, "ruler_contact_mm": 24},
+      {"raw_screw_mm": 17.14, "ruler_screw_mm": 28, "ruler_contact_mm": 27}
+    ]
+  },
+  "warehouse_side_grip_attempt": {"clearance_mm": 0.5, "lateral_mm": 3.0},
+  "warehouse_open_approach_lateral_max_mm": 25.0,
+  "warehouse_stationary_lateral_trim_max_mm": 3.0,
+  "warehouse_open_realign_floor_tolerance_mm": 2.5,
+  "warehouse_pick_rear_bias_mm": 5.0,
+  "warehouse_try_reachable_grip": true,
+  "warehouse_metric_reverse_alignment": true,
+  "warehouse_far_chassis_approach": true,
   "zone1_lipless_layer2_reference": {
     "zone": 1,
     "layer": 2,

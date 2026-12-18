@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler,HTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
 
+from control_diagnostics import control_stop_fields, observe_control_failures
 from loading_mission import Slot,Stop,deliver,transfer
 
 HERE=Path(__file__).resolve().parent
@@ -110,7 +111,7 @@ def legacy_place_cube(color,zone,layer,profile=PROFILE,log=None,bot_factory=None
         if isinstance(v,(list,tuple)):
             return [public(q) for q in v]
         return v
-    with log.open('x',encoding='utf-8',buffering=1) as stream:
+    with log.open('x',encoding='utf-8',buffering=1) as stream, observe_control_failures(lambda *a,**kw:emit(*a,**kw)):
         def emit(event,**data):
             row=public(dict(event=event,seconds=round(time.monotonic()-start,3),**data))
             stream.write(json.dumps(row,ensure_ascii=False)+'\n')
@@ -260,14 +261,33 @@ def legacy_place_cube(color,zone,layer,profile=PROFILE,log=None,bot_factory=None
             return dict(status='placed',color=color,zone=zone,layer=layer,log=log.name,evidence=evidence)
         except (Stop,OSError,RuntimeError,ValueError,InterruptedError) as e:
             code=getattr(e,'code','STOPPED')
-            emit('stopped',code=code,reason=str(e))
-            return dict(status='stopped',code=code,reason=str(e),log=log.name)
+            error_fields=control_stop_fields(e)
+            emit('stopped',code=code,**error_fields)
+            return dict(status='stopped',code=code,log=log.name,**error_fields)
 
 
 def place_cube(color, zone, layer, **options):
     """Public Python entry point for any taught red, green or blue destination."""
     from cube_transfer import execute
     return execute(color, zone, layer, **options)
+
+
+def warehouse_view(**options):
+    """Open the jaws, raise the arm and verify the warehouse view without picking."""
+    from cube_transfer import execute
+    return execute(None,None,None,warehouse_view_only=True,**options)
+
+
+def loading_zone_approach(zone, layer=1, color='red', **options):
+    """Position an already-held cube above a taught slot without releasing it."""
+    from cube_transfer import execute
+    return execute(color,zone,layer,loading_approach_only=True,**options)
+
+
+def place_held_cube(color, zone, layer, **options):
+    """Align and place a verified held cube from the raised loading-side view."""
+    from cube_transfer import execute
+    return execute(color,zone,layer,held_placement_only=True,**options)
 
 
 def handler(run):
@@ -315,7 +335,7 @@ def handler(run):
             except ValueError as e:
                 status,result=400,dict(status='invalid',reason=str(e))
             except Stop as e:
-                status,result=409,dict(status='stopped',code=e.code,reason=str(e))
+                status,result=409,dict(status='stopped',code=e.code,**control_stop_fields(e))
             finally:
                 admission.release()
             self.reply(status,result)

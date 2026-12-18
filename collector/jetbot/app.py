@@ -2,6 +2,7 @@
 """Camera dashboard and bounded gripper tests for Jetson Nano (Python 3.6+)."""
 import argparse
 import base64
+import builtins
 import importlib.util
 import json
 import os
@@ -25,7 +26,7 @@ from color_grab import ColorGraspController
 from line_vision import detect_line
 from line_follow import LineFollower
 from look_around import LookAround, load_view_left, load_view_tilt
-from look_hardware import chassis_ownership, new_pan_bus, new_warehouse_bus
+from look_hardware import chassis_ownership, new_pan_bus, new_servo_bus, new_warehouse_bus
 from shoulder_control import ShoulderControl
 
 
@@ -45,14 +46,36 @@ class DashboardCubeDetector:
         self.loaded=None
         self.shared=None
 
+    @staticmethod
+    def load_release_module(name,path,release_imports=None):
+        spec=importlib.util.spec_from_file_location(name,str(path))
+        mod=importlib.util.module_from_spec(spec)
+        if release_imports is not None:
+            # Scope imports to this detector only. Existing threads and
+            # already-loaded release code keep their own module instances.
+            def release_import(module,globals=None,locals=None,fromlist=(),level=0):
+                if level==0 and module in release_imports:
+                    dependency=release_imports[module]
+                    if dependency is None:
+                        raise ImportError('Missing detector release dependency: '+module)
+                    return dependency
+                return builtins.__import__(module,globals,locals,fromlist,level)
+            mod.__dict__['__builtins__']=dict(vars(builtins),__import__=release_import)
+        spec.loader.exec_module(mod)
+        return mod
+
     def observe(self, frame, jpeg):
         path=self.link.resolve()/'cube_instances.py'
         if path!=self.loaded:
             shared=None
             if path.is_file():
-                spec=importlib.util.spec_from_file_location('_active_dashboard_cube_instances',str(path))
-                mod=importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
+                # Both files use the same resolved release directory even if
+                # the active symlink changes again while they are loading.
+                diagnostics=path.with_name('control_diagnostics.py')
+                module=(self.load_release_module('_active_dashboard_control_diagnostics',diagnostics)
+                        if diagnostics.is_file() else None)
+                mod=self.load_release_module('_active_dashboard_cube_instances',path,
+                                             release_imports={'control_diagnostics':module})
                 shared=mod.detect_dashboard_cubes
             self.loaded,self.shared=path,shared
         if self.shared is None:
@@ -219,6 +242,17 @@ def require_grasp_clear(grasp):
         if grasp.state['busy'] or grasp.state['phase'] in ('HOLDING_UNVERIFIED', 'PREGRASP_REACHED'):
             raise GraspError('GRASP_ACTIVE', '잡기 동작을 마치거나 잡기 정지를 누른 뒤 다시 시도하세요.')
 
+def require_jog_clearance():
+    from center_alignment import at_travel_height
+    bus = new_servo_bus(())
+    bus.open()
+    try:
+        if (not at_travel_height(bus.read2(2,56), bus.read2(3,56))
+                or any(bus.read1(axis,40)!=1 for axis in (2,3))):
+            raise GraspError('JOG_ARM_LOW', '수동 전후진 전에 중앙 정렬로 팔을 벽보다 높은 자세에 올려 주세요.')
+    finally:
+        bus.close()
+
 
 def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, look=None, shoulder=None, cube_jobs=None):
     # Serialize admission only; stop and heartbeat requests always bypass it.
@@ -253,10 +287,11 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
             elif path == '/api/drive/status' and drive is not None:
                 self.send_json(200, drive.get_status())
                 return
-            elif path == '/api/look-around/status' and look is not None:
+            elif path in ('/api/look-around/status', '/api/loading-view/status') and look is not None:
                 self.send_json(200, look.status())
                 return
-            elif path == '/api/place-cube/status' and cube_jobs is not None:
+            elif path in ('/api/place-cube/status','/api/warehouse-view/status',
+                          '/api/loading-zone/approach/status') and cube_jobs is not None:
                 self.send_json(200, cube_jobs.status())
                 return
             elif path in ('/', '/index.html'):
@@ -275,13 +310,18 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                        for name in ('connect', 'step', 'stop', 'disconnect')}
             action = actions.get(self.path)
             grasp_action = grasp_actions.get(self.path) if grasp is not None else None
-            drive_actions = {('/api/drive/' + name): name for name in ('start', 'heartbeat', 'stop')}
+            drive_actions = {('/api/drive/' + name): name for name in ('start', 'heartbeat', 'stop', 'jog')}
             drive_action = drive_actions.get(self.path) if drive is not None else None
-            look_actions = {'/api/look-around/start':'start', '/api/look-around/stop':'stop'}
+            look_actions = {'/api/look-around/start':'start', '/api/look-around/stop':'stop',
+                            '/api/loading-view':'start'}
+            loading_view = self.path == '/api/loading-view'
             look_action = look_actions.get(self.path) if look is not None else None
             shoulder_step = self.path == '/api/arm/step' and shoulder is not None
             shoulder_stop = self.path == '/api/arm/stop' and shoulder is not None
-            cube_action = {'/api/place-cube':'start','/api/place-cube/stop':'stop'}.get(self.path) if cube_jobs else None
+            cube_actions={'/api/place-cube':'start','/api/place-cube/stop':'stop',
+                          '/api/loading-zone/approach':'loading_approach','/api/loading-zone/approach/stop':'stop',
+                          '/api/warehouse-view':'warehouse_view','/api/warehouse-view/stop':'stop'}
+            cube_action=cube_actions.get(self.path) if cube_jobs is not None else None
             if not any((action, grasp_action, drive_action, look_action, shoulder_step, shoulder_stop, cube_action)):
                 self.send_json(404, {'error': '지원하지 않는 API입니다.'})
                 return
@@ -296,16 +336,22 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                 payload = json.loads(self.rfile.read(length).decode('utf-8'))
                 if not isinstance(payload, dict):
                     raise ValueError('JSON 객체가 필요합니다.')
+                if loading_view:
+                    if set(payload) != {'request_id'}:
+                        raise ValueError('적재장소 보기에는 요청 ID만 전달해 주세요.')
+                    payload = dict(payload, direction='loading_view')
                 if cube_action == 'stop':
                     self.send_json(200, cube_jobs.stop(payload))
                     return
-                if cube_action == 'start':
+                if cube_action in ('start','warehouse_view','loading_approach'):
                     with admission:
                         require_stationary(drive, gripper)
                         require_grasp_clear(grasp)
                         if look is not None and look.status()['busy']:
                             raise GraspError('CAMERA_BUSY', '카메라가 움직이는 중입니다.')
-                        result = cube_jobs.start(payload)
+                        start=getattr(cube_jobs,{'start':'start','warehouse_view':'start_warehouse',
+                                                'loading_approach':'start_loading_approach'}[cube_action])
+                        result=start(payload)
                         if look is not None:
                             look.chassis_moved()
                     self.send_json(202, result)
@@ -338,18 +384,20 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                     if look_action:
                         return (202 if look_action == 'start' else 200), getattr(look, look_action)(payload)
                     if drive_action:
+                        if drive_action == 'jog':
+                            require_stationary(drive, gripper)
                         if drive_action == 'stop' and payload.get('cause', 'user') == 'user':
                             if cube_jobs is not None:
                                 cube_jobs.stop()
                             if look is not None:
                                 view = look.status()
-                                if view.get('busy') and (view.get('direction') in ('center', 'warehouse', 'carry_raise', 'carry_return')
+                                if view.get('busy') and (view.get('direction') in ('center', 'warehouse', 'loading_view', 'carry_raise', 'carry_return')
                                                          or view.get('direction') in STACK_COMMANDS):
                                     look.stop({'request_id':view['request_id']})
                             if grasp is not None and grasp.state.get('phase') == 'COLOR_GRAB_RUNNING':
                                 grasp.stop()
                         result = drive.submit(drive_action, payload)
-                        if look is not None and drive_action == 'start' and result.get('running'):
+                        if look is not None and (drive_action == 'jog' or drive_action == 'start' and result.get('running')):
                             look.chassis_moved()
                         return 200, result
                     if grasp_action:
@@ -361,7 +409,7 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                         return (202 if status.get('job_id') else 200), status
                     return (202 if action == 'step' else 200), gripper.submit(action, payload)
 
-                needs_admission = (look_action == 'start' or drive_action == 'start'
+                needs_admission = (look_action == 'start' or drive_action in ('start', 'jog')
                                    or action in ('connect', 'step')
                                    or grasp_action in ('grab', 'move_optimization', 'select_target', 'object_detection'))
                 if needs_admission:
@@ -370,7 +418,7 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                             raise GraspError('CONTROL_BUSY', '큐브를 옮기는 중입니다.')
                         if look is not None and not look_action and look.status()['busy']:
                             raise GraspError('CAMERA_BUSY', '카메라가 방향을 잡는 중입니다. 완료되거나 정지한 뒤 다시 시도하세요.')
-                        if grasp is not None and (drive_action == 'start' or action in ('connect', 'step')):
+                        if grasp is not None and (drive_action in ('start', 'jog') or action in ('connect', 'step')):
                             require_grasp_clear(grasp)
                         response = dispatch()
                 else:
@@ -411,7 +459,7 @@ def main():
     gripper = GripperController()
     grasp = ColorGraspController(worker.grasp_frame)
     shoulder = ShoulderControl(ArmModel(grasp.config))
-    drive = LineFollower(worker.drive_snapshot, ownership_factory=chassis_ownership)
+    drive = LineFollower(worker.drive_snapshot, ownership_factory=chassis_ownership, jog_guard=require_jog_clearance)
     worker.drive = drive
     grasp.activity_guard = lambda: require_stationary(drive, gripper)
     def camera_can_move():

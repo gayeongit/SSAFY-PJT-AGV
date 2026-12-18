@@ -21,6 +21,7 @@ TOLERANCE = 5                # about 1.06 degrees; require stable feedback
 TICKS_PER_DEGREE = 850.0 / 180.0
 LIMITS = {1: (-80.0, 80.0), 5: (-45.0, 25.0)}
 LOOK_SPAN = 90.0             # dashboard camera views, relative to the recorded front heading
+RIGHT_VIEW_START_MIN_TICK = 30
 TILT_STEP = 5.0
 NEUTRAL_TILT = 512
 LOOK_VIEWS = ((1, 'right'), (1, 'left'), (2, 'right'), (2, 'left'))
@@ -28,6 +29,7 @@ WAREHOUSE_INWARD_DEG = 16.
 WAREHOUSE_TILT_RECOVERY_DEG = 10.
 WAREHOUSE_TILT_DEG = (25., 10., -5., -20., -35., -45.)
 WAREHOUSE_REFINEMENTS = 4
+LOADING_VIEW_TILT = 618  # Same floor framing used for the measured zone-1 descent.
 
 
 def angle(position):
@@ -153,9 +155,9 @@ class CameraMotion:
         left = self.left_pan_provider() if self.left_pan_provider is not None else None
         return _look_targets(front_pan_deg, left)
 
-    def _check_extended_left_pose(self):
+    def _check_raised_pan_pose(self):
         if not (596 <= self.read(2) <= 606 and 342 <= self.read(3) <= 350):
-            raise RuntimeError('더 왼쪽으로 돌리기 전에 팔을 확인된 높은 자세로 올려 주세요.')
+            raise RuntimeError('회전하기 전에 팔을 벽을 넘을 수 있는 높은 자세로 올려 주세요.')
 
     def read(self, sid):
         p = self.bus.read2(sid, 56)
@@ -379,9 +381,14 @@ class CameraMotion:
         stage = 'look_' + direction
         combined_center = direction == 'center' and center_tilt_deg is not None
         with self._session(recovery_allowed=combined_center) as start:
-            # An endpoint may settle a few ticks past its command. Allow moving
-            # back from that measured pose; the EEPROM bounds remain strict.
-            _check_look_start(start[1], targets, TOLERANCE, other_front_pan_deg)
+            # Loading placement can start left of the ordinary viewing range.
+            # Right view can return from there within the EEPROM bounds.
+            returning_from_loading = direction == 'right' and start[1] < targets['left'] - TOLERANCE
+            if direction == 'right' and start[1] < RIGHT_VIEW_START_MIN_TICK:
+                raise ValueError('오른쪽 보기 시작 회전축이 {}눈금입니다. 하한은 {}눈금입니다.'.format(
+                    start[1], RIGHT_VIEW_START_MIN_TICK))
+            if not returning_from_loading:
+                _check_look_start(start[1], targets, TOLERANCE, other_front_pan_deg)
             goal = {1: targets[direction], 5: start[5]}
             extended_left = (direction == 'left' and targets['left'] < _look_targets(front_pan_deg)['left'])
             if combined_center:
@@ -398,17 +405,36 @@ class CameraMotion:
                 return self.move(stage, goal)
             holding = (abs(start[1] - goal[1]) <= TOLERANCE and self.bus.read1(1, 40) == 1
                        and self.bus.read2(1, 42) == goal[1])
-            if extended_left and not holding:
-                self._check_extended_left_pose()
+            monitor = self._check_raised_pan_pose if extended_left and not holding else None
+            if monitor is not None:
+                monitor()
             if holding:
                 self.guard(goal)
                 self.prepared.add(1)
             else:
                 self._prepare((1,), [(stage, goal)])
-            result = self.move(stage, goal, (1,), already_holding=holding,
-                               monitor=self._check_extended_left_pose if extended_left and not holding else None)
+            result = self.move(stage, goal, (1,), already_holding=holding, monitor=monitor)
             self.check_cancel()
             return result
+
+    def loading_view(self, front_pan_deg, *, other_front_pan_deg=None):
+        """Use the saved left bearing and frame the loading floor without driving."""
+        targets = self._fixed_targets(front_pan_deg)
+        left = targets['left']
+        with self._session() as start:
+            if not 925 <= start[1] <= 984:  # The verified warehouse look also goes past the road sweep.
+                _check_look_start(start[1], targets, TOLERANCE, other_front_pan_deg)
+            needs_pan = abs(start[1] - left) > TOLERANCE
+            final = {1: left if needs_pan else start[1], 5: LOADING_VIEW_TILT}
+            self.guard(final)
+            if needs_pan:
+                self._check_raised_pan_pose()
+                turn = {1: left, 5: start[5]}
+                self._prepare((1,), [('loading_view_left', turn)])
+                result = self.move('loading_view_left', turn, (1,), monitor=self._check_raised_pan_pose)
+                final[1] = result['positions'][1]
+            self._prepare((5,), [('loading_view', final)], speed=90)
+            return self.move('loading_view', final, (5,))
 
     def tilt_direction(self, direction):
         if direction not in ('tilt_up', 'tilt_down'):

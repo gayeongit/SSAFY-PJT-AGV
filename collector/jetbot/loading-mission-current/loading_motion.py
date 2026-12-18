@@ -1,16 +1,22 @@
 """Checked physical adapter for loading_mission. Uses the installed JetBot drivers."""
 import base64
+from collections import deque
 from contextlib import ExitStack
+from itertools import chain
 import json
 import math
 from pathlib import Path
+from socket import timeout as SocketTimeout
 import time
+from urllib.error import URLError
+from urllib.request import urlopen
 
 import cv2
 import numpy as np
 
 from camera_motion import CameraMotion
-from center_alignment import at_travel_height
+from center_alignment import TRAVEL_BAND as CENTER_BAND
+from control_diagnostics import collect_control_rejections
 from grasp_hardware import Executor, angle, ticks
 from grasp_kinematics import ArmModel
 from line_follow import load_robot
@@ -24,16 +30,131 @@ HERE = Path(__file__).resolve().parent
 CONFIG = (HERE.parent/'grasp_calibration.json' if (HERE.parent/'grasp_calibration.json').exists()
           else HERE.parent/'look-around'/'app'/'grasp_calibration.json')
 LOAD = (260,345,265,218,218)
+ARM_PROGRESS_LIMIT_S = 3.0
+# The loading API tolerates more elbow travel than standalone centering.
+TRAVEL_BAND = (CENTER_BAND[0], (CENTER_BAND[1][0], 360))
+
+
+def at_travel_height(shoulder, elbow):
+    return all(lo <= v <= hi for v, (lo, hi) in zip((shoulder, elbow), TRAVEL_BAND))
+
+
+# Stationary, empty, already facing the warehouse. Never for a road crossing.
+WAREHOUSE_SURVEY_BAND = ((TRAVEL_BAND[0][0],650),TRAVEL_BAND[1])
+SEAT_POSITION_TOLERANCE_MM = (1.7, 1.5)
+SEAT_DESCENT_TICK_LIMIT = 7
+GRIP_OFFSET_TICK_LIMIT = 10
+GRIP_REFERENCE_HEIGHT_MM = 3.
+PROBE_HEIGHT_LIMIT_MM = 4.
+GRIP_OFFSET_ELBOW_RATE = 74
+GRIP_OFFSET_SHOULDER_RECOIL_TICKS = 5
+EMPTY_RISE_REDRIVE_RATE = 96
+JAW_CONTACT_CONFIRM_SAMPLES = 2
+JAW_CONTACT_TIMEOUT_S = 2.7
+PICK_GRIP_SETTLE_SECONDS = .5
+NEAR_PROBE_TRIM_MIN_RADIAL_MM = 130.
 ZONE2_FLOOR = Slot(2,1)
 ZONE2_DEPTH_TOL = 1.
 ZONE2_WALL_MIN = 1.
+TRANSPORT_VIEW_AXES=('center_x_px','bottom_y_px','tilt_deg')
+DRIVE_STATUS_ENDPOINT='/api/drive/status'
+DRIVE_STATUS_TIMEOUT_S=2.
+FINAL_PICK_SHOULDER_RECOIL_TICKS=2
+WAREHOUSE_MIDFACE_DESCENT_RETRIES=3
+WAREHOUSE_CARRY_PAN_MAX=985
+WAREHOUSE_SHOULDER_CARRY_MIN_MM=30.
+WAREHOUSE_PICK_TRACKING_FRAMES=2
+LOADING_SYMBOL_MAX_STEP_PX=70.
+LOADING_NEIGHBOR_STEP_PX=18.
+LOADING_WALL_TARGET_TOLERANCE_PX=23.
+TRANSPORT_VIEW_AXIS_LABELS=dict(center_x_px='가로 위치',bottom_y_px='밑변 높이',tilt_deg='기울기')
+TRANSPORT_POSE_AXIS_LABELS=dict(pan='회전축',shoulder='어깨',elbow='팔꿈치',jaw='집게',camera_tilt='카메라 기울기')
+CARGO_REJECTION_LABELS=dict(
+    cargo_pose_drift='관절 위치 변화가 허용 눈금을 넘었습니다.',
+    cargo_box_missing='운반 영상에서 큐브 영역이 검출되지 않았습니다.',
+    cargo_width_outside_window='영상에서 검출한 큐브 폭이 검색 범위를 벗어났습니다.',
+    cargo_edge_coverage_low='큐브 밑변에 해당하는 유효 영상 구간이 부족합니다.',
+    cargo_edge_samples_low='밑변을 이루는 유효 점이 부족합니다.',
+    cargo_edge_span_short='밑변을 확인한 구간이 너무 짧습니다.',
+    cargo_edge_fit_angle_outside_window='밑변으로 추정한 선의 각도가 검출 범위를 벗어났습니다.',
+    cargo_edge_fit_bottom_disagrees='검출한 밑변과 큐브 영역의 아랫부분이 일치하지 않습니다.',
+    cargo_edge_not_verified='영상에서 큐브 밑변을 검출하지 못했습니다.',
+    cargo_tilt_over_limit='영상에서 읽은 큐브 기울기가 허용 각도를 넘었습니다.',
+    cargo_reference_center_shift='기준 영상보다 큐브 가로 위치가 많이 바뀌었습니다.',
+    cargo_reference_bottom_shift='기준 영상보다 큐브 밑변 위치가 많이 바뀌었습니다.',
+    cargo_reference_tilt_shift='기준 영상보다 큐브 기울기가 많이 바뀌었습니다.',
+    cargo_lift_candidate_count='짧은 상승 뒤 기존 큐브와 일치하는 후보를 하나로 확인하지 못했습니다.')
 
 
-def elbow_reach_limits(radial,x,nx,clearance):
+def transfer_drive_status():
+    with urlopen('http://127.0.0.1:8080'+DRIVE_STATUS_ENDPOINT,timeout=DRIVE_STATUS_TIMEOUT_S) as response:
+        return json.load(response)
+
+
+def warehouse_probe_width_accepted(goal,tick,load,*,opened=None,near_min=None):
+    minimum,maximum=vis.WAREHOUSE_PROBE_NARROWING_TICKS
+    return (goal-6<=tick<=goal+6 and load<=95 and (near_min is None or tick>=near_min)
+            and (opened is None or minimum<=opened-tick<=maximum))
+
+
+def record_measurement_rejection(rejections,reason,**readings):
+    record=rejections.setdefault(reason,dict(count=0))
+    record.update(count=record['count']+1,last=readings)
+    return None
+
+
+def transport_pose_matches(anchor,pose,rejections,limit_ticks=2,*,shoulder_limit_ticks=None,elbow_limit_ticks=None):
+    axes=('pan','shoulder','elbow','jaw','camera_tilt')
+    limits=dict.fromkeys(axes,limit_ticks)
+    if shoulder_limit_ticks is not None:
+        limits['shoulder']=shoulder_limit_ticks
+    if elbow_limit_ticks is not None:
+        limits['elbow']=elbow_limit_ticks
+    exceeded={axis:dict(reference=want,actual=got,delta=got-want,limit_ticks=limits[axis])
+              for axis,want,got in zip(axes,anchor,pose)
+              if abs(got-want)>limits[axis]}
+    if exceeded:
+        record_measurement_rejection(rejections,'cargo_pose_drift',exceeded_axes=exceeded,default_limit_ticks=limit_ticks,
+                                     axis_limit_ticks={axis:limits[axis] for axis in exceeded})
+    return not exceeded
+
+
+def measured_transport_edge(frame,rejections,*,box=None,reference=None):
+    vision={}
+    edge=vis.transport_cube_edge(frame,box,diagnostics=vision)
+    if edge is None:
+        return record_measurement_rejection(rejections,vision.pop('reason','cargo_edge_not_verified'),**vision)
+    if abs(edge['tilt'])>6.:
+        return record_measurement_rejection(rejections,'cargo_tilt_over_limit',tilt_deg=edge['tilt'],limit_deg=6.)
+    accepted=True
+    if reference is not None:
+        for name,key,limit,unit in (('center','cx',16.,'px'),('bottom','bottom',14.,'px'),('tilt','tilt',4.,'deg')):
+            delta=abs(edge[key]-reference[key])
+            if delta>limit:
+                record_measurement_rejection(rejections,'cargo_reference_'+name+'_shift',
+                                             reference=reference[key],actual=edge[key],delta=delta,limit=limit,unit=unit)
+                accepted=False
+    return edge if accepted else None
+
+
+def elbow_reach_limits(radial,x,nx,clearance,*,stationary_trim=False):
     # Taking up elbow slack can briefly retract the fingertip by one tick.
     # Preserve the tight start boundary for an approach near a corner.
     recoil=1.2 if clearance>=1.25 else .4
-    return max(radial[0],x-recoil),min(radial[1],nx+1.25)
+    lower=x-recoil
+    if stationary_trim and clearance>=1.25:
+        # Let the open jaws take up recoil during measured side alignment;
+        # still honor the original outer warehouse corridor.
+        lower=min(lower,140.)
+    return max(radial[0],lower),min(radial[1],nx+1.25)
+
+
+def level_open_reach_limits(radial,x,nx,*,lower_cap_mm=None):
+    """Relax an overly tight local tracking band without extending the outer corridor."""
+    lower=x-1.5
+    if lower_cap_mm is not None:
+        lower=min(lower,lower_cap_mm)
+    return max(radial[0],lower),min(radial[1],nx+1.5)
 
 
 def transport_goals(start,end,actual,led,trim=None):
@@ -64,6 +185,110 @@ def transport_goals(start,end,actual,led,trim=None):
                 step=min(step,max(0,int(8-ahead)))
             goal.append(int(np.clip(demand,actual[j]-step,actual[j]+step)))
         yield tuple(goal)
+
+
+def loaded_entry_redrive_goals(start,end,actual,lead):
+    """Keep the shoulder lead if the elbow's full lead would dip too low."""
+    for s,e in transport_goals(start,end,actual,lead):
+        yield s,e
+        direction=1 if e>actual[1] else -1
+        for amount in range(min(2,abs(e-actual[1])-1),-1,-1):
+            yield s,actual[1]+direction*amount
+
+
+def upper_warehouse_launch_goals(start,end,actual,*,hold_elbow=False):
+    """Give the shoulder a bounded lead when a paired start would dip below the lane."""
+    s,e=actual
+    if not (0<=start[0]-s<8 and s-end[0]>=12 and e>end[1]):
+        return
+    for lead in (18,15,12):
+        for elbow in ((0,) if hold_elbow else (3,2,0)):
+            yield max(end[0],s-lead,start[0]-23),max(end[1],e-elbow)
+
+
+def transport_midrise_shoulder_lag(start,end,actual,command,remaining):
+    """Detect an under-driven shoulder on the warehouse's 86–87 mm waypoint."""
+    if command is None or not (end[0]<actual[0]<start[0] and end[1]<actual[1]<start[1]):
+        return False
+    shoulder_progress=(start[0]-actual[0])/(start[0]-end[0])
+    elbow_ahead=start[1]-actual[1]-shoulder_progress*(start[1]-end[1])
+    return (actual[0]-command[0]>=12 and 0<=actual[1]-command[1]<=5
+            and actual[0]-end[0]>=18 and elbow_ahead>=2.5
+            and abs(remaining[0])<=4. and 8.<=remaining[1]<=18.)
+
+
+def close_contact_lift_goals(start,end,actual,shoulder_reserve=False):
+    """Limit elbow lead while the cube is breaking contact with the floor."""
+    s,e=actual
+    ds,de=start[0]-end[0],start[1]-end[1]
+    if ds<=0 or de<=0:
+        return
+    shoulder_fraction=max(0.,min(1.,(start[0]-s)/ds))
+    elbow_ahead=start[1]-e-shoulder_fraction*de
+    elbow_lead=min(8,max(0,int(6-elbow_ahead)))
+    if shoulder_reserve:
+        elbow_lead=max(5,elbow_lead)
+    shoulder_steps=(22,20,18,16,14,13,10,7,4,2,0) if shoulder_reserve else (18,13,10,7,4,2,0)
+    shoulder_limit=end[0]-(6 if shoulder_reserve else 0)
+    for shoulder_step in shoulder_steps:
+        for elbow_step in (elbow_lead,min(elbow_lead,4),min(elbow_lead,2),0):
+            goal=(min(s,max(shoulder_limit,s-shoulder_step)),min(e,max(end[1],e-elbow_step)))
+            if goal!=actual:
+                yield goal
+
+
+def empty_upper_waypoint_reached(ticks_error,tip_delta):
+    """A measured, higher empty waypoint can feed the next checked descent."""
+    dx,dz=map(float,tip_delta)
+    return ticks_error<=12 and abs(dx)<=3. and -1.6<=dz<=4.
+
+
+def open_retreat_pair_goals(actual,end,lead):
+    """Try shorter paired retreat commands before holding either joint still."""
+    shoulders=range(max(end[0],actual[0]-lead[0]),actual[0]-1)
+    elbows=range(max(end[1],actual[1]-lead[1]),actual[1]-1)
+    return sorted(((s,e) for s in shoulders for e in elbows),
+                  key=lambda goal:((goal[0]-end[0])**2+(goal[1]-end[1])**2,goal[1],goal[0]))
+
+
+def close_contact_corners_clear(actual,goal,ordinary,shoulder_corner=None):
+    s,e=goal
+    shoulder=(s,actual[1])
+    return (ordinary((actual[0],e)) and ordinary(goal) and
+            (ordinary(shoulder) or shoulder_corner is not None and shoulder_corner(shoulder)))
+
+
+def keep_close_contact_goal(previous,requested,at_command,actual):
+    """Do not restart a short lift setpoint for one tick of encoder noise."""
+    return (previous is not None and at_command is not None
+            and max(abs(a-b) for a,b in zip(previous,requested))<=1
+            and max(abs(a-b) for a,b in zip(at_command,actual))<=1)
+
+
+def open_shoulder_center_goal(model,joints,observation):
+    """Select one upward step only when forward motion also improves centering."""
+    from warehouse_midface import centered
+    o=observation
+    if not (o.get('floor_relative') and 'jaw_ends_mm' in o and
+            0.<=min(o['depth_mm'])<=max(o['depth_mm'])<=4.8 and
+            2.5<=min(o['height_mm'])<=max(o['height_mm'])<=5.4 and
+            o['open_clearance_mm']>=1.8 and abs(o['lateral_mm'])<=1.55 and abs(o['yaw_deg'])<=8.):
+        return None
+    x,z=tip(model,joints)
+    yaw=math.radians(o['yaw_deg'])
+    for step in (5,6,7,4):
+        goal=(joints[0]-step,joints[1])
+        xx,zz=tip(model,goal)
+        dx,dz=xx-x,zz-z
+        if not (.7<=dx<=3.25 and 2.<=dz<=4.4):
+            continue
+        lateral=o['lateral_mm']-dx*math.sin(yaw)
+        adjusted=dict(o,depth_mm=np.asarray(o['depth_mm'])-dx/math.cos(yaw),
+                      height_mm=np.asarray(o['height_mm'])-dz,lateral_mm=lateral,
+                      open_clearance_mm=o['open_clearance_mm']+abs(o['lateral_mm'])-abs(lateral))
+        if adjusted['open_clearance_mm']>=1.4 and centered(adjusted,True):
+            return goal
+    return None
 
 
 def load_json(path):
@@ -98,6 +323,65 @@ def tip(model,q):
 def solve(model,x,z,prev):
     branches=model.inverse([x,0.,z])
     return tuple(map(ticks,min(branches,key=lambda q:np.linalg.norm(np.asarray(q)-[angle(v) for v in prev]))))
+
+
+def arm_tick_path(start,end):
+    """The same integer waypoints used by the arm driver and the goal planner."""
+    d=max(abs(a-b) for a,b in zip(start,end))
+    return [tuple(int(round(a+(b-a)*k/max(1,d))) for a,b in zip(start,end)) for k in range(d+1)]
+
+
+def closest_open_arm_goal(model,start,rounded,point,radial,vertical,bounds,*,fixed_shoulder=False,refine=False):
+    """Find the closest legal nearby encoder goal without changing the corridor."""
+    cache={}
+    def checked(pose):
+        if pose not in cache:
+            try:
+                x,z=tip(model,pose)
+                cache[pose]=(x,z) if (radial[0]<=x<=radial[1] and vertical[0]<=z<=vertical[1]
+                    and all(bounds.get(j,(0,1023))[0]<=v<=bounds.get(j,(0,1023))[1]
+                            for j,v in zip((2,3),pose))) else None
+            except ValueError:
+                cache[pose]=None
+        return cache[pose]
+    if checked(start) is None:
+        return None
+    if not refine and all(checked(p) is not None for p in arm_tick_path(start,rounded)):
+        return rounded
+    shoulder_offsets=(0,) if fixed_shoulder else range(-4,5)
+    candidates=[]
+    for ds in shoulder_offsets:
+        for de in range(-4,5):
+            goal=(rounded[0]+ds,rounded[1]+de)
+            actual=checked(goal)
+            if goal==start or actual is None:
+                continue
+            error=math.hypot(actual[0]-point[0],actual[1]-point[1])
+            candidates.append((error,abs(ds)+abs(de),goal))
+    for _,_,goal in sorted(candidates):
+        if all(checked(p) is not None for p in arm_tick_path(start,goal)):
+            return goal
+    return None
+
+
+def open_retreat_shoulder_goal(model,start,point,radial,vertical,bounds,*,depth_slack=.35):
+    """Take a small retreat/lower step without waiting for a second joint."""
+    x,z=tip(model,start)
+    nx,nz=point
+    if nx>=x-.65 or nz>=z-.65:
+        return None
+    candidates=[]
+    for step in range(3,9):
+        goal=(start[0]+step,start[1])
+        try:
+            ax,az=tip(model,goal)
+        except ValueError:
+            continue
+        if not (max(radial[0],nx-depth_slack)<=ax<=x-.65 and max(vertical[0],nz-.35)<=az<=z-.65):
+            continue
+        if closest_open_arm_goal(model,start,goal,(ax,az),radial,vertical,bounds)==goal:
+            candidates.append((math.hypot(ax-nx,az-nz),goal))
+    return min(candidates)[1] if candidates else None
 
 
 def pick_reach(profile,box):
@@ -338,6 +622,207 @@ def descent_goal(start, end, actual, allowed, *, extra=False, elbow_takeup=False
     return None
 
 
+def open_elbow_candidate(obs):
+    """Both pads already flank a floor cube, short in depth and low in height."""
+    return bool(obs and obs.get('floor_relative') and not obs.get('ruler_height_control')
+                and not obs.get('jaw_linkage',{}).get('predicted_sides')
+                and len(obs.get('tip_px',()))==2 and 466<=obs.get('jaw_tick',0)<=481
+                and abs(obs['yaw_deg'])<=7.5 and abs(obs['tilt_deg'])<=7.5
+                and abs(obs['lateral_mm'])<1.65 and obs['open_clearance_mm']>2.7
+                and 0.<np.mean(obs['depth_mm'])<3.8
+                and np.all(np.abs(obs['depth_mm'])<5.)
+                and np.all((np.asarray(obs['height_mm'])>.5) & (np.asarray(obs['height_mm'])<5.)))
+
+
+def offset_probe_ready(obs,opened=None):
+    """Measured side contacts, independent of the nominal tool height."""
+    if not obs or not obs.get('floor_relative') or len(obs.get('tip_px',()))!=2:
+        return False
+    d,h=np.asarray(obs['depth_mm']),np.asarray(obs['height_mm'])
+    if not (d.shape==h.shape==(2,) and max(abs(obs['yaw_deg']),abs(obs['tilt_deg']))<=7.5
+            and abs(obs['lateral_mm'])<=2. and obs['open_clearance_mm']>=.5
+            and np.all(np.abs(h)<=PROBE_HEIGHT_LIMIT_MM) and np.all(np.hypot(d,h)<=7.)):
+        return False
+    if opened is None:
+        return True
+    return bool(obs.get('paired_aperture') and offset_probe_ready(opened)
+                and np.all(np.abs(d-opened['depth_mm'])<=2.5)
+                and np.all(np.abs(h-opened['height_mm'])<=2.5)
+                and abs(obs['yaw_deg']-opened['yaw_deg'])<=3.)
+
+
+def near_grip_offset(profile,plan,radius,sample):
+    """Use the measured floor range and the live, yaw-corrected face depth."""
+    projected=float(np.mean(sample['depth_mm']))*math.cos(math.radians(sample['yaw_deg']))
+    near_limit=profile['pick_radial_range_mm'][0]
+    near_view='near_tilt' in plan.get('target',{}).get('box',{})
+    near=not plan.get('far') and (radius+projected<=near_limit or
+                                 near_view and plan.get('x',radius)<=near_limit)
+    return near,radius+projected
+
+
+def warehouse_pick_frame(profile,pose):
+    """The camera, arm and gripper share a pan axis. Tilt was removed by warehouse_basis."""
+    frame=profile.get('warehouse_pick_frame')
+    if (not frame or profile.get('warehouse_pick_pan')!=frame['pan_tick']
+            or abs(pose[0]-frame['pan_tick'])>frame['pan_tolerance']
+            or not frame['tilt_ticks'][0]<=pose[4]<=frame['tilt_ticks'][1]):
+        return None
+    return frame
+
+
+def floor_center_in_arm(frame,center):
+    # Warehouse +Y points inwards toward the camera and +Z points down.
+    lateral,depth,height=map(float,center)
+    return (lateral-frame['axis_x_mm'],frame['radius_origin_mm']-depth,
+            frame['height_origin_mm']-height)
+
+
+def pick_pan_solution(profile,pose,actual,sample):
+    """Fuse the absolute floor centre with the two live side-plane intersections.
+
+    All arm coordinates are (reach, height) in mm. The reference is less
+    reliable than the live jaws, especially near the edge of the image.
+    Recompute from raw observations, never from a previous command.
+    """
+    offset=profile['warehouse_grip_offset_mm']
+    frame=warehouse_pick_frame(profile,pose)
+    dx,down=pick_pan_contact_target(sample,offset)
+    x,z=actual
+    visual=np.array([x+dx-offset['forward'],z-down+offset['down']])
+    center=sample.get('floor_center_mm')
+    fused=visual.copy()
+    anchor=None
+    if frame and center is not None and not sample.get('jaw_linkage',{}).get('predicted_sides'):
+        anchor=floor_center_in_arm(frame,center)
+        disagreement=np.asarray(anchor[1:])-visual
+        sigma=np.asarray(frame['median_error_mm'])
+        # A single outlying floor ray must not drag both measured pads away.
+        fused+=disagreement/(2.+np.square(disagreement/sigma))
+    if not np.isfinite(fused).all():
+        raise Stop('JAW_3D_UNCERTAIN','큐브 중심 또는 집게 실측 좌표가 유효하지 않습니다.',
+                   details=dict(pose=pose,center_mm=center))
+    target=fused+np.array([offset['forward'],-offset['down']])
+    remaining=(float(target[0]-x),float(z-target[1]))
+    correction=(float(offset['forward']+fused[0]-visual[0]),
+                float(offset['down']+visual[1]-fused[1]))
+    return dict(visual_center_mm=visual.tolist(),floor_center_arm_mm=anchor,
+                center_mm=fused.tolist(),target_mm=target.tolist(),
+                remaining_mm=remaining,correction_mm=correction)
+
+
+def pick_pan_contact_target(sample,offset):
+    """Absolute target relative to the observed cube, in the arm plane."""
+    cosine=math.cos(math.radians(sample['yaw_deg']))
+    return (float(np.mean(sample['depth_mm']))*cosine+offset['forward'],
+            offset['down']-float(np.mean(sample['height_mm'])))
+
+
+def measured_grip_travel(sample,forward,down,frame):
+    """Low-tip recovery: leave a depth uncertainty reserve at the probe."""
+    depth_bias=max(0.,forward-frame['median_error_mm'][0])
+    height_bias=PROBE_HEIGHT_LIMIT_MM/2.
+    cosine=math.cos(math.radians(sample['yaw_deg']))
+    depth=sample['depth_mm']
+    # Keep the normal reach where possible, leaving room for the deeper
+    # of the two tips and for the second, narrower measurement.
+    dx=min(forward+3.,(6.+min(depth))*cosine,
+           max(forward,float(np.mean(depth))*cosine+depth_bias))
+    dz=max(-4.,min(down,height_bias-float(np.mean(sample['height_mm']))))
+    return max(0.,dx),dz
+
+
+def grip_offset_step(model,actual,end,allowed,*,near,leading):
+    """Re-solve a short tip displacement from feedback, not a fixed tick ratio."""
+    s,e=actual
+    x,z=tip(model,actual)
+    gx,gz=tip(model,end)
+    dx,dz=gx-x,gz-z
+    if leading and not near and dx>1.5 and end[1]>e:
+        # Take up elbow play before lowering. Keep the raised tip inside
+        # the final reach envelope and check the separate joint limits.
+        for ee in range(min(e+7,end[1]),e,-1):
+            pair=(s,ee)
+            if allowed(pair) and tip(model,pair)[0]<=gx+.5:
+                return pair,'elbow_first'
+        return None,'elbow_blocked'
+    if not near and end[0]<s and dz>0:
+        # If the tips are already too low, lifting the shoulder slightly
+        # also extends the reach. Do not pull a lagging elbow back.
+        for ss in range(max(s-4,end[0]),s):
+            pair=(ss,e)
+            if allowed(pair):
+                px,pz=tip(model,pair)
+                if math.hypot(px-gx,pz-gz)<math.hypot(dx,dz)-.05:
+                    return pair,'shoulder_lift'
+    if leading and near and dz < -1.5:
+        # A small downward arc of the forearm is appropriate only close in.
+        # Stop short of the inner radius and keep both jaws around the cube.
+        for ee in range(e-3,e):
+            pair=(s,ee)
+            if allowed(pair) and tip(model,pair)[1]>=gz:
+                return pair,'near_lower'
+    # Sample the remaining straight tip path. Each new pair comes from
+    # inverse kinematics at the current pose. Prefer a paired command and
+    # shorten either leg if asynchronous run-on would cross a boundary.
+    scale=min(1.,2.4/max(abs(dx),abs(dz),.01))
+    try:
+        ss,ee=solve(model,x+dx*scale,z+dz*scale,actual)
+    except ValueError:
+        ss,ee=end
+    ds=max(0,min(10,ss-s,end[0]-s))
+    de=max(0,min(14,ee-e,end[1]-e))
+    if ds==0 and end[0]>s and dz<0:
+        ds=1
+    if de==0 and end[1]>e and dx>0:
+        de=1
+    # Prefer matching the measured remaining direction. For a far reach
+    # the shoulder must not pull a lagging elbow farther from the cube.
+    choices=[]
+    for u in range(ds,-1,-1):
+        for v in range(de,-1,-1):
+            if not (u or v) or (not near and dx>1.5 and u and not v):
+                continue
+            mismatch=abs(u*de-v*ds)/max(ds,de,1)
+            choices.append((2.*mismatch-u-v,s+u,e+v))
+    for _,ns,ne in sorted(choices):
+        pair=(ns,ne)
+        if not allowed(pair):
+            continue
+        px,pz=tip(model,pair)
+        if not near and dx>1.5 and px<x-.15:
+            continue
+        if math.hypot(gx-px,gz-pz)<math.hypot(dx,dz)-.05:
+            return pair,'paired' if ns>s and ne>e else 'feedback_trim'
+    # Near the floor the shoulder run-on reserve can prevent the direct
+    # step. Advance the elbow within the same corridor, then recompute.
+    if end[0]>s and end[1]>e:
+        for ne in range(min(end[1],e+6),e,-1):
+            if allowed((s,ne)):
+                return (s,ne),'elbow_clearance'
+    return None,'no_progress'
+
+
+def grip_offset_finish(model,actual,end,allowed):
+    """After elbow take-up, find a close, reachable pair of encoder goals."""
+    if max(abs(g-v) for v,g in zip(actual,end))>GRIP_OFFSET_TICK_LIMIT:
+        return None
+    x,z=tip(model,end)
+    s,e=actual
+    ax,az=tip(model,actual)
+    distance=math.hypot(x-ax,z-az)
+    choices=[]
+    for ss in range(s,min(s+4,end[0])+1):
+        for ee in range(max(e-5,end[1]-GRIP_OFFSET_TICK_LIMIT),min(end[1],e+4)+1):
+            if (ss,ee)==actual:
+                continue
+            px,pz=tip(model,(ss,ee))
+            error=math.hypot(px-x,pz-z)
+            if abs(px-x)<=1.5 and abs(pz-z)<=1.5 and error<distance-.05:
+                choices.append((error,(ss,ee)))
+    return next((pair for _,pair in sorted(choices) if allowed(pair)),None)
+
+
 def descent_unload_shoulder(actual,end,allowed_at,clear_height):
     """Find a short inward shoulder move that makes room for the elbow."""
     s,e=actual
@@ -402,7 +887,9 @@ class Live:
             self.cam.bus,self.cam.bounds=self.bus,self.bounds
             q=self.q()
             if self.resume is not None:
-                if self.resume.get('third_bay'):
+                if self.resume.get('held_proof'):
+                    self.attach_held_proof(q,self.resume['held_proof'])
+                elif self.resume.get('third_bay'):
                     self.resume_third_bay(q,self.resume)
                 elif self.resume.get('zone2_floor'):
                     self.resume_zone2_floor(q,self.resume['zone2_floor'])
@@ -456,24 +943,32 @@ class Live:
                 else:
                     self.resume_first_near(q,self.resume)
                 return self
-            self.validate_start_pose(q)
-            fresh_item,a=image()
-            if self.startup_has_cargo(a,q):
-                raise Stop('START_NOT_EMPTY','시작 자세에 든 물체가 없는지 확인하지 못했습니다.')
-            self.sequence=fresh_item['frame_id']
-            self.activate_holds(q)
-            self.guard(force=True)
-            # Low historical warehouse pose is allowed to move upward only,
-            # after independently confirming the fingers are open.
-            self.emit('preparing_travel', pose=q)
-            self.to_high(startup=True)
+            self.begin_new_run(q)
             return self
         except BaseException:
             self.shutdown()
             raise
 
+    def begin_new_run(self,q):
+        q=self.prepare_start_pose(q)
+        if (getattr(self,'resume_loading_board',False) or getattr(self,'resume_open_seat',None)
+                or getattr(self,'resume_loaded_transport_checked',False)):
+            return
+        fresh_item,a=image()
+        if self.startup_has_cargo(a,q):
+            raise Stop('START_NOT_EMPTY','시작 자세에 든 물체가 없는지 확인하지 못했습니다.')
+        self.sequence=fresh_item['frame_id']
+        self.activate_holds(q)
+        self.guard(force=True)
+        self.emit('preparing_travel',pose=q)
+        self.to_high(startup=True)
+
     def startup_has_cargo(self,frame,q):
         return at_travel_height(*q[1:3]) and vis.cargo(frame,high=True) is not None
+
+    def prepare_start_pose(self,q):
+        self.validate_start_pose(q)
+        return q
 
     def validate_start_pose(self,q):
         if not 465<=q[3]<=490 or not 464<=self.bus.read2(4,42)<=490:
@@ -519,13 +1014,61 @@ class Live:
                 self.write(i,actual)
                 self.bus.write1(i,40,1)
 
+    def _drive_status_or_recheck(self):
+        """A delayed local GET can be retried only with motion held still."""
+        def timed_out(error):
+            cause=error.reason if isinstance(error,URLError) else error
+            return isinstance(cause,(TimeoutError,SocketTimeout))
+        try:
+            return transfer_drive_status(),None
+        except OSError as error:
+            if not timed_out(error):
+                raise
+
+        pose=self.q()
+        # Leave the grip goal intact. Any interrupted arm leg must leave its
+        # caller's old trajectory before another move can be planned.
+        axes=(1,2,3,5) if self.held is not None else (1,2,3,4,5)
+        moving={i for i in axes if abs(self.bus.read2(i,42)-pose[i-1])>3}
+        if moving:
+            self.freeze(moving)
+        if self.drive is not None:
+            self.drive.stop()
+        paused_pose=self.q() if moving else pose
+        self.emit('drive_status_timeout',endpoint=DRIVE_STATUS_ENDPOINT,pose=paused_pose,
+                  moving_axes=sorted(moving),request=1,timeout_s=DRIVE_STATUS_TIMEOUT_S)
+        for attempt,delay in enumerate((.10,.22),1):
+            if self.cancel.wait(delay) or time.monotonic()>=self.deadline:
+                raise InterruptedError('주행 상태를 다시 확인하는 중 취소됐습니다.')
+            try:
+                reply=transfer_drive_status()
+            except OSError as error:
+                if not timed_out(error):
+                    raise
+                self.emit('drive_status_retry_timeout',endpoint=DRIVE_STATUS_ENDPOINT,
+                          request=attempt+1,timeout_s=DRIVE_STATUS_TIMEOUT_S)
+                continue
+            # The caller still checks the stop generation and ownership.
+            feedback=self.q()
+            if (max(abs(a-b) for a,b in zip(feedback,paused_pose))>3 or
+                    any(abs(self.bus.read2(i,42)-feedback[i-1])>3 for i in moving)):
+                self.freeze(set(axes)&self.used)
+                raise Stop('DRIVE_STATUS_POSE_CHANGED','주행 상태를 다시 읽는 동안 관절 위치가 달라졌습니다.')
+            self.emit('drive_status_recovered',endpoint=DRIVE_STATUS_ENDPOINT,attempt=attempt)
+            return reply,(dict(pose=feedback,moving_axes=sorted(moving),request=attempt+1) if moving else None)
+        raise Stop('DRIVE_STATUS_TIMEOUT','멈춘 상태에서 두 번 더 조회했지만 주행 상태가 응답하지 않았습니다.',
+                   details=dict(requests=3,timeout_s=DRIVE_STATUS_TIMEOUT_S,pose=paused_pose,moving_axes=sorted(moving)))
+
     def guard(self,force=False,health=()):
         if self.cancel.is_set() or time.monotonic()>=self.deadline:
             raise InterruptedError('취소됐거나 실행 시간 한도를 넘겼습니다.')
         now=time.monotonic()
+        paused=None
         if force or now-self.last_guard>.37:
-            d=api_status('drive')
-            self.last_guard=now
+            d,paused=self._drive_status_or_recheck()
+            if self.cancel.is_set() or time.monotonic()>=self.deadline:
+                raise InterruptedError('취소됐거나 실행 시간 한도를 넘겼습니다.')
+            self.last_guard=time.monotonic()
             if (d.get('stop_generation')!=self.gen or d.get('running') or d.get('armed')
                     or d.get('stop_confirmed') is not True):
                 raise InterruptedError('관제 정지 또는 다른 주행 명령이 감지됐습니다.')
@@ -539,6 +1082,9 @@ class Live:
                     self.emit('hold_overload',tick=self.bus.read2(4,56),expected_tick=self.held['tick'],
                               goal=self.bus.read2(4,42),load=load)
                 raise Stop('SERVO_FEEDBACK','관절 {}의 부하가 검증 범위를 벗어났습니다.'.format(i))
+        if paused is not None:
+            raise Stop('DRIVE_STATUS_MOTION_PAUSED','주행 상태 응답은 복구됐고, 기존 팔 경로는 중단했습니다.',
+                       details=paused)
         return self.q()
 
     def freeze(self,axes):
@@ -560,37 +1106,103 @@ class Live:
 
     def fresh(self,timeout=2.6):
         end=time.monotonic()+timeout
+        repeated=0
+        read_errors=0
+        last_frame_id=None
         while time.monotonic()<end:
             self.guard()
             try:
                 f,a=image()
             except OSError:
+                read_errors+=1
                 self.cancel.wait(.08)
                 continue
-            if f['frame_id']>self.sequence:
-                self.sequence=f['frame_id']
+            last_frame_id=f['frame_id']
+            if last_frame_id>self.sequence:
+                self.sequence=last_frame_id
                 return f,a
+            repeated+=1
             self.cancel.wait(.045)
-        raise Stop('STALE_CAMERA','새 영상이 도착하지 않아 움직임을 멈췄습니다.')
+        reason='camera_read_failed' if not repeated and read_errors else 'no_new_frame'
+        message=('제한 시간 동안 카메라 영상을 읽지 못했습니다.' if reason=='camera_read_failed'
+                 else '제한 시간 동안 이전보다 새 영상 번호가 들어오지 않았습니다.')
+        raise Stop('STALE_CAMERA',message,details=dict(stop_condition=reason,timeout_s=timeout,
+                   previous_frame_id=self.sequence,last_frame_id=last_frame_id,
+                   repeated_frames=repeated,camera_read_errors=read_errors))
 
-    def stable(self,read, tolerance=(4.,5.), timeout=3.7):
+    def stable(self,read, tolerance=(4.,5.), timeout=3.7,*,diagnostics=None,axes=None,required_frames=3,
+               accept_single=None):
+        if required_frames not in (1,2,3):
+            raise ValueError('A vision check needs one, two or three fresh frames.')
         end=time.monotonic()+timeout
         tail=[]
+        supplied=diagnostics is not None
+        stats=diagnostics if supplied else {}
+        stats.update(valid_frames=0,missing_frames=0,longest_valid_streak=0,
+                     unstable_windows=0,required_frames=required_frames,tolerances=list(tolerance))
+        rejected={}
+        axes=list(axes) if axes is not None else [
+            'center_x_px' if i==0 else 'bottom_y_px' if i==1 else 'axis_'+str(i)
+            for i in range(len(tolerance))]
+        spreads={}
+        last_frame=None
+        streak=0
         while time.monotonic()<end:
             f,a=self.fresh()
-            v=read(a)
+            last_frame=f.get('frame_id') if isinstance(f,dict) else None
+            with collect_control_rejections() as predicates:
+                v=read(a)
             if v is None:
                 tail=[]
+                streak=0
+                stats['missing_frames']+=1
+                for branch,trace in predicates.items():
+                    if branch in rejected or len(rejected)<24:
+                        record=rejected.setdefault(branch,{'count':0})
+                        record.update(count=record['count']+1,frame_id=last_frame,**trace)
+                if supplied:
+                    stats['_rejected_frame']=f
                 continue
+            streak+=1
+            stats['valid_frames']+=1
+            stats['longest_valid_streak']=max(streak,stats['longest_valid_streak'])
+            if accept_single is not None and accept_single(v):
+                return f,a,v
             tail.append((f,a,v))
-            if len(tail)<3:
+            if len(tail)<required_frames:
                 continue
-            tail=tail[-3:]
-            nums=np.asarray([r[2].get('stability_coordinates', [r[2]['cx'],r[2].get('bottom',0.)])
-                             for r in tail])
-            if np.all(np.ptp(nums,axis=0)<=tolerance):
+            tail=tail[-required_frames:]
+            nums=np.asarray([v['stability_coordinates'] if 'stability_coordinates' in v
+                             else [v['cx'],v.get('bottom',0.)] for _,_,v in tail])
+            spread=np.ptp(nums,axis=0)
+            if np.all(spread<=tolerance):
                 return tail[-1]
-        raise Stop('VISION_UNSTABLE','연속 영상에서 같은 위치를 확인하지 못했습니다.')
+            stats['unstable_windows']+=1
+            stats['last_window_spread']=spread.tolist()
+            stats['last_window_exceeded_axes']=np.flatnonzero(spread>tolerance).tolist()
+            limits=np.broadcast_to(tolerance,spread.shape)
+            for i in stats['last_window_exceeded_axes']:
+                axis=axes[i] if i<len(axes) else 'axis_'+str(i)
+                record=spreads.setdefault(axis,{'count':0})
+                record.update(count=record['count']+1,spread=float(spread[i]),limit=float(limits[i]),
+                              values=nums[:,i].tolist())
+            if supplied:
+                stats['_rejected_frame']=f
+        streak_reason=('no_two_consecutive_measurements' if required_frames==2 else
+                       'no_three_consecutive_measurements')
+        stats['reason']=('no_valid_measurement' if stats['valid_frames']==0 else
+                         streak_reason if stats['longest_valid_streak']<required_frames else
+                         'measurement_spread_above_tolerance')
+        detail=dict((k,v) for k,v in stats.items() if not k.startswith('_'))
+        detail.update(observer=getattr(read,'__qualname__',type(read).__name__),
+                      timeout_s=timeout,last_frame_id=last_frame,axes=axes,
+                      spread_failures=spreads,rejected_guards=rejected)
+        messages=dict(no_valid_measurement='제한 시간 동안 측정 조건을 통과한 영상이 없었습니다.',
+                      no_two_consecutive_measurements='측정 조건을 통과한 새 영상이 두 장 연속으로 모이지 않았습니다.',
+                      no_three_consecutive_measurements='측정 조건을 통과한 새 영상이 세 장 연속으로 모이지 않았습니다.',
+                      measurement_spread_above_tolerance='연속 영상의 측정값 차이가 허용 범위를 넘었습니다.')
+        raise Stop('VISION_UNSTABLE',messages[stats['reason']],
+                   details=dict(vision_window=detail))
 
     def capture(self,name,f):
         p=self.evidence.with_name(self.evidence.name+'-'+name+'.jpg')
@@ -598,11 +1210,43 @@ class Live:
         return str(p)
 
     def transport_cube_edge(self):
-        _,frame=self.fresh()
-        edge=vis.transport_cube_edge(frame)
+        item,frame=self.fresh()
+        diagnostics={}
+        edge=vis.transport_cube_edge(frame,diagnostics=diagnostics)
         if edge is not None:
             return edge
-        raise Stop('CARGO_ATTITUDE','집게에 든 큐브의 밑변 기울기를 확인하지 못했습니다.')
+        self.emit('transport_cube_edge_unverified',pose=self.q(),
+                  image=self.capture('transport-edge-unverified',item),failed_condition=diagnostics)
+        cause=diagnostics.get('reason','cargo_edge_not_verified')
+        raise Stop('CARGO_ATTITUDE',CARGO_REJECTION_LABELS[cause],
+                   details=dict(phase='transport_edge',failed_condition=diagnostics))
+
+    def cargo_vision_stop(self,phase,error,rejections):
+        window=getattr(error,'details',{}).get('vision_window',{})
+        reason=window.get('reason','vision_unstable')
+        primary=max(rejections,key=lambda name:rejections[name]['count']) if rejections else None
+        spreads=window.get('spread_failures',{})
+        if reason=='measurement_spread_above_tolerance' and spreads:
+            metrics=', '.join('{} 차이 {:.2f}{}, 허용 {:.2f}{}'.format(
+                TRANSPORT_VIEW_AXIS_LABELS.get(axis,axis),stats['spread'],unit,stats['limit'],unit)
+                for axis,stats in spreads.items() for unit in ('°' if axis=='tilt_deg' else 'px',))
+            message='연속 영상의 측정값 차이가 허용 범위를 넘었습니다. '+metrics
+        elif primary is not None:
+            message=CARGO_REJECTION_LABELS[primary]
+            if primary=='cargo_pose_drift':
+                axes=rejections[primary]['last']['exceeded_axes']
+                readings=' / '.join('{} 기준 {}눈금, 현재 {}눈금, 차이 {}눈금, 허용 {}눈금'.format(
+                    TRANSPORT_POSE_AXIS_LABELS.get(axis,axis),state['reference'],state['actual'],
+                    abs(state['delta']),state['limit_ticks']) for axis,state in axes.items())
+                message+=' '+readings
+            if len(rejections)>1:
+                message='영상 확인에서 가장 자주 실패한 조건은 다음과 같습니다. '+message
+        else:
+            message='허용 시간 안에 큐브를 확인한 영상이 세 장 연속으로 모이지 않았습니다.'
+        detail=dict(phase=phase,stop_condition=reason,most_frequent_rejection=primary,
+                    rejections=rejections,vision_window=window,message=message)
+        self.emit('cargo_vision_window_failed',**detail)
+        return Stop('CARGO_ATTITUDE',message,details=detail)
 
     def stationary_transport_feedback(self,actual,command,fixed,*,measure_edge=False):
         boxes=[]
@@ -634,40 +1278,143 @@ class Live:
             offset.append(min(10,max(0,(c-v)*sign)) if (g-v)*sign>0 else 0)
         return (measured,tuple(offset)) if any(offset) else None
 
-    def arm(self,end,radial=(106.,182.),vertical=(31.,132.),gripped=False,
+    def arm(self,end,radial=(106.,182.),vertical=(31.,132.),gripped=False,*,distance_context=None,**options):
+        """Replan recoverable API motion from feedback, never from the old command."""
+        end=tuple(end)
+        if not getattr(self,'replan_distance_errors',False):
+            return self._arm_leg(end,radial,vertical,gripped,**options)
+        origin=self.q()
+        if (not gripped and options.get('empty_recovery') and end==tuple(self.p['high'])
+                and self.held is None and 'finish_at_feedback' not in options):
+            options['finish_at_feedback']=lambda p:at_travel_height(*p[1:3])
+        try:
+            return self._arm_leg(end,radial,vertical,gripped,**options)
+        except Stop as error:
+            kind=getattr(error,'details',{}).get('stop_condition')
+            if not (error.code in ('ARM_STALLED','ARM_DEADLINE') or
+                    error.code=='ARM_TRACKING' and kind in ('arm_workspace','arm_joint_progress') or
+                    error.code=='ARM_PATH' and kind=='arm_path_precheck'):
+                raise
+            q=self.guard(force=True)
+            if max(abs(q[j]-origin[j]) for j in (0,3,4))>2:
+                raise
+            x,z=tip(self.model,q[1:3])
+            nx,nz=tip(self.model,end)
+            limits=radial
+            goal=end
+            if not radial[0]<=x<=radial[1] or not vertical[0]<=z<=vertical[1]:
+                # An open-jaw reach may have a narrow local tracking band
+                # inside the wider, already verified warehouse corridor.
+                # Replan only inward recoil, never a floor or wall breach.
+                drift=radial[0]-x
+                if (gripped or self.held is not None or self.region!='warehouse' or
+                        distance_context is None or kind!='arm_workspace' or
+                        not 0.<drift<=1.0 or not vertical[0]<=z<=vertical[1] or
+                        not max(distance_context['outer_radial'][0],distance_context.get('recoil_floor_mm',-math.inf))<=x
+                        or not radial[0]<nx<=radial[1] or
+                        not 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK or (self.bus.read2(4,60)&1023)>85):
+                    raise
+                # Use the floor and far-side bounds of the original leg.
+                # Advance a small step at the measured height with both axes.
+                limits=(max(distance_context['outer_radial'][0],distance_context.get('recoil_floor_mm',-math.inf),x-1.25),radial[1])
+                nx=min(nx,x+2.4)
+                nz=z
+                goal=solve(self.model,nx,nz,q[1:3])
+                options=dict(contact_precision=True,warehouse_midface_trim=True,level_reach=True)
+            if distance_context is not None and not distance_context['confirm'](q):
+                raise
+            self.recheck_arm_distance_context(q,gripped)
+            if max(abs(a-b) for a,b in zip(self.q(),q))>2:
+                raise
+            if (kind=='arm_path_precheck' or limits!=radial):
+                goal=closest_open_arm_goal(self.model,q[1:3],goal,(nx,nz),limits,vertical,self.bounds)
+                if goal is None or max(abs(a-b) for a,b in zip(tip(self.model,goal),(nx,nz)))>1.5:
+                    raise
+            if goal==q[1:3] and not at_travel_height(*goal):
+                raise
+            self.emit('arm_distance_replanned',reason=error.code,stop_condition=kind,pose=q,target=goal,
+                      measured_mm=(x,z),target_mm=tip(self.model,goal),radial=limits,vertical=vertical)
+            return self._arm_leg(goal,limits,vertical,gripped,**options)
+
+    def recheck_arm_distance_context(self,q,gripped):
+        if gripped:
+            self.check_hold()
+            self.ensure_visible(high=False)
+
+    def check_transport_recovery_attitude(self,edge,reference,fixed,pose,*,phase,report_shift):
+        """Horizontal image motion is not evidence of rotation during retraction."""
+        tilt_delta=abs(edge['tilt']-reference['tilt'])
+        shift=abs(edge['cx']-reference['cx'])
+        if tilt_delta>7.:
+            raise Stop('CARGO_ATTITUDE','운반 상승 중 큐브 기울기 변화가 허용값을 넘었습니다.',
+                       details=dict(phase=phase,pose=pose,tilt_deg=round(edge['tilt'],2),
+                                    reference_tilt_deg=round(reference['tilt'],2),
+                                    tilt_delta_deg=round(tilt_delta,2),tilt_limit_deg=7.,
+                                    center_shift_px=round(shift,2)))
+        if report_shift and fixed[2]==reference['camera_tick'] and shift>22.:
+            # Perspective can move the center of the detected face even at
+            # fixed camera pitch. Keep it as an observation, not a stop.
+            self.emit('transport_recovery_lateral_shift_observed',phase=phase,pose=pose,
+                      center_x_px=round(edge['cx'],2),reference_x_px=round(reference['cx'],2),
+                      center_shift_px=round(shift,2),old_stop_px=22.,
+                      tilt_delta_deg=round(tilt_delta,2),tilt_limit_deg=7.)
+            return True
+        return False
+
+    def _arm_leg(self,end,radial=(106.,182.),vertical=(31.,132.),gripped=False,
             empty_recovery=False,seat_raise=False,seat_precision=False,warehouse_raise=False,
             monitor=None,far_proof=False,angled_warehouse_lift=False,proof_raise=False,
             floor_pick_entry=False,contact_precision=False,transport_raise=False,level_reach=False,
-            before_travel_height=False):
+            before_travel_height=False,warehouse_approach_waypoint=False,warehouse_midface_trim=False,
+            loaded_entry=False,loaded_entry_redrive=False,firm_proof=False,warehouse_loaded_bridge=False,
+            finish_at_feedback=None,observe_cargo=None,warehouse_pick_descent=False,grip_offset=False,
+            offset_near=False,offset_fits=None,
+            seat_tolerance=SEAT_POSITION_TOLERANCE_MM,seat_tick_limit=None):
         """Overlapping joint setpoints with checked asynchronous lead and measured completion."""
         from arm_limits import clip_arm_goal
         q0=self.guard(force=True)
         start=q0[1:3]
         end=tuple(end)
         d=max(abs(a-b) for a,b in zip(start,end))
+        relaxed_trim=(warehouse_midface_trim and contact_precision and not gripped and self.held is None
+                      and self.region=='warehouse' and 465<=q0[3]<=vis.WAREHOUSE_MAX_OPEN_TICK)
+        contact_tolerance=(1.5,1.5) if relaxed_trim else (.7,.65)
         if d<=2:
             if not contact_precision:
                 return start
             delta=np.abs(np.subtract(tip(self.model,start),tip(self.model,end)))
-            if delta[0]<=.7 and delta[1]<=.65:
+            if not relaxed_trim and np.all(delta<=contact_tolerance):
                 return start
-        pts=[tuple(int(round(a+(b-a)*k/max(1,d))) for a,b in zip(start,end))
-             for k in range(d+1)]
+        pts=arm_tick_path(start,end)
         recovery_bounds=None
-        def ok(q):
+        def ok(q,extra_x=None,z_upper=None):
             try:
                 x,z=tip(self.model,q)
             except ValueError:
                 return False
-            return (radial[0]<=x<=radial[1] and vertical[0]<=z<=vertical[1]
+            return (radial[0]<=x<=(radial[1] if extra_x is None else extra_x)
+                    and vertical[0]<=z<=(vertical[1] if z_upper is None else z_upper)
                     and (recovery_bounds is None or x<=recovery_bounds[0] and z>=recovery_bounds[1]))
-        if not all(ok(p) for p in pts):
-            raise Stop('ARM_PATH','시작 전에 팔 경로와 바닥·벽 여유를 확인하지 못했습니다.')
+        bad_point=next((p for p in pts if not ok(p)),None)
+        if bad_point is not None:
+            try:
+                bad_tip=tip(self.model,bad_point)
+            except ValueError:
+                bad_tip=None
+            self.emit('arm_path_precheck_rejected',pose=q0,target=end,first_outside=bad_point,
+                      first_outside_mm=bad_tip,radial=radial,vertical=vertical)
+            raise Stop('ARM_PATH','시작 전에 팔 경로와 바닥·벽 여유를 확인하지 못했습니다.',
+                       details=dict(stop_condition='arm_path_precheck',pose=q0,first_outside_mm=bad_tip))
         if (getattr(self,'synchronized_descent',False) and
-                min(b-a for a,b in zip(start,end))>=4 and
-                tip(self.model,start)[1]-tip(self.model,end)[1] >= 2.):
+                (grip_offset and relaxed_trim or
+                 min(b-a for a,b in zip(start,end))>=4 and
+                 tip(self.model,start)[1]-tip(self.model,end)[1]>=2.)):
             return self.arm_descent(q0,end,radial,vertical,gripped,seat_precision,monitor,
-                                    floor_pick_entry=floor_pick_entry,contact_precision=contact_precision)
+                                    floor_pick_entry=floor_pick_entry,contact_precision=contact_precision,
+                                    warehouse_approach_waypoint=warehouse_approach_waypoint,
+                                    contact_tolerance=contact_tolerance,warehouse_pick_descent=warehouse_pick_descent,
+                                    seat_tolerance=seat_tolerance,seat_tick_limit=seat_tick_limit,grip_offset=grip_offset,
+                                    offset_near=offset_near,offset_fits=offset_fits)
         # The shoulder needs a longer position lead than the elbow to move
         # against gravity. Every commanded corner is still bounded below.
         extended=not gripped and (radial[1]>200. or empty_recovery)
@@ -680,7 +1427,28 @@ class Live:
                          33.<=tip(self.model,start)[1]<=64.)
         far_hold=(self.held is not None and self.held.get('far_pick') and
                   (955<=q0[0]<=975 or offset_far_hold))
-        start_z=tip(self.model,start)[1]
+        start_x,start_z=tip(self.model,start)
+        end_x,end_z=tip(self.model,end)
+        if warehouse_loaded_bridge:
+            sx,sz=tip(self.model,start)
+            ex,ez=tip(self.model,end)
+            if not (gripped and transport_raise and self.held is not None and
+                    self.held.get('source')=='warehouse' and self.held.get('verified_shoulder_lead')
+                    and self.held.get('shoulder_lead_profile')=='extended'
+                    and self.held.get('warehouse_lift_pending') and self.held.get('close_confirmed')
+                    and self.region=='warehouse' and 929<=q0[0]<=WAREHOUSE_CARRY_PAN_MAX and 585<=q0[4]<=646
+                    and 133.<=sx<=170. and WAREHOUSE_SHOULDER_CARRY_MIN_MM<=sz<=85. and 133.<=ex<=163.
+                    and ex<=sx+.8 and 52.<=ez<=89. and sz<ez and end[0]<start[0]
+                    and 129.<=radial[0]<=sx<=radial[1]<=182.
+                    and 35.4<=vertical[0]<=sz and vertical[1]<=94.):
+                raise Stop('ARM_PATH','어깨 상승을 확인한 창고 큐브의 바깥쪽 운반 경로가 아닙니다.',
+                           details=dict(pose=q0,target=end,radial=radial,vertical=vertical))
+        pending_lift=bool(self.held and self.held.get('warehouse_lift_pending') and self.held.get('close_confirmed'))
+        direct_warehouse_rise=(warehouse_raise and before_travel_height and gripped and transport_raise
+                               and pending_lift and self.held.get('source')=='warehouse'
+                               and self.region=='warehouse' and 929<=q0[0]<=WAREHOUSE_CARRY_PAN_MAX
+                               and 611<=q0[4]<=646 and 143.<=start_x<=175. and 41.<=start_z<80.
+                               and 84.<=end_z<=89.)
         angled_hold=(self.held is not None and self.held.get('angled_pick') and 843<=q0[0]<=858 and
                      ((613<=q0[4]<=621 and 53.<=start_z<=84.) or
                       (abs(q0[4]-self.p['marker_tilt'])<=7 and 80.<=start_z<=128.)))
@@ -688,13 +1456,14 @@ class Live:
                         self.held.get('source')=='warehouse' and 732<=q0[0]<=809 and
                         ((613<=q0[4]<=623 and 42.5<=start_z<=88.) or
                          (abs(q0[4]-self.p['marker_tilt'])<=7 and 78.<=start_z<=128.)))
-        early_verified_raise=(gripped and self.held is not None and self.held.get('lift_proven')
-                              and self.held.get('source')=='warehouse' and 929<=q0[0]<=984
+        early_verified_raise=(gripped and self.held is not None and (self.held.get('lift_proven') or pending_lift)
+                              and self.held.get('source')=='warehouse' and 929<=q0[0]<=WAREHOUSE_CARRY_PAN_MAX
                               and 611<=q0[4]<=646 and 36.<=start_z<=65.
                               and 136.<=tip(self.model,start)[0]<=175.
                               and 65.<=tip(self.model,end)[1]<=69. and radial[1]<=185.
                               and vertical[0]>=35.5 and vertical[1]<=77. and end[0]<start[0])
-        if warehouse_raise and not early_verified_raise and (not gripped or not (925<=q0[0]<=975 or angled_hold or alternate_hold) or
+        if warehouse_raise and not early_verified_raise and (not gripped or not (
+                                925<=q0[0]<=975 or direct_warehouse_rise or angled_hold or alternate_hold) or
                                 end[0]>=start[0] or vertical[0]<38. or radial[1]>(205. if far_hold else 191.) or
                                 tip(self.model,end)[1]<80.):
             raise Stop('ARM_PATH','창고에서 검증된 상승 구간으로만 이동할 수 있습니다.')
@@ -709,55 +1478,149 @@ class Live:
                     166.<=ex<=183. and 55.<=ez<=67. and end[0]<start[0] and
                     163.<=radial[0]<=ex<=radial[1]<=191. and 41.<=vertical[0]<=sz and vertical[1]<=77.):
                 raise Stop('ARM_PATH','방향을 맞춘 창고 큐브의 짧은 확인 상승 구간이 아닙니다.')
+        checked_proof=(proof_raise and self.held is not None and self.held.get('checked_proof_recovery') is True)
         if proof_raise:
             sx,sz=tip(self.model,start)
             ex,ez=tip(self.model,end)
-            if not (gripped and self.held is not None and self.held.get('source')=='warehouse'
-                    and 929<=q0[0]<=984 and 611<=q0[4]<=646 and 133.<=sx<=177.
-                    and 27.2<=sz<=48. and 0.<ez-sz<=14. and abs(ex-sx)<=5.
-                    and radial[0]>=123. and radial[1]<=190. and vertical[0]>=27.2
-                    and vertical[1]<=57. and end[0]<start[0]):
+            cx,cz=self.held.get('contact',(0.,0.)) if self.held is not None else (0.,0.)
+            anchor_x=self.held.get('grasp_anchor_radial',cx) if self.held is not None else cx
+            edge_recovery=(checked_proof and 131.5<=sx<133. and 133.<=anchor_x<=177.
+                           and abs(anchor_x-sx)<=5. and -1.5<=sz-cz<=7.)
+            gates=dict(warehouse=gripped and self.held is not None and self.held.get('source')=='warehouse'
+                       and 929<=q0[0]<=984 and 611<=q0[4]<=646,
+                       start_radius=133.<=sx<=177. or edge_recovery, start_height=27.2<=sz<=48.,
+                       rise=0.<ez-sz<=14., depth=abs(ex-sx)<=5.,
+                       corridor=radial[0]>=123. and radial[1]<=190. and vertical[0]>=27.2 and vertical[1]<=57.,
+                       shoulder=end[0]<start[0])
+            if not all(gates.values()):
+                self.emit('proof_path_rejected',pose=q0,target=end,from_mm=[sx,sz],to_mm=[ex,ez],
+                          failed_checks=[key for key,ok_gate in gates.items() if not ok_gate])
                 raise Stop('ARM_PATH','재확인 상승은 창고에서 잡은 큐브의 짧은 상승에만 사용합니다.')
-        boost=extended or seat_raise or warehouse_raise or far_proof or angled_warehouse_lift or proof_raise
-        start_x,_=tip(self.model,start)
-        end_x,end_z=tip(self.model,end)
+        if firm_proof and not (proof_raise and self.held.get('close_confirmed')
+                               and not self.held.get('far_pick') and
+                               133.<=sx<=174. and 29.<=sz<=42.
+                               and 11.5<=ez-sz<=14. and abs(ex-sx)<=2.):
+            raise Stop('ARM_PATH','창고에서 접촉을 확인한 큐브만 이 상승 경로를 사용할 수 있습니다.')
+        if loaded_entry and not (gripped and self.held is not None and (self.held.get('lift_proven') or pending_lift)
+                                 and self.held.get('source')=='warehouse'
+                                 and 929<=q0[0]<=WAREHOUSE_CARRY_PAN_MAX and 611<=q0[4]<=646
+                                 and 128.<=start_x<=(177. if pending_lift else 143.)
+                                 and (29. if pending_lift else 40.)<=start_z<=60.
+                                 and 0.<end_z-start_z<=13. and abs(end_x-start_x)<=5.5
+                                 and radial[0]>=123. and radial[1]<=(183. if pending_lift else 165.)
+                                 and (27.2 if pending_lift else 36.)<=vertical[0]<=start_z
+                                 and vertical[1]<=72. and end[0]<start[0] and end[1]<start[1]):
+            raise Stop('ARM_PATH','운반에 앞선 낮은 구간에서 팔 상승 범위를 확인하지 못했습니다.')
+        if loaded_entry_redrive and not (transport_raise and gripped and self.held is not None and
+                                         (self.held.get('lift_proven') or pending_lift) and self.held.get('source')=='warehouse'
+                                         and 929<=q0[0]<=WAREHOUSE_CARRY_PAN_MAX and 611<=q0[4]<=646
+                                         and 123.<=radial[0]<=start_x<=radial[1]<=(183. if pending_lift else 149.)
+                                         and (27.2 if pending_lift else 38.5)<=vertical[0]<=start_z<end_z<=vertical[1]<=72.
+                                         and end_z-start_z<=14. and end[0]<start[0]):
+            raise Stop('ARM_PATH','측정된 창고 상승 구간에서만 어깨 재구동을 할 수 있습니다.')
+        close_contact_pacing=(gripped and (bool(getattr(self,'_low_load_proof_active',False)) or checked_proof or loaded_entry or firm_proof)
+                              and self.held is not None and self.held.get('source')=='warehouse'
+                              and 929<=q0[0]<=WAREHOUSE_CARRY_PAN_MAX and 611<=q0[4]<=646
+                              and (128. if loaded_entry else 131.5 if checked_proof else 133.)<=start_x<=205. and 27.2<=start_z<=48.
+                              and 0.<end_z-start_z<=18. and abs(end_x-start_x)<=6.
+                              and end[0]<start[0] and end[1]<start[1])
+        boost=extended or seat_raise or warehouse_loaded_bridge or warehouse_raise or far_proof or angled_warehouse_lift or proof_raise or close_contact_pacing
+        if close_contact_pacing:
+            origin_x,origin_z=(start_x,start_z) if loaded_entry else self.held['contact']
+            radial=(max(radial[0],origin_x-6.),min(radial[1],origin_x+6.))
+            vertical=(max(vertical[0],min(start_z,origin_z)-1.5),vertical[1])
+            if not all(ok(p) for p in pts):
+                raise Stop('ARM_PATH','짧은 확인 상승을 바닥 접촉 범위 안에서 시작할 수 없습니다.')
         retract=transport_raise and end_x<start_x-2. and end_z>=start_z-1. and end[0]<start[0] and end[1]<start[1]
         paced=bool((warehouse_raise or transport_raise) and gripped and self.held
-                   and self.held.get('source')=='warehouse' and self.held.get('lift_proven')
+                   and self.held.get('source')=='warehouse' and (self.held.get('lift_proven') or pending_lift)
                    and (end_z>start_z or retract))
-        led=(29 if extended else 24 if boost else 15,21)
+        warehouse_midrise=(paced and before_travel_height and self.region=='warehouse'
+                           and 929<=q0[0]<=WAREHOUSE_CARRY_PAN_MAX and 587<=q0[4]<=606
+                           and 135.<=start_x<=155. and 60.<=start_z<=73.
+                           and 135.<=end_x<=155. and 84.<=end_z<=89.)
+        warehouse_upper_launch=(paced and retract and end==tuple(self.p['high'])
+                                and self.region=='warehouse' and pending_lift
+                                and self.held.get('verified_shoulder_lead')
+                                and 929<=q0[0]<=WAREHOUSE_CARRY_PAN_MAX and 583<=q0[4]<=608
+                                and 133.<=start_x<=161. and 80.<=start_z<=89.)
+        warehouse_direct_launch=paced and direct_warehouse_rise
+        led=(29 if extended else 24 if boost or loaded_entry_redrive else 15,21)
         last_picture=-100.
         endpoint=np.asarray(tip(self.model,end))
         old={j:self.bus.read2(j,46) for j in (2,3)}
         fixed=(q0[0],q0[3],q0[4])
-        now=time.monotonic();deadline=now+min(30.,6+d*.10)
+        now=time.monotonic()
+        base_time=min(30.,6+d*.10)
+        deadline=now+base_time+(4. if relaxed_trim else 0.)
         last_progress=now;best=-1;last=None;index=0;stable=0;seen=False
         readback_retry=False
         transport_trim=None
         recovery_edge=self.held.get('transport_edge') if paced else None
+        center_shift_logged=False
+        at_command=None
+        near_contact_drive=close_contact_pacing and start_x<=178.
+        shoulder_reserve_started=None
+        redrive=None
+        redriven=False
         try:
-            for j,speed in ((2,65 if boost else 53),(3,49)):
+            rates=(80,33) if near_contact_drive else (65 if boost else 53,49)
+            for j,speed in zip((2,3),rates):
                 self.bus.write2(j,46,speed)
             while time.monotonic()<deadline:
-                p=self.guard()
+                p=self.guard(health=(2,3)) if redrive is not None else self.guard()
                 if monitor is not None:
                     monitor(p)
                 a=p[1:3]
                 if max(abs(p[j]-fixed[k]) for k,j in enumerate((0,3,4)))>3 or not ok(a):
                     self.emit('arm_tracking_stop',actual=p,start=start,target=end,
                               fixed=fixed,radial=radial,vertical=vertical,command=last)
-                    raise Stop('ARM_TRACKING','팔이 확인한 경로를 벗어나거나 카메라/집게가 움직였습니다.')
+                    unchanged=max(abs(p[j]-fixed[k]) for k,j in enumerate((0,3,4)))<=3
+                    raise Stop('ARM_TRACKING','팔이 확인한 경로를 벗어나거나 카메라/집게가 움직였습니다.',
+                               details=dict(stop_condition='arm_workspace' if unchanged else 'fixed_pose_changed',pose=p))
+                if redrive is not None:
+                    measured,original_height,redrive_start=redrive
+                    gain=tip(self.model,a)[1]-original_height
+                    elapsed=time.monotonic()-redrive_start
+                    latch=self.bus.read2(4,42)
+                    jaw_load=self.bus.read2(4,60)&1023
+                    if (abs(a[1]-measured[2])>2 or not 465<=p[3]<=vis.WAREHOUSE_MAX_OPEN_TICK
+                            or not 464<=latch<=vis.WAREHOUSE_MAX_OPEN_TICK or jaw_load>85
+                            or gain< -1.5):
+                        raise Stop('ARM_TRACKING','준비 상승 재구동 중 빈 집게 또는 고정한 팔꿈치 위치가 달라졌습니다.',
+                                   details=dict(stop_condition='empty_rise_redrive_tracking',pose=p,start=measured,
+                                                gain_mm=gain,jaw_goal=latch,jaw_load=jaw_load,elbow_limit_ticks=2))
+                    if gain>=4. or elapsed>=ARM_PROGRESS_LIMIT_S and gain>=1.:
+                        self.freeze((2,3))
+                        self.bus.write2(2,46,rates[0])
+                        self.emit('empty_warehouse_rise_redrive_verified',pose=p,gain_mm=round(gain,2),target=end)
+                        redrive=None
+                        last=None
+                        last_progress=time.monotonic()
+                        deadline=max(deadline,last_progress+ARM_PROGRESS_LIMIT_S)
+                        continue
+                    if elapsed>=ARM_PROGRESS_LIMIT_S:
+                        raise Stop('ARM_STALLED','어깨를 더 구동했지만 빈 팔이 충분히 올라가지 않았습니다.',
+                                   details=dict(stop_condition='empty_rise_redrive_no_progress',pose=p,start=measured,
+                                                gain_mm=gain,minimum_gain_mm=1.,seconds_limit=ARM_PROGRESS_LIMIT_S,
+                                                target=end,last_command=last,shoulder_rate=EMPTY_RISE_REDRIVE_RATE))
+                    self.cancel.wait(.043)
+                    continue
                 if gripped:
                     self.check_hold()
                     if recovery_edge is not None:
                         if time.monotonic()-last_picture>.15 or stable:
                             edge=self.transport_cube_edge()
-                            if (abs(edge['tilt']-recovery_edge['tilt'])>7 or
-                                    fixed[2]==recovery_edge['camera_tick'] and abs(edge['cx']-recovery_edge['cx'])>22):
-                                raise Stop('CARGO_ATTITUDE','몸통 쪽으로 당기는 동안 큐브 자세가 달라졌습니다.')
+                            center_shift_logged=(self.check_transport_recovery_attitude(
+                                edge,recovery_edge,fixed,p,phase='transport_retraction',
+                                report_shift=not center_shift_logged) or center_shift_logged)
+                            if observe_cargo is not None:
+                                observe_cargo(p,edge)
                             last_picture=time.monotonic()
                     elif time.monotonic()-last_picture>.48:
-                        self.ensure_visible(high=False)
+                        seen_cargo=self.ensure_visible(high=False)
+                        if observe_cargo is not None:
+                            observe_cargo(p,seen_cargo)
                         last_picture=time.monotonic()
                 search=range(len(pts)) if paced else range(max(0,index-8),min(len(pts),index+36))
                 index=min(search,
@@ -765,17 +1628,23 @@ class Live:
                 if max(abs(pts[index][j]-a[j]) for j in (0,1))>(26 if boost else 20):
                     self.emit('arm_tracking_stop',actual=p,start=start,target=end,
                               waypoint=pts[index],command=last,transport_pacing=paced)
-                    raise Stop('ARM_TRACKING','어깨와 팔꿈치가 함께 이동하지 못했습니다.')
+                    raise Stop('ARM_TRACKING','어깨와 팔꿈치가 함께 이동하지 못했습니다.',
+                               details=dict(stop_condition='arm_joint_progress',pose=p))
                 progress=sum(abs(a[j]-start[j]) for j in (0,1))
                 if progress>best:
                     best=progress;last_progress=time.monotonic()
                 reached=max(abs(a[j]-end[j]) for j in (0,1))<=5
                 if contact_precision:
                     separation=np.abs(np.asarray(tip(self.model,a))-endpoint)
-                    reached=separation[0]<=.7 and separation[1]<=.65
+                    reached=np.all(separation<=contact_tolerance) and (not grip_offset or
+                             max(abs(v-g) for v,g in zip(a,end))<=GRIP_OFFSET_TICK_LIMIT)
                 elif seat_precision:
                     separation=np.abs(np.asarray(tip(self.model,a))-endpoint)
-                    reached=separation[0]<=1.7 and separation[1]<=1.5
+                    # Give the fine correction time to advance before accepting
+                    # the wider handoff back to visual seating measurements.
+                    limits=seat_tolerance if time.monotonic()-last_progress>1.1 else SEAT_POSITION_TOLERANCE_MM
+                    reached=np.all(separation<=limits) and (seat_tick_limit is None or
+                                max(abs(v-g) for v,g in zip(a,end))<=seat_tick_limit)
                 elif not reached and end!=tuple(self.p['high']):
                     separation=np.abs(np.asarray(tip(self.model,a))-endpoint)
                     reached=(max(abs(a[j]-end[j]) for j in (0,1))<=9 and
@@ -785,24 +1654,35 @@ class Live:
                 elif transport_trim is not None:
                     error=np.abs(endpoint-np.asarray(tip(self.model,a)))
                     reached=reached and error[0]<=2.5 and error[1]<=2.
-                if not reached and time.monotonic()-last_progress>2.8:
+                if finish_at_feedback is not None:
+                    # End this leg at a checked handoff. Its caller still
+                    # owns any final height, load or vision verification.
+                    reached=finish_at_feedback(p)
+                if not reached and time.monotonic()-last_progress>ARM_PROGRESS_LIMIT_S:
                     remaining=endpoint-np.asarray(tip(self.model,a))
-                    if (paced and retract and recovery_bounds is None and last is not None
+                    midrise_lag=(warehouse_midrise and transport_midrise_shoulder_lag(start,end,a,last,remaining))
+                    retract_lag=(paced and retract and last is not None
                             and a[0]-last[0]>=10 and abs(a[1]-last[1])<=3 and a[0]-end[0]>5
-                            and start[1]-a[1]-(start[0]-a[0])*(start[1]-end[1])/(start[0]-end[0])>=5):
+                            and start[1]-a[1]-(start[0]-a[0])*(start[1]-end[1])/(start[0]-end[0])>=5)
+                    if recovery_bounds is None and (midrise_lag or retract_lag):
                         feedback=self.stationary_transport_feedback(a,last,fixed,measure_edge=True)
                         if feedback is not None:
                             measured,edge=feedback
+                            if midrise_lag and abs(edge['tilt'])>5.5:
+                                raise Stop('CARGO_ATTITUDE','어깨를 보정하기 전에 큐브 기울기가 달라졌습니다.')
                             if recovery_edge is None:
                                 recovery_edge=dict(edge,camera_tick=fixed[2])
                                 self.held['transport_edge']=recovery_edge
-                            recovery_bounds=(start_x+4.,tip(self.model,measured)[1]-1.5)
+                            mx,mz=tip(self.model,measured)
+                            forward=(min(radial[1],151.,mx+8.5) if midrise_lag else start_x+4.)
+                            recovery_bounds=(forward,mz-1.5)
                             # The paired planner holds the leading elbow. Only
                             # the shoulder gets additional position lead, within
                             # the same 24-tick envelope as the loaded lift.
                             led=(24,led[1])
                             self.emit('transport_shoulder_recovery',actual=measured,target=end,
-                                      previous_command=last,cube_tilt_deg=round(recovery_edge['tilt'],2))
+                                      previous_command=last,cube_tilt_deg=round(recovery_edge['tilt'],2),
+                                      segment='warehouse_midrise' if midrise_lag else 'retract')
                             last_progress=time.monotonic()
                             deadline=max(deadline,last_progress+3.5)
                             continue
@@ -831,16 +1711,45 @@ class Live:
                             if (ok(measured) and 105.<=x<=185. and 80.<=z<=132. and
                                     abs(x-end_x)<=4. and abs(z-end_z)<=4. and
                                     max(abs(v-g) for v,g in zip(measured,end))<=12):
-                                if recovery_edge is not None and (abs(edge['tilt']-recovery_edge['tilt'])>7 or
-                                        fixed[2]==recovery_edge['camera_tick'] and abs(edge['cx']-recovery_edge['cx'])>22):
-                                    raise Stop('CARGO_ATTITUDE','운반을 이어가기 전에 큐브 기울기가 달라졌습니다.')
+                                if recovery_edge is not None:
+                                    self.check_transport_recovery_attitude(
+                                        edge,recovery_edge,fixed,(*p[:1],*measured,*p[3:]),
+                                        phase='transport_handoff',report_shift=not center_shift_logged)
                                 if recovery_edge is None:
                                     self.held['transport_edge']=dict(edge,camera_tick=fixed[2])
                                 self.emit('transport_continue_from_measured',actual=measured,target=end,
                                           remaining_radial_mm=round(end_x-x,2),remaining_height_mm=round(end_z-z,2),
                                           cube_tilt_deg=round(edge['tilt'],2))
                                 return measured
-                    self.emit('arm_stall',start=start,target=end,actual=a,command=last,
+                    if not redriven and not gripped and not contact_precision and last is not None:
+                        corrected=self.empty_warehouse_rise_redrive(p,end,last,radial,vertical)
+                        if corrected is not None:
+                            measured=self.guard(force=True)
+                            retry=(self.empty_warehouse_rise_redrive(measured,end,last,radial,vertical)
+                                   if max(abs(v-w) for v,w in zip(measured,p))<=2 else None)
+                            if retry is not None:
+                                self.bus.write2(2,46,EMPTY_RISE_REDRIVE_RATE)
+                                self.used.update((2,3))
+                                seen=True
+                                self.executor.grouped_arm_goal(dict(zip((2,3),retry)))
+                                self.emit('empty_warehouse_rise_redrive_started',pose=measured,target=end,
+                                          previous_command=last,command=retry,shoulder_rate=EMPTY_RISE_REDRIVE_RATE,
+                                          old_shoulder_rate=rates[0],seconds_limit=ARM_PROGRESS_LIMIT_S)
+                                last=retry
+                                redrive=(measured,tip(self.model,measured[1:3])[1],time.monotonic())
+                                redriven=True
+                                deadline=max(deadline,redrive[2]+ARM_PROGRESS_LIMIT_S+.2)
+                                continue
+                    feedback=None
+                    if close_contact_pacing:
+                        feedback=[{'goal':self.bus.read2(j,42),'signed_speed':self.bus.read2(j,58),
+                                   'load':self.bus.read2(j,60)&1023,'voltage_raw':self.bus.read1(j,62)}
+                                  for j in (2,3)]
+                    elif paced:
+                        feedback=[{'goal':self.bus.read2(j,42),'signed_speed':self.bus.read2(j,58),
+                                   'load':self.bus.read2(j,60)&1023} for j in (2,3)]
+                    self.emit('arm_stall',start=start,target=end,actual=a,command=last,feedback=feedback,
+                              seconds_limit=ARM_PROGRESS_LIMIT_S,
                               remaining_radial_mm=round(float(remaining[0]),2),
                               remaining_height_mm=round(float(remaining[1]),2))
                     reason=('팔은 움직였지만 목표까지 남은 거리가 줄지 않았습니다.' if best>0 else
@@ -851,11 +1760,46 @@ class Live:
                     if stable>=3:
                         if transport_trim is not None:
                             self.emit('transport_endpoint_verified',actual=a,target=end)
+                        if relaxed_trim:
+                            self.emit('warehouse_midface_target_verified',actual=a,target=end,
+                                      error_mm=[round(float(v),2) for v in separation],tolerance_mm=1.5)
                         return a
+                    if relaxed_trim or finish_at_feedback is not None:
+                        # Do not send an extra correction after reaching
+                        # the verified handoff range.
+                        self.cancel.wait(.043)
+                        continue
                 else:
                     stable=0
-                if paced:
+                shoulder_corner=None
+                command_ok=ok
+                stalled_shoulder=(last is not None and a[0]-last[0]>=8 and time.monotonic()-last_progress>=.50)
+                launch_shoulder=(firm_proof and last is None)
+                if (near_contact_drive and self.held.get('proof_shoulder_room') and start_x<=174.
+                        and (launch_shoulder or stalled_shoulder)):
+                    ax,az=tip(self.model,a)
+                    if ax<=origin_x+3.5 and origin_z-1.5<=az<=end_z-1.4 and (
+                            shoulder_reserve_started is None or time.monotonic()-shoulder_reserve_started<3.6):
+                        extra_x=min(184.,origin_x+10.)
+                        shoulder_limit_z=min(vertical[1],origin_z+18.,end_z+6.)
+                        command_ok=lambda r:ok(r,z_upper=shoulder_limit_z)
+                        shoulder_corner=lambda r:ok(r,extra_x=extra_x,z_upper=shoulder_limit_z)
+                launch=()
+                if loaded_entry_redrive and transport_trim is None:
+                    commands=loaded_entry_redrive_goals(start,end,a,led)
+                elif paced:
                     commands=transport_goals(start,end,a,led,transport_trim)
+                    if (warehouse_upper_launch or warehouse_direct_launch) and transport_trim is None and recovery_bounds is None:
+                        # Prefer a checked shoulder lead to a 3-tick paired
+                        # setpoint that leaves both loaded joints stationary.
+                        # At the lower edge of the upper lane, let the shoulder
+                        # gain height before asking the elbow to move inward.
+                        # Even a two-tick elbow lead can briefly dip under it.
+                        hold_elbow=tip(self.model,a)[1]<vertical[0]+2.5
+                        launch=list(upper_warehouse_launch_goals(start,end,a,hold_elbow=hold_elbow))
+                        commands=chain(launch,commands)
+                elif close_contact_pacing:
+                    commands=close_contact_lift_goals(start,end,a,shoulder_corner is not None)
                 else:
                     commands=[]
                     lead_choices=(35,27,23,16,10,6) if boost else (23,16,10,6)
@@ -892,26 +1836,50 @@ class Live:
                                 paired.extend((ss,a[1]-step) for step in (14,10,7,4)
                                               if ee<a[1]-step)
                         commands=paired+commands
+                if (relaxed_trim and end_x<start_x-1.5 and end_z>=start_z-1.
+                        and end[0]<a[0]-1 and end[1]<a[1]-1):
+                    # When the full elbow endpoint alone would cross the
+                    # radial boundary, a shorter paired command can still
+                    # retract. All four asynchronous corners are checked
+                    # below, just as for the original path.
+                    commands=open_retreat_pair_goals(a,end,led)+commands
                 for s,e in commands:
                     if recovery_bounds is not None and e<a[1]:
                         shoulder_fraction=(start[0]-a[0])/(start[0]-end[0])
                         if start[1]-a[1]-shoulder_fraction*(start[1]-end[1])>=3:
                             e=a[1]
-                    if (s,e)==a or not all(ok(r) for r in ((s,a[1]),(a[0],e),(s,e))):
+                    if (s,e)==a or not close_contact_corners_clear(a,(s,e),command_ok,shoulder_corner):
                         continue
                     if any(not self.bounds[j][0]<=v<=self.bounds[j][1] or
                            clip_arm_goal(j,a[j-2],v,a[3-j],p[4])[0]!=v for j,v in ((2,s),(3,e))):
                         continue
+                    if (near_contact_drive and keep_close_contact_goal(last,(s,e),at_command,a)
+                            and all(ok(r) for r in ((last[0],a[1]),(a[0],last[1]),last))
+                            and all(clip_arm_goal(j,a[j-2],g,a[3-j],p[4])[0]==g
+                                    for j,g in zip((2,3),last))):
+                        break
                     # Keep the selected command long enough to break static
                     # friction; do not alternate two nearly identical goals.
                     if (s,e)!=last:
+                        if (warehouse_upper_launch or warehouse_direct_launch) and (s,e) in launch:
+                            launch_event=('warehouse_direct_lift_launch' if warehouse_direct_launch else
+                                          'warehouse_upper_lift_launch')
+                            self.emit(launch_event,actual=a,goal=(s,e),target=end,
+                                      elbow_held=hold_elbow)
+                        if shoulder_corner is not None and (not ok((s,a[1])) or s<end[0]):
+                            if shoulder_reserve_started is None:
+                                shoulder_reserve_started=time.monotonic()
+                            self.emit('warehouse_lift_shoulder_reserve',actual=a,goal=(s,e),
+                                      radial_command_upper_mm=round(extra_x,2))
+                        if close_contact_pacing:
+                            self.emit('warehouse_close_contact_lift_step',actual=a,goal=(s,e),rates=rates)
                         self.used.update((2,3))
                         seen=True
                         try:
                             self.executor.grouped_arm_goal({2:s,3:e})
                         except RuntimeError as err:
                             if (str(err)!='Goal register was not confirmed' or readback_retry or
-                                    not (seat_raise or seat_precision or warehouse_raise or far_proof or angled_warehouse_lift or proof_raise or
+                                    not (seat_raise or seat_precision or warehouse_raise or far_proof or angled_warehouse_lift or proof_raise or close_contact_pacing or
                                          ((gripped or empty_recovery) and self.single_cube_recipe is not None))):
                                 raise
                             readback_retry=True
@@ -930,10 +1898,12 @@ class Live:
                                        for i,g in ((2,s),(3,e))):
                                     raise
                                 self.executor.grouped_arm_goal({2:s,3:e})
-                        last=(s,e);seen=True
+                        last=(s,e);at_command=a;seen=True
                     break
                 self.cancel.wait(.043)
-            raise Stop('ARM_DEADLINE','팔 이동의 시간 한도를 넘겼습니다.')
+            raise Stop('ARM_DEADLINE','팔 이동의 시간 한도를 넘겼습니다.',
+                       details=dict(phase='open_warehouse_midface' if relaxed_trim else 'arm_move',
+                                    seconds_limit=round(deadline-now,2),start=start,target=end,last_command=last))
         finally:
             if seen:
                 self.freeze((2,3))
@@ -941,12 +1911,43 @@ class Live:
                 if 1<=v<=1500:
                     self.bus.write2(j,46,v)
 
+    def empty_warehouse_rise_redrive(self,q,end,previous,radial,vertical):
+        from arm_limits import clip_arm_goal
+        if (getattr(self,'region',None)!='warehouse' or self.held is not None or not 925<=q[0]<=984 or not 611<=q[4]<=647
+                or not 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK or end[0]>=q[1]-7
+                or not 464<=self.bus.read2(4,42)<=vis.WAREHOUSE_MAX_OPEN_TICK
+                or (self.bus.read2(4,60)&1023)>85):
+            return None
+        x,z=tip(self.model,q[1:3])
+        _,goal_z=tip(self.model,end)
+        if not (125.<=x<=178. and 58.<=z<100. and goal_z>=z+4.):
+            return None
+        zl,zh=max(vertical[0],z-1.5),min(vertical[1],goal_z+2.)
+        for lead in (28,25,22,19,16,12,8):
+            shoulder=max(end[0],q[1]-lead)
+            if (shoulder>previous[0]-3 or not self.bounds[2][0]<=shoulder<=self.bounds[2][1]
+                    or clip_arm_goal(2,q[1],shoulder,q[2],q[4])[0]!=shoulder):
+                continue
+            goal=(shoulder,q[2])
+            path=arm_tick_path(q[1:3],goal)
+            if all(radial[0]<=u<=radial[1] and zl<=v<=zh
+                   for u,v in (tip(self.model,(s,e+d)) for s,e in path for d in (-2,0,2))):
+                return goal
+        return None
+
     def arm_descent(self,q0,end,radial,vertical,gripped,seat_precision,monitor=None,
-                    floor_pick_entry=False,contact_precision=False):
+                    floor_pick_entry=False,contact_precision=False,warehouse_approach_waypoint=False,
+                    contact_tolerance=(.7,.65),warehouse_pick_descent=False,grip_offset=False,
+                    offset_near=False,offset_fits=None,
+                    seat_tolerance=SEAT_POSITION_TOLERANCE_MM,seat_tick_limit=None):
         """Lower under feedback; a sync-write packet alone does not align motion."""
         from arm_limits import clip_arm_goal
         start=q0[1:3]
         fixed=(q0[0],q0[3],q0[4])
+        open_warehouse_descent=(not gripped and self.held is None and self.region=='warehouse'
+                                and 465<=q0[3]<=vis.WAREHOUSE_MAX_OPEN_TICK)
+        pan_limit=10 if open_warehouse_descent else 3
+        fixed_limits=dict(pan=pan_limit,jaw=3,camera=3)
         endpoint=np.asarray(tip(self.model,end))
         _, start_z=tip(self.model,start)
         # This is a handoff to a visual correction, not a declaration that
@@ -958,6 +1959,10 @@ class Live:
                       51.<=start_z<=65. and (143.<=endpoint[0]<=176. or far_entry) and
                       34.<=endpoint[1]<=37. and vertical[0]>=31. and
                       radial[1]<=endpoint[0]+7.)
+        upper_entry=(warehouse_approach_waypoint and not gripped and not seat_precision and not contact_precision
+                     and self.held is None and self.region=='warehouse' and getattr(self,'adaptive_warehouse_jaws',False)
+                     and 925<=q0[0]<=984 and 465<=q0[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and 611<=q0[4]<=646
+                     and start_z>90. and 82.<=endpoint[1]<=86.)
         empty_overhead=(not gripped and getattr(self,'adaptive_warehouse_jaws',False)
                         and self.region=='warehouse' and 465<=q0[3]<=vis.WAREHOUSE_MAX_OPEN_TICK
                         and 54.<=start_z<=70. and endpoint[1]<=40.
@@ -966,6 +1971,27 @@ class Live:
                   getattr(self,'adaptive_warehouse_jaws',False) and 955<=q0[0]<=975 and
                   611<=q0[4]<=646 and 465<=q0[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and
                   174.<=endpoint[0]<=197. and 34.<=endpoint[1]<=75.)
+        far_hover_entry=(warehouse_approach_waypoint and far_pair and not seat_precision and
+                         not contact_precision and start_z>=79. and 70.<=endpoint[1]<=74.)
+        near_pick_recovery=(warehouse_pick_descent and not gripped and not seat_precision and not contact_precision
+                            and self.held is None and self.region=='warehouse'
+                            and getattr(self,'adaptive_warehouse_jaws',False)
+                            and 925<=q0[0]<=984 and 611<=q0[4]<=646
+                            and 465<=q0[3]<=vis.WAREHOUSE_MAX_OPEN_TICK
+                            and vertical[0]>=31. and 32.8<=endpoint[1]<=41.
+                            and 51.<=start_z<=70. and radial[1]<=endpoint[0]+7.)
+        recovery_floor=max(vertical[0],endpoint[1]+8.)
+        loaded_bay_upper=(gripped and self.held is not None and self.held.get('lift_proven')
+                          and self.region==Slot(1,1) and 50<=q0[0]<=71 and 555<=q0[4]<=638
+                          and 79.<=vertical[0]<=94. and 82.<=endpoint[1]<=92.)
+        zone2_floor_hover=(gripped and not seat_precision and not contact_precision
+                          and self.held is not None and self.held.get('lift_proven')
+                          and self.region==Slot(2,1) and 80.<=vertical[0]<=92.
+                          and 85.5<=endpoint[1]<=94.)
+        loaded_bay_seating=(gripped and self.held is not None and self.held.get('lift_proven')
+                           and self.region==Slot(1,1) and 53<=q0[0]<=65 and 613<=q0[4]<=633
+                           and 137.<=endpoint[0]<=150. and 27.<=endpoint[1]<=45.
+                           and endpoint[1]<start_z<=92. and radial[1]<=endpoint[0]+8.)
         overhead_enabled=False
         def ok(a):
             try:
@@ -978,7 +2004,16 @@ class Live:
             return radial[0]<=x<=hi and vertical[0]<=z<=vertical[1]
         speeds={j:self.bus.read2(j,46) for j in (2,3)}
         now=time.monotonic()
-        deadline=now+min(26.,8.+.12*max(end[0]-start[0],end[1]-start[1]))
+        relaxed_trim=contact_precision and contact_tolerance==(1.5,1.5)
+        offset_trim=(grip_offset and relaxed_trim and open_warehouse_descent and not seat_precision
+                     and self.at_warehouse_pick_pan(q0[0]) and 611<=q0[4]<=646)
+        offset_phase=None
+        offset_leading=bool(offset_trim)
+        near_lead_until=None
+        terminal_pair=None
+        offset_attempts=0
+        offset_boosted=False
+        deadline=now+min(26.,8.+.12*max(end[0]-start[0],end[1]-start[1]))+(4. if relaxed_trim else 0.)
         best=-float('inf')
         progress_at=now
         last_picture=-100.
@@ -986,9 +2021,13 @@ class Live:
         last_report=None
         stable=0
         visual_stable=0
+        upper_stable=0
         retries=0
         balance=None
         balance_attempts=0
+        balance_sample=None
+        balance_replanned=False
+        pick_reanchored=False
         path_start=start
         touched=False
         self.emit('arm_descent_started',start=start,target=end,radial=radial,vertical=vertical,far_paired=far_pair)
@@ -996,12 +2035,22 @@ class Live:
             self.bus.write2(2,46,37)
             self.bus.write2(3,46,56)
             while time.monotonic()<deadline:
-                p=self.guard()
+                recheck_offset=(offset_trim and offset_phase is None and offset_attempts<2
+                                and last is not None and time.monotonic()-progress_at>1.1)
+                p=self.guard(force=True) if recheck_offset else self.guard()
                 a=p[1:3]
-                if max(abs(p[j]-fixed[k]) for k,j in enumerate((0,3,4)))>3 or not ok(a):
+                fixed_errors=dict(pan=abs(p[0]-fixed[0]),jaw=abs(p[3]-fixed[1]),camera=abs(p[4]-fixed[2]))
+                changed_axes=[axis for axis,error in fixed_errors.items() if error>fixed_limits[axis]]
+                if changed_axes or not ok(a):
+                    stop_condition='fixed_pose_changed' if changed_axes else 'arm_workspace'
                     self.emit('arm_tracking_stop',actual=p,start=start,target=end,
-                              fixed=fixed,radial=radial,vertical=vertical,command=last)
-                    raise Stop('ARM_TRACKING','하강 중 팔이 확인한 경로를 벗어났습니다.')
+                              fixed=fixed,radial=radial,vertical=vertical,command=last,
+                              stop_condition=stop_condition,changed_axes=changed_axes,
+                              fixed_errors_ticks=fixed_errors,fixed_limits_ticks=fixed_limits)
+                    reason=('하강 중 회전축·집게·카메라 중 고정 자세 허용치를 벗어난 축이 있습니다.'
+                            if changed_axes else '하강 중 팔이 확인한 경로를 벗어났습니다.')
+                    raise Stop('ARM_TRACKING',reason,details=dict(stop_condition=stop_condition,pose=p,
+                               changed_axes=changed_axes,fixed_errors_ticks=fixed_errors,fixed_limits_ticks=fixed_limits))
                 if monitor is not None:
                     monitor(p)
                 now=time.monotonic()
@@ -1013,8 +2062,28 @@ class Live:
                 tip_delta=np.asarray(tip(self.model,a))-endpoint
                 delta=np.abs(tip_delta)
                 ticks_error=max(abs(v-g) for v,g in zip(a,end))
-                reached=(ticks_error<=7 and delta[0]<=(.7 if contact_precision else 1.7 if seat_precision else 2.1)
-                         and delta[1]<=(.65 if contact_precision else 1.5 if seat_precision else 2.0))
+                tick_limit=GRIP_OFFSET_TICK_LIMIT if offset_trim else SEAT_DESCENT_TICK_LIMIT
+                tolerances=(2.1,2.0)
+                if contact_precision:
+                    tolerances=contact_tolerance
+                elif seat_precision:
+                    tolerances=SEAT_POSITION_TOLERANCE_MM
+                    if now-progress_at>1.1:
+                        tolerances=seat_tolerance
+                        if seat_tick_limit is not None:
+                            tick_limit=seat_tick_limit
+                reached=ticks_error<=tick_limit and np.all(delta<=tolerances)
+                # Try to finish the requested travel before accepting the
+                # normal tolerance on a settled, quantized endpoint.
+                refining=(offset_trim and last is not None and reached and
+                          max(delta)>.5 and now-progress_at<.45)
+                if refining:
+                    reached=False
+                # At hover, the next leg starts from measured encoders after
+                # restoring the loading camera angle and checking the board.
+                at_zone2_hover=(zone2_floor_hover and now-progress_at>1.1 and ticks_error<=10
+                               and delta[0]<=3. and delta[1]<=2.)
+                reached=reached or at_zone2_hover
                 if (far_pair and now-progress_at>2.2 and 51.<=endpoint[1]<=75. and not contact_precision and
                         ticks_error<=8 and delta[0]<=3.2 and delta[1]<=3.2 and
                         tip(self.model,a)[1]>=49. and (self.bus.read2(4,60)&1023)<=85):
@@ -1023,8 +2092,19 @@ class Live:
                     reached=True
                 stable=stable+1 if reached else 0
                 if stable>=3:
-                    self.emit('arm_descent_verified',start=start,target=end,actual=a)
+                    if at_zone2_hover:
+                        self.emit('zone2_hover_from_feedback',actual=a,target=end,
+                                  remaining_ticks=[g-v for v,g in zip(a,end)],tolerance_ticks=10,
+                                  error_mm=[round(float(v),2) for v in delta])
+                    self.emit('arm_descent_verified',start=start,target=end,actual=a,
+                              error_ticks=ticks_error,limit_ticks=tick_limit,offset_attempts=offset_attempts)
+                    if relaxed_trim:
+                        self.emit('warehouse_midface_target_verified',actual=a,target=end,
+                                  error_mm=[round(float(v),2) for v in delta],tolerance_mm=1.5)
                     return a
+                if relaxed_trim and reached:
+                    self.cancel.wait(.043)
+                    continue
                 in_visual_entry=(visual_entry and ticks_error<=12
                                  and abs(tip_delta[0])<=2.8 and -.5<=tip_delta[1]<=2.8
                                  and (self.bus.read2(4,60)&1023)<=85)
@@ -1034,16 +2114,37 @@ class Live:
                               remaining_radial_mm=round(float(-tip_delta[0]),2),
                               above_target_mm=round(float(tip_delta[1]),2))
                     return a
+                # At this high, empty waypoint, the measured tip may already
+                # be at height while a joint falls a few ticks short. The
+                # next leg validates its path from these actual encoders.
+                waypoint_ok=((upper_entry and empty_upper_waypoint_reached(ticks_error,tip_delta)) or
+                             (far_hover_entry and ticks_error<=9 and max(delta)<=4.4 and
+                              65.<=endpoint[1]+tip_delta[1]<=77.))
+                upper_ok=(waypoint_ok and now-progress_at>1.1 and (self.bus.read2(4,60)&1023)<=85)
+                upper_stable=upper_stable+1 if upper_ok else 0
+                if upper_stable>=3:
+                    self.emit('warehouse_approach_waypoint_verified',start=start,target=end,actual=a,
+                              remaining_radial_mm=round(float(-tip_delta[0]),2),
+                              above_target_mm=round(float(tip_delta[1]),2))
+                    return a
                 # Report and time actual encoder feedback, not the requested goals.
                 progress=min((a[0]-path_start[0])/max(1,end[0]-path_start[0]),
                              (a[1]-path_start[1])/max(1,end[1]-path_start[1]))
-                if progress>best+1e-5:
+                if offset_trim:
+                    progress=-math.hypot(*delta)
+                    if (offset_leading and (offset_near and (a[1]<start[1] or
+                            near_lead_until is not None and now>=near_lead_until)
+                            or not offset_near and a[1]-start[1]>=3)):
+                        offset_leading=False
+                if progress>best+(.1 if offset_trim else 1e-5):
                     best=progress
                     progress_at=now
-                def allowed_at(actual,g):
+                def allowed_at(actual,g,*,pick_recovery=False,shoulder_recoil=0):
                     if any(not self.bounds[j][0]<=v<=self.bounds[j][1]
                            or clip_arm_goal(j,actual[j-2],v,actual[3-j],p[4])[0]!=v
                            for j,v in zip((2,3),g)):
+                        return False
+                    if offset_trim and offset_fits is not None and not offset_fits(g):
                         return False
                     # The earlier stop showed shoulder run-on and elbow recoil.
                     # Check corners that include a small real-motion reserve.
@@ -1051,17 +2152,49 @@ class Live:
                     ss,ee=g
                     s_high=ss+4 if ss>s else s+1
                     e_high=ee+2 if ee>e else e+1
-                    return all(ok((u,v)) for u in (s,s_high) for v in (e-2,e_high))
+                    s_low=(min(s,ss) if pick_recovery else s)-shoulder_recoil
+                    if offset_trim and ss<s:
+                        s_low=ss-4
+                        if s_low<self.bounds[2][0]:
+                            return False
+                    if shoulder_recoil and s_low<self.bounds[2][0]:
+                        return False
+                    for u in (s_low,s_high):
+                        for v in ((min(e,ee) if pick_recovery or offset_trim else e)-2,e_high):
+                            if not ok((u,v)):
+                                return False
+                            if pick_recovery:
+                                x,z=tip(self.model,(u,v))
+                                if x>radial[1] or z<recovery_floor:
+                                    return False
+                    return True
 
                 def allowed(g):
                     return allowed_at(a,g)
 
+                def allowed_balance(actual,g):
+                    return allowed_at(actual,g,pick_recovery=near_pick_recovery)
+
                 lag=now-progress_at>1.1
-                takeup=(lag and not gripped and getattr(self,'adaptive_warehouse_jaws',False)
+                # At full reach an elbow-only retry raises the fingers.
+                # Freeze and hand off to a new two-aperture observation.
+                # This is not a declaration of contact or a successful lift.
+                if (offset_trim and offset_fits is not None and lag and offset_phase is None
+                        and ticks_error<=tick_limit and delta[0]<=1.5 and 1.5<tip_delta[1]<=5.
+                        and offset_fits(a) and (self.bus.read2(4,60)&1023)<=85):
+                    self.freeze((2,3))
+                    self.emit('warehouse_offset_visual_handoff',pose=p,target=end,
+                              depth_error_mm=float(delta[0]),above_mm=float(tip_delta[1]))
+                    return a
+                loaded_takeup=(lag and (loaded_bay_upper and tip(self.model,a)[1]>=94. or loaded_bay_seating)
+                               and self.bus.read2(4,42)==392)
+                takeup=(loaded_takeup or lag and not gripped and getattr(self,'adaptive_warehouse_jaws',False)
                         and self.region=='warehouse' and 465<=p[3]<=vis.WAREHOUSE_MAX_OPEN_TICK)
                 def clear_height(pose):
                     try:
-                        return 58.<=tip(self.model,pose)[1]<=91.
+                        lower=(recovery_floor if near_pick_recovery else
+                               max(38.,endpoint[1]+8.) if loaded_bay_seating else 58.)
+                        return lower<=tip(self.model,pose)[1]<=91.
                     except ValueError:
                         return False
 
@@ -1072,41 +2205,220 @@ class Live:
                                and self.region=='warehouse' and 925<=p[0]<=984 and
                                611<=p[4]<=646 and 465<=p[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and
                                51.<=endpoint[1]<=65. and clear_height(a))
+                grip_load=self.bus.read2(4,60)&1023 if loaded_bay_seating else None
+                loaded_rebalance=(loaded_bay_seating and clear_height(a) and 108<=grip_load<=218
+                                  and self.bus.read2(4,42)==392)
+                pick_window=(near_pick_recovery and self.held is None and
+                             925<=p[0]<=984 and 611<=p[4]<=646 and
+                             465<=p[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and clear_height(a))
+                can_rebalance=loaded_rebalance or (recovery_safe or pick_window) and (self.bus.read2(4,60)&1023)<=85
                 goal=None
+                # The last few mm have too little floor clearance for the
+                # normal 10-14 tick shoulder lead. Recompute every leg from
+                # feedback with the same run-on and elbow recoil margins.
+                if (recheck_offset and not reached and lag and last[1]>a[1] and end[1]>a[1]
+                        and (self.bus.read2(3,58)&1023)==0 and (self.bus.read2(4,60)&1023)<=85):
+                    s,e=a
+                    lead=None
+                    if offset_near:
+                        lead=next(((ss,e) for ss in range(min(s+4,end[0]),s,-1)
+                                   if allowed((ss,e)) and allowed_at((ss,e),(ss,e+1))),None)
+                    offset_attempts+=1
+                    if lead is not None:
+                        offset_phase=('shoulder',a,lead,now+.5)
+                        self.emit('grip_offset_shoulder_lead',actual=a,goal=lead,target=end,
+                                  attempt=offset_attempts,previous_command=last)
+                    else:
+                        # A distant cube needs elbow extension before descent.
+                        offset_phase=('shoulder',a,a,now)
+                    progress_at=now
+                if offset_phase is not None:
+                    phase,origin,requested,until=offset_phase
+                    jaw_load=self.bus.read2(4,60)&1023
+                    if jaw_load>85 or not 465<=p[3]<=vis.WAREHOUSE_MAX_OPEN_TICK:
+                        raise Stop('ARM_TRACKING','추가 보정 중 열린 집게 폭 또는 부하가 허용 범위를 벗어났습니다.',
+                                   details=dict(pose=p,phase=phase,load=jaw_load,load_limit=85,
+                                                jaw_tick_limits=[465,vis.WAREHOUSE_MAX_OPEN_TICK]))
+                    if phase=='shoulder' and a[0]<requested[0] and now<until and a[1]==origin[1] and allowed(requested):
+                        goal=requested
+                    elif phase=='shoulder':
+                        # Stop advancing the shoulder. Give the elbow a larger
+                        # position lead only up to the checked final target.
+                        s,e=a
+                        follow=next(((s,ee) for ee in range(min(e+12,end[1]),e,-1)
+                                     if allowed((s,ee))),None)
+                        if follow is not None:
+                            self.bus.write2(3,46,GRIP_OFFSET_ELBOW_RATE)
+                            offset_boosted=True
+                            offset_phase=('elbow',a,follow,now+.85)
+                            goal=follow
+                            last=None
+                            self.emit('grip_offset_elbow_redrive',actual=a,goal=goal,target=end,
+                                      shoulder_gain_ticks=s-origin[0],rate=GRIP_OFFSET_ELBOW_RATE,
+                                      normal_rate=56,attempt=offset_attempts)
+                        else:
+                            offset_phase=None
+                            self.emit('grip_offset_elbow_no_clearance',actual=a,target=end,
+                                      radial=radial,vertical=vertical)
+                    else:
+                        # Keep the original timer and origin across recoil. Do
+                        # not chase a moving shoulder or accumulate five ticks
+                        # per sample. Recheck the elbow arc at the live pose.
+                        recoil=a[0]-origin[0]
+                        gain=a[1]-origin[1]
+                        if gain>=min(3,requested[1]-origin[1]):
+                            reason='elbow_advanced'
+                        elif now>=until:
+                            reason='redrive_timeout'
+                        elif abs(recoil)>GRIP_OFFSET_SHOULDER_RECOIL_TICKS:
+                            reason='shoulder_recoil_limit'
+                        else:
+                            goal=next(((a[0],ee) for ee in range(requested[1],a[1],-1)
+                                       if allowed((a[0],ee))),None)
+                            reason='no_safe_elbow_goal'
+                            if goal is not None and goal!=last and goal!=requested:
+                                self.emit('grip_offset_shoulder_recoil_accepted',actual=a,origin=origin,
+                                          shoulder_delta_ticks=recoil,limit_ticks=GRIP_OFFSET_SHOULDER_RECOIL_TICKS,
+                                          requested=requested,goal=goal,attempt=offset_attempts,
+                                          rate=GRIP_OFFSET_ELBOW_RATE,remaining_s=round(until-now,3))
+                        if goal is None:
+                            self.bus.write2(3,46,56)
+                            offset_boosted=False
+                            offset_phase=None
+                            self.emit('grip_offset_elbow_feedback',actual=a,origin=origin,reason=reason,
+                                      shoulder_delta_ticks=recoil,limit_ticks=GRIP_OFFSET_SHOULDER_RECOIL_TICKS,
+                                      gain_ticks=gain,attempt=offset_attempts)
+                            if gain>0:
+                                offset_leading=False
+                                progress_at=now
+                if offset_trim and goal is None and not reached:
+                    if not offset_leading or refining:
+                        # A slow elbow may need several samples for the last
+                        # few ticks. Do not reverse an unfinished trim to make
+                        # room for another descent while it is still valid.
+                        if (terminal_pair is not None and not refining and
+                                terminal_pair[0]>=a[0] and allowed(terminal_pair)):
+                            goal=terminal_pair
+                        else:
+                            goal=grip_offset_finish(self.model,a,end,allowed)
+                            terminal_pair=goal
+                        mode='terminal_trim'
+                    if goal is None and not refining:
+                        goal,mode=grip_offset_step(self.model,a,end,allowed,near=offset_near,leading=offset_leading)
+                        if mode=='near_lower' and near_lead_until is None:
+                            near_lead_until=now+.35
+                        elif mode not in ('near_lower','elbow_first','elbow_blocked'):
+                            offset_leading=False
+                    if goal is None:
+                        goal=a
+                        mode='hold'
+                    if goal!=last:
+                        self.emit('grip_offset_step',mode=mode,near=offset_near,actual=a,goal=goal,
+                                  step_ticks=[v-u for u,v in zip(a,goal)],
+                                  forward_left_mm=round(float(-tip_delta[0]),2),
+                                  down_left_mm=round(float(tip_delta[1]),2))
                 if balance is not None:
                     phase,origin,requested,until=balance
-                    if not recovery_safe or (self.bus.read2(4,60)&1023)>85 or now>until:
-                        balance=None
-                    elif phase=='shoulder' and a[0]>=requested[0]-2:
-                        elbow=(a[0],min(a[1]+13,end[1]))
-                        if elbow[1]-a[1]>=11 and allowed(elbow):
+                    failed=None
+                    settled=True
+                    shoulder_delta=a[0]-origin[0]
+                    adjusted_elbow=None
+                    if (near_pick_recovery and phase=='elbow' and a[0]!=requested[0]
+                            and abs(shoulder_delta)<=FINAL_PICK_SHOULDER_RECOIL_TICKS):
+                        # Hold the measured shoulder instead of fighting its
+                        # small recoil. Shorten the elbow leg if needed.
+                        adjusted_elbow=next(((a[0],e) for e in range(requested[1],max(a[1],origin[1]+4),-1)
+                                             if allowed_at(a,(a[0],e),pick_recovery=True,
+                                                           shoulder_recoil=FINAL_PICK_SHOULDER_RECOIL_TICKS)),None)
+                    if near_pick_recovery:
+                        axis=2 if phase=='shoulder' else 3
+                        sample=(phase,a) if (self.bus.read2(axis,58)&1023)==0 else None
+                        settled=sample is not None and sample==balance_sample
+                        balance_sample=sample
+                    if not can_rebalance or now>until:
+                        failed='clearance_or_jaw' if not can_rebalance else 'feedback_timeout'
+                    elif phase=='shoulder' and a[0]>=requested[0]-2 and settled:
+                        top=min(a[1]+13,end[1])
+                        elbow=next(((a[0],e) for e in range(top,a[1]+10,-1)
+                                    if allowed_balance(a,(a[0],e))),None) if near_pick_recovery else (a[0],top)
+                        if elbow is not None and elbow[1]-a[1]>=11 and allowed_balance(a,elbow):
                             balance=('elbow',a,elbow,now+1.25)
                             goal=elbow
                             self.emit('arm_descent_rebalance_elbow',actual=a,goal=elbow)
                         else:
-                            balance=None
-                    elif phase=='elbow' and a[1]-origin[1]>=5:
+                            failed='elbow_path'
+                    elif phase=='elbow' and a[1]-origin[1]>=5 and settled:
                         self.emit('arm_descent_rebalanced',actual=a,prior_origin=path_start)
                         path_start=tuple(min(v,g-1) for v,g in zip(a,end))
                         best=0.
                         progress_at=now
+                        pick_reanchored=near_pick_recovery
                         balance=None
-                    elif allowed(requested):
+                    elif adjusted_elbow is not None:
+                        # This leg passed the original radial checks at all
+                        # corners. Keep that original corridor when it rejoins
+                        # the descent rather than using the overhead reserve.
+                        overhead_enabled=False
+                        balance=('elbow',origin,adjusted_elbow,until)
+                        goal=adjusted_elbow
+                        self.emit('arm_descent_shoulder_recoil_accepted',actual=a,shoulder_delta_ticks=shoulder_delta,
+                                  allowance_ticks=FINAL_PICK_SHOULDER_RECOIL_TICKS,discarded_goal=requested,goal=goal)
+                    elif (allowed_balance(a,requested) and (not near_pick_recovery or phase!='elbow'
+                                                           or a[0]==requested[0])):
                         goal=requested
+                    elif (near_pick_recovery and phase=='elbow' and not balance_replanned
+                          and can_rebalance and end[0]>a[0] and end[1]>a[1]):
+                        # Discard the old elbow setpoint after recoil. Try a
+                        # new paired step using the original path checks.
+                        candidate=descent_goal(a,end,a,allowed,extra=True,elbow_takeup=True,paired=True)
+                        if candidate is not None:
+                            balance_replanned=True
+                            balance=None
+                            path_start=a
+                            best=0.
+                            progress_at=now
+                            pick_reanchored=True
+                            goal=candidate
+                            self.emit('arm_descent_rebalance_replanned',actual=a,discarded_goal=requested,
+                                      goal=goal,target=end)
+                        else:
+                            failed='remaining_path'
                     else:
+                        failed='remaining_path'
+                    if failed is not None:
+                        self.emit('arm_descent_rebalance_failed',phase=phase,cause=failed,
+                                  actual=a,goal=requested,target=end)
                         balance=None
-                if (balance is None and goal is None and not reached and lag and recovery_safe and
-                        balance_attempts<1 and (self.bus.read2(4,60)&1023)<=85):
-                    offset=descent_unload_shoulder(a,end,allowed_at,clear_height)
+                        if near_pick_recovery:
+                            raise Stop('ARM_STALLED','하강 보정 후 안전한 여유 안에서 다음 관절 움직임을 확인하지 못했습니다.')
+                waiting_for_elbow=(last is not None and last[0]==a[0] and last[1]>a[1])
+                if (balance is None and goal is None and not reached and lag and can_rebalance and
+                        (not near_pick_recovery or waiting_for_elbow) and
+                        balance_attempts<(2 if loaded_bay_seating else 1)):
+                    offset=descent_unload_shoulder(a,end,allowed_balance,clear_height)
                     if offset is not None:
                         balance_attempts+=1
                         balance=('shoulder',a,offset,now+1.25)
                         goal=offset
-                        self.emit('arm_descent_rebalance_shoulder',actual=a,goal=offset)
+                        self.emit('arm_descent_rebalance_shoulder',actual=a,goal=offset,holding=gripped,
+                                  final_warehouse_pick=near_pick_recovery)
                 if not reached and balance is None and now-progress_at>3.4:
                     self.emit('arm_descent_stalled',start=start,target=end,actual=a,command=last,
-                              balance_attempts=balance_attempts)
-                    raise Stop('ARM_STALLED','관절을 다시 맞춰도 하강 자세가 확인되지 않았습니다.')
+                              feedback=[dict(goal=self.bus.read2(j,42),speed=self.bus.read2(j,58),
+                                             load=self.bus.read2(j,60)&1023) for j in (2,3)],
+                              balance_attempts=balance_attempts,offset_attempts=offset_attempts,
+                              tick_limit=tick_limit,position_limits_mm=tolerances,
+                              remaining_ticks=[g-v for v,g in zip(a,end)],
+                              remaining_radial_mm=round(float(-tip_delta[0]),2),
+                              above_target_mm=round(float(tip_delta[1]),2))
+                    reason=('관절을 다시 맞춰도 하강 자세가 확인되지 않았습니다.' if balance_attempts else
+                            '하강 중 목표에 도달하기 전에 관절 움직임이 멈췄습니다.')
+                    if offset_trim:
+                        reason='집기 추가 보정 중 관절 진행이 3.4초 넘게 멈췄습니다.'
+                        raise Stop('ARM_STALLED',reason,details=dict(phase='grip_offset',actual=a,target=end,
+                                   tick_error=ticks_error,tick_limit=tick_limit,offset_attempts=offset_attempts,
+                                   error_mm=delta.tolist(),limits_mm=tolerances,stall_seconds=now-progress_at))
+                    raise Stop('ARM_STALLED',reason)
                 if (takeup and empty_overhead and not overhead_enabled and
                         a[0]-start[0]<=2 and a[1]-start[1]<=2):
                     # The elbow swings outward while taking up slack. Permit
@@ -1115,7 +2427,10 @@ class Live:
                     overhead_enabled=True
                     self.emit('arm_descent_overhead_recover',actual=a,radial_limit_mm=min(182.,radial[1]+5.))
                 if goal is None and not reached:
-                    goal=descent_goal(path_start,end,a,allowed,extra=lag,elbow_takeup=takeup,paired=far_pair)
+                    goal=descent_goal(path_start,end,a,allowed,extra=lag,elbow_takeup=takeup,
+                                      paired=far_pair or loaded_takeup or pick_reanchored)
+                    if loaded_takeup and goal is not None and goal!=last:
+                        self.emit('zone1_loaded_descent_takeup',actual=a,goal=goal)
                 if goal is None:
                     goal=a
                 if goal[0]==a[0] and goal[1]>a[1] and last_report!='elbow':
@@ -1145,6 +2460,8 @@ class Live:
         finally:
             if touched:
                 self.freeze((2,3))
+            if offset_boosted:
+                self.bus.write2(3,46,56)
             for j,v in speeds.items():
                 if 1<=v<=1500:
                     self.bus.write2(j,46,v)
@@ -1199,9 +2516,21 @@ class Live:
                             (61. if loaded else min(61.,z-1.),100.),loaded,**waypoint)
         if loaded:
             self.axis(5,self.p['marker_tilt'],True)
-        self.arm(tuple(self.p['high']),(105.,185.),(80.,132.),loaded,
+        height_limit = 150. if startup and not loaded and self.held is None else 132.
+        self.arm(tuple(self.p['high']),(105.,185.),(80.,height_limit),loaded,
                  empty_recovery=startup and not loaded,**transport)
         if not at_travel_height(*self.q()[1:3]):
+            if startup and not loaded:
+                # Encoder feedback can settle into the travel band just
+                # after arm() freezes. Do not move the base while waiting.
+                good=0
+                for _ in range(5):
+                    self.cancel.wait(.065)
+                    q=self.guard(force=True)
+                    good=good+1 if at_travel_height(*q[1:3]) else 0
+                    if good==2:
+                        self.emit('warehouse_empty_travel_settled',pose=q)
+                        return
             raise Stop('TRAVEL_HEIGHT','실측 운반 높이까지 올라가지 않았습니다.')
 
     def check_hold(self):
@@ -1224,12 +2553,44 @@ class Live:
             raise Stop('CUBE_NOT_VISIBLE','새 영상에서 집게에 든 큐브가 확인되지 않았습니다.')
         return b
 
-    def axis(self,id,target,holding=False):
+    def check_warehouse_survey_pose(self,q,origin):
+        if self.region!='warehouse' or self.held is not None:
+            raise Stop('WAREHOUSE_BOUNDARY_UNKNOWN','창고 쪽 빈 집게 자세에서만 테두리를 재탐색할 수 있습니다.')
+        for axis,value,limits in zip(('shoulder','elbow','pan','tilt','jaw'),
+                                    (q[1],q[2],q[0],q[4],q[3]),
+                                    WAREHOUSE_SURVEY_BAND+((938,986),(607,647),(465,481))):
+            if not limits[0]<=value<=limits[1]:
+                raise Stop('WAREHOUSE_BOUNDARY_UNKNOWN','창고 재탐색 자세가 허용 범위를 벗어났습니다.',
+                           details=dict(axis=axis,actual_tick=value,limits_ticks=limits,pose=q))
+        drift=max(abs(q[j]-origin[j]) for j in (1,2,3))
+        if drift>3:
+            raise Stop('WAREHOUSE_BOUNDARY_UNKNOWN','창고 재탐색 중 팔이나 집게 위치가 바뀌었습니다.',
+                       details=dict(origin=origin,pose=q,drift_ticks=drift,limit_ticks=3))
+        load=self.bus.read2(4,60)&1023
+        if load>85:
+            raise Stop('WAREHOUSE_BOUNDARY_UNKNOWN','창고 재탐색 중 집게 부하가 상한을 넘었습니다.',
+                       details=dict(load=load,load_limit=85))
+        return q
+
+    def prepare_empty_pan(self,q,target):
+        return q
+
+    def axis(self,id,target,holding=False,*,hold_check=None,warehouse_survey_origin=None):
         q=self.guard(force=True)
-        if id==1 and not at_travel_height(*q[1:3]):
-            raise Stop('TRAVEL_HEIGHT','벽 넘김 높이에서만 팔을 돌릴 수 있습니다.')
+        check_hold=self.check_hold if hold_check is None else hold_check
+        if warehouse_survey_origin is not None:
+            if holding or not (id==1 and 938<=target<=986 or id==5 and 607<=target<=647):
+                raise Stop('TRAVEL_HEIGHT','빈 집게로 창고 안을 둘러보는 각도만 허용합니다.')
+            self.check_warehouse_survey_pose(q,warehouse_survey_origin)
+        elif id==1 and not at_travel_height(*q[1:3]):
+            if not holding and self.held is None:
+                q=self.prepare_empty_pan(q,target)
+            if not at_travel_height(*q[1:3]):
+                raise Stop('TRAVEL_HEIGHT','회전 전 어깨 {} ({}~{}), 팔꿈치 {} ({}~{}).'.format(
+                    q[1],*TRAVEL_BAND[0],q[2],*TRAVEL_BAND[1]),
+                    details=dict(pose=q,target=target,travel_band=TRAVEL_BAND))
         if holding:
-            self.check_hold()
+            check_hold()
         if abs(q[id-1]-target)<=4:
             return
         self.used.add(id)
@@ -1237,24 +2598,42 @@ class Live:
         g[id]=target
         def watch():
             r=self.guard()
+            if warehouse_survey_origin is not None:
+                self.check_warehouse_survey_pose(r,warehouse_survey_origin)
             if max(abs(r[j]-q[j]) for j in (1,2))>3:
                 raise Stop('ARM_TRACKING','카메라 조정 중 팔 높이가 바뀌었습니다.')
             if holding:
-                self.check_hold()
+                check_hold()
         self.cam._prepare((id,),[('loading_station',g)],speed=113 if id==1 else 92)
         self.cam.move('loading_station',g,(id,),monitor=watch,rate_deg_s=15 if id==1 else 18)
         if holding and id==1:
             self.ensure_visible(True)
 
-    def pulse(self,sign,error,left,holding=False,precision=False,stationary_samples=0,trim_duration=None):
+    def prepare_pulse_pose(self,q,*,left,holding):
+        return q
+
+    def pulse_travel_band(self,q,*,left,holding):
+        return TRAVEL_BAND
+
+    def pulse(self,sign,error,left,holding=False,precision=False,stationary_samples=0,trim_duration=None,
+              approach_duration=None,short_correction=False):
         q=self.guard(force=True)
-        if not at_travel_height(*q[1:3]):
-            raise Stop('TRAVEL_HEIGHT','바퀴를 움직이기 전에 팔을 올려야 합니다.')
-        if holding:
-            self.check_hold()
         if trim_duration is not None and (left or holding or self.region!='warehouse'
                                           or not .05<=trim_duration<=.10):
             raise Stop('WHEEL_TIMING','짧은 차체 보정 범위를 벗어났습니다.')
+        if not at_travel_height(*q[1:3]):
+            q=self.prepare_pulse_pose(q,left=left,holding=holding)
+            band=self.pulse_travel_band(q,left=left,holding=holding)
+            if not all(lo<=v<=hi for v,(lo,hi) in zip(q[1:3],band)):
+                raise Stop('TRAVEL_HEIGHT','바퀴를 움직이기 전에 팔을 올려야 합니다.',
+                           details=dict(phase='before_base_pulse',pose=q,travel_band=band))
+        if holding:
+            self.check_hold()
+        if approach_duration is not None and (trim_duration is not None or left or holding or
+                self.region!='warehouse' or self.held is not None or
+                not 465<=q[3]<=481 or (self.bus.read2(4,60)&1023)>85 or
+                approach_duration not in (.18,.24,.30)):
+            raise Stop('WHEEL_TIMING','빈 팔과 확인된 큐브에만 창고 접근 동작을 사용할 수 있습니다.')
         if self.drive is None:
             self.drive=load_robot()
         step=.43 if error>75 else .32 if error>32 else .21 if error>15 else .15
@@ -1268,6 +2647,10 @@ class Live:
             step=max(step,.135 if stationary_samples==1 else .17)
         if trim_duration is not None:
             step=float(trim_duration)
+        if approach_duration is not None:
+            step,speed=approach_duration,.22
+        if short_correction:
+            step=min(step,.075)
         start=time.monotonic()
         try:
             self.drive.set_motors(sign*speed,sign*speed)
@@ -1280,6 +2663,13 @@ class Live:
         self.guard(force=True)
         if self.region=='warehouse' and not left and not holding:
             self.last_warehouse_align_sign=sign
+
+    def alignment_pulse(self,error,left,holding=False,*,previous_sign=None,precision=True):
+        sign=1 if error>0 else -1
+        if getattr(self,'replan_distance_errors',False) and previous_sign is not None and sign!=previous_sign:
+            self.emit('base_distance_replanned',error_px=round(float(error),2),previous_sign=previous_sign,sign=sign)
+            return self.pulse(sign,abs(error),left,holding,precision=True,short_correction=True)
+        return self.pulse(sign,abs(error),left,holding,precision=precision)
 
     def profile(self,slot):
         return self.p['zones'][str(slot.zone)]
@@ -1329,20 +2719,118 @@ class Live:
                 auto_support_alignment(self)
         self.emit('view_ready', location=location)
 
-    def align_slot(self,zone,holding):
+    def align_slot(self,zone,holding,*,symbol_approach=False):
         # A distant bay may not be in frame. Follow a positively identified
         # adjacent lane toward the requested lane; do not drive if no lane is known.
         carry=self.held is not None and holding
         previous=None
         stalled=0
-        for _ in range(30):
+        step=0
+        max_step_px=LOADING_SYMBOL_MAX_STEP_PX if symbol_approach else 57.
+        require_square=symbol_approach and zone==1
+        confirmed_track=None
+        while symbol_approach or step<30:
+            target_guide=None
             def detect(a):
+                nonlocal target_guide
                 marks,lanes=vis.slot_lanes(a)
-                if zone in marks:
+                neighbor_route=None
+                raw={}
+                square=None
+                if require_square:
+                    # Re-read actual wall shapes on every frame, including
+                    # after a provisional target guide has entered the track.
+                    raw={z:dict(x=m['x'],y=m['y'],w=m['box'][2],shape_only=True)
+                         for z,m in vis.wall_loading_symbols(a).items()}
+                    neighbor_route=vis.wall_neighbor_route(zone,raw)
+                    square=raw.get(1)
+                    if square is not None and square['x']<42.:
+                        square=None
+                if symbol_approach and zone not in marks and target_guide is None:
+                    extended=vis.long_loading_guides(a)
+                    outlined=vis.outlined_loading_guides(a,extended)
+                    marks={**outlined,**marks}
+                    # A guide without a symbol can only continue a known
+                    # track or be identified by a linked adjacent symbol.
+                    if extended:
+                        lanes=lanes+[g for g in extended if not any(abs(d['x']-g['x'])<=9. for d in lanes)]
+                    if zone not in marks:
+                        adjacent=vis.unique_adjacent_wall_guide(zone,marks,extended)
+                        if adjacent is not None:
+                            marks[zone]=adjacent
+                    if zone not in marks:
+                        # A visible shape identifies its own bay even when
+                        # cargo covers the top of that bay's guide. Preserve
+                        # the known left-to-right order and use the shape only
+                        # to navigate, never as a floor placement reference.
+                        if not require_square:
+                            raw={z:dict(x=m['x'],y=m['y'],w=m['box'][2],shape_only=True)
+                                 for z,m in vis.wall_loading_symbols(a).items()}
+                        ordered={**raw,**marks}
+                        if sorted(ordered,key=lambda z:ordered[z]['x'])==sorted(ordered):
+                            marks=ordered
+                            neighbor_route=vis.wall_neighbor_route(zone,raw)
+                retained=None
+                if require_square and square is None and confirmed_track is not None:
+                    # This is continuity from a stationary two-frame square
+                    # confirmation, not a new target inferred from neighbors.
+                    valid=[]
+                    linked=marks.get(1)
+                    candidates=([linked] if linked is not None and not linked.get('shape_only') else [])+lanes
+                    for guide in candidates:
+                        advance=(confirmed_track['cx']-guide['x'])*sign
+                        if not -7.<=advance<=max_step_px:
+                            continue
+                        if confirmed_track['shape_only']:
+                            if not 22.<=guide['y']-confirmed_track['y']<=61.:
+                                continue
+                        elif (abs(guide['y']-confirmed_track['y'])>14. or
+                              not .69<=guide['w']/confirmed_track['w']<=1.43):
+                            continue
+                        if not any(abs(guide['x']-d['x'])<=9. and abs(guide['y']-d['y'])<=8. for d in valid):
+                            valid.append(guide)
+                    if len(valid)==1:
+                        retained=valid[0]
+                if retained is not None:
+                    pick,z=retained,1
+                    neighbor_route=None
+                elif neighbor_route is not None:
+                    # Only a directional nudge. It cannot confirm arrival,
+                    # even when a partly visible target hugs the image edge.
+                    ids,direction=neighbor_route
+                    z=min(ids,key=lambda candidate:abs(candidate-zone))
+                    pick=raw[z]
+                    target_guide=None
+                elif square is not None:
+                    linked=marks.get(1)
+                    pick=(linked if linked is not None and not linked.get('shape_only')
+                          and abs(linked['x']-square['x'])<=27. and 22.<=linked['y']-square['y']<=61.
+                          else square)
+                    z=1
+                    if not pick.get('shape_only'):
+                        target_guide=pick
+                elif zone in marks:
                     pick=marks[zone];z=zone
+                    if symbol_approach and not pick.get('shape_only'):
+                        target_guide=pick
+                elif symbol_approach and target_guide is not None:
+                    # Keep the target's guide in this stationary sampling
+                    # window when the held cube hides its symbol or a bar.
+                    options=[d for d in lanes if abs(d['x']-target_guide['x'])<=12.
+                             and abs(d['y']-target_guide['y'])<=14. and .69<=d['w']/target_guide['w']<=1.43]
+                    if len(options)==1:
+                        pick=dict(target_guide,x=options[0]['x']);z=zone
+                    elif require_square:
+                        target_guide=None
+                        nearby={i:m for i,m in {**raw,**marks}.items() if i!=zone}
+                        if not nearby:
+                            return None
+                        z=min(nearby,key=lambda m:abs(m-zone));pick=nearby[z]
+                    else:
+                        return None
                 elif marks:
                     z=min(marks,key=lambda m:abs(m-zone));pick=marks[z]
-                elif previous is not None:
+                elif previous is not None and not previous.get('shape_only'):
                     z=previous['z']
                     options=[d for d in lanes if abs(d['x']-previous['cx'])<47
                              and abs(d['y']-previous['y'])<=13 and .62<=d['w']/previous['w']<=1.5]
@@ -1351,26 +2839,125 @@ class Live:
                     pick=options[0]
                 else:
                     return None
-                if carry and vis.cargo(a,True) is None:
+                cargo=vis.cargo(a,True) if carry else None
+                if carry and cargo is None and symbol_approach and self.held.get('lift_proven'):
+                    edge=self.carry_edge_at(a,self.q())
+                    if edge is not None and abs(edge['tilt'])<=7.:
+                        cargo=edge
+                if carry and cargo is None:
                     raise Stop('CUBE_NOT_VISIBLE','주행 중 집게에 든 물체가 보이지 않습니다.')
-                return dict(cx=pick['x'],bottom=pick['y'],y=pick['y'],w=pick['w'],z=z)
-            _,_,v=self.stable(detect)
-            if previous is not None and previous['z']==v['z']:
-                signed=(previous['cx']-v['cx'])*sign
-                if not -7<=signed<=57:
-                    raise Stop('BASE_TRACKING','적재 유도선이 예상한 방향과 다르게 움직였습니다.')
+                found=dict(cx=pick['x'],bottom=pick['y'],y=pick['y'],w=pick['w'],z=z)
+                if (symbol_approach and cargo and self.held.get('lift_proven')
+                        and not getattr(self,'_symbol_raise_attempted',False)):
+                    # The cube can mask the guide too. Use the previous lane
+                    # only to request a better view, never to confirm arrival.
+                    last=confirmed_track if require_square else previous
+                    if z==zone and not pick.get('shape_only'):
+                        area=(pick['x'],pick['y']-61.,0.)
+                    elif last is not None and last['z']==zone:
+                        area=(last['cx'],last['y']-(12. if last['shape_only'] else 61.),max_step_px)
+                    else:
+                        area=None
+                    if (area and abs(area[0]-cargo['cx'])<=cargo.get('width',130.)/2.+12.+area[2]
+                            and cargo.get('bottom',0.)>=area[1]):
+                        visible=square if require_square else vis.wall_loading_symbols(a).get(zone)
+                        found['possible_occlusion']=visible is None
+                if symbol_approach:
+                    found.update(stability_coordinates=(z,pick['x'],pick['y']),shape_only=bool(pick.get('shape_only')))
+                    if require_square:
+                        verified=square is not None and z==1
+                        found.update(square_confirmed=verified,square_retained=retained is not None,
+                                     stability_coordinates=(*found['stability_coordinates'],verified,retained is not None))
+                    if neighbor_route is not None:
+                        found.update(ordered_neighbors=ids,direction=direction)
+                return found
+            if symbol_approach:
+                tolerances=(0.,4.,5.,0.,0.) if require_square else (0.,4.,5.)
+                axes=('zone','center_x_px','bottom_y_px','square_seen','square_track_retained') if require_square else (
+                    'zone','center_x_px','bottom_y_px')
+                try:
+                    _,_,v=self.stable(detect,tolerances,axes=axes,required_frames=2,
+                                      accept_single=lambda obs:bool(obs.get('ordered_neighbors')))
+                except Stop as error:
+                    if (error.code=='VISION_UNSTABLE' and confirmed_track is not None and carry
+                            and self.held.get('lift_proven') and self.try_clear_wall_symbol(zone,'track_unstable')):
+                        continue
+                    raise
+                # No wheel pulse was sent. Keep the last confirmed track and
+                # re-read fresh frames at the same pitch after lifting.
+                if v.get('possible_occlusion') and self.try_clear_wall_symbol(zone,'cargo_over_guide'):
+                    continue
+            else:
+                _,_,v=self.stable(detect)
+            if (previous is not None and previous['z']==v['z'] and
+                    previous.get('shape_only')==v.get('shape_only')):
+                signed=round((previous['cx']-v['cx'])*sign,6)
+                if signed < -7.:
+                    raise Stop('BASE_TRACKING','적재 유도선이 예상한 방향과 반대로 움직였습니다.',
+                               details=dict(stop_condition='guide_reverse_step',signed_step_px=signed,
+                                            minimum_px=-7.,zone=v['z'],step=step))
+                if signed>max_step_px:
+                    raise Stop('BASE_TRACKING','적재 유도선이 한 번에 움직일 수 있는 픽셀 상한을 넘었습니다.',
+                               details=dict(stop_condition='guide_forward_step_over_limit',signed_step_px=signed,
+                                            maximum_px=max_step_px,zone=v['z'],step=step))
                 stalled=stalled+1 if signed<1.8 else 0
                 if stalled>=3:
                     raise Stop('BASE_STALL','차체가 유도선을 따라 움직이지 않습니다.')
-            goal=self.p['zones'][str(zone)]['guide_x'] if v['z']==zone else (543. if zone<v['z'] else 104.)
+            else:
+                stalled=0
+            goal=(self.p['zones'][str(zone)]['guide_x'] if v['z']==zone else
+                  (616. if zone<v['z'] else 24.) if symbol_approach else
+                  (543. if zone<v['z'] else 104.))
             error=v['cx']-goal
-            if abs(error)<=6. and v['z']==zone:
-                return
-            if abs(error)<=8. and v['z']!=zone:
-                raise Stop('BAY_NOT_VISIBLE','인접 유도선은 확인했지만 요청한 적재 구역을 확인하지 못했습니다.')
+            if symbol_approach:
+                data=dict(zone=zone,observed_zone=v['z'],error_px=round(error,2),step=step)
+                if require_square:
+                    data['square_confirmed']=v['square_confirmed']
+                    data['square_retained']=v['square_retained']
+                if v.get('ordered_neighbors'):
+                    data.update(ordered_neighbors=v['ordered_neighbors'],direction=v['direction'],
+                                pulse_error_px=LOADING_NEIGHBOR_STEP_PX)
+                self.emit('loading_symbols_seen',**data)
+            if abs(error)<=(LOADING_WALL_TARGET_TOLERANCE_PX if symbol_approach else 6.) and v['z']==zone:
+                if require_square and not (v['square_confirmed'] or v['square_retained']):
+                    raise Stop('BAY_NOT_VISIBLE','1번 유도선은 맞았지만 네모 표식이 보이지 않아 벽을 다시 확인합니다.',
+                               details=dict(zone=zone,stop_condition='target_square_not_seen',
+                                            guide_error_px=round(error,2),alignment_limit_px=LOADING_WALL_TARGET_TOLERANCE_PX))
+                if require_square and v['square_retained']:
+                    self.emit('loading_square_confirmed_track_arrived',zone=zone,step=step,
+                              confirmed_step=confirmed_track['confirmed_step'],error_px=round(error,2),
+                              alignment_limit_px=LOADING_WALL_TARGET_TOLERANCE_PX)
+                return True
+            if require_square:
+                if v['square_confirmed']:
+                    confirmed_track=dict(v,confirmed_step=step)
+                elif v['square_retained']:
+                    confirmed_track=dict(v,confirmed_step=confirmed_track['confirmed_step'])
+                else:
+                    # A neighbor search or a new, unlinked guide invalidates
+                    # the old identification before the robot moves again.
+                    confirmed_track=None
+            if v['z']!=zone:
+                if v.get('ordered_neighbors'):
+                    error=v['direction']*LOADING_NEIGHBOR_STEP_PX
+                elif symbol_approach:
+                    direction=-1 if zone<v['z'] else 1
+                    # Reverse from triangle to circle to square, and use
+                    # the opposite direction for increasing bay numbers.
+                    # Do not stop at an artificial neighbor center while a
+                    # verified landmark is still in the usable image.
+                    if direction*error<=5.:
+                        raise Stop('BAY_NOT_VISIBLE','인접 표식은 확인했지만 요청 구역의 유도선을 확인하지 못했습니다.',
+                                   details=dict(zone=zone,observed_zone=v['z'],step=step,
+                                                neighbor_x_px=round(v['cx'],2)))
+                    error=direction*min(36.,max(8.,abs(error)*.72))
+                elif abs(error)<=8.:
+                    raise Stop('BAY_NOT_VISIBLE','인접 유도선은 확인했지만 요청한 적재 구역을 확인하지 못했습니다.')
+            self.alignment_pulse(error,True,holding,previous_sign=sign if previous is not None else None,
+                                 precision=symbol_approach)
             sign=1 if error>0 else -1
-            self.pulse(sign,abs(error),True,holding)
             previous=v
+            step+=1
         raise Stop('BASE_LIMIT','확인된 적재 구역 이동 범위 안에서 정렬하지 못했습니다.')
 
     def align_pad(self,slot,holding):
@@ -1405,9 +2992,10 @@ class Live:
                 stagnant=stagnant+1 if abs(delta)>=abs(before)-1. else 0
                 if stagnant>=3:
                     raise Stop('PAD_ALIGNMENT','바닥 위치의 미세 정렬이 진행되지 않았습니다.')
+            previous_sign=(1 if before>0 else -1) if before is not None else None
             before=delta
             self.emit('pad_adjust',slot=slot,shift_px=round(delta,1))
-            self.pulse(1 if delta>0 else -1,abs(delta),True,holding,precision=True)
+            self.alignment_pulse(delta,True,holding,previous_sign=previous_sign)
         raise Stop('PAD_ALIGNMENT','적재판이 기준 위치에 맞지 않았습니다.')
 
     def confirm_pad(self,slot,a,allow_unknown=False):
@@ -1628,9 +3216,25 @@ class Live:
     def frame_close_warehouse_target(self,f,a,box):
         return self.frame_near(box)
 
+    def warehouse_approach_error_px(self,frame,box,raw_error):
+        return raw_error
+
+    def warehouse_pick_axis(self,pose):
+        from warehouse_midface import WAREHOUSE_PROBE_CENTER_X_MM
+        frame=warehouse_pick_frame(self.p,pose) if self.at_warehouse_pick_pan(pose[0]) else None
+        return frame['axis_x_mm'] if frame else WAREHOUSE_PROBE_CENTER_X_MM
+
+    def at_warehouse_pick_pan(self,pan):
+        target=self.p.get('warehouse_pick_pan')
+        return (getattr(self,'use_warehouse_pick_pan',False) and target is not None
+                and abs(pan-target)<=5)
+
     def align_pick(self,initial=None):
         prior=initial
         range_only=bool(initial and initial.get('alignment_only'))
+        staged_far=bool(initial and self.p.get('warehouse_far_chassis_approach') and
+                        (range_only or not initial['clipped'] and initial['bottom']<245 and
+                         not any(initial.get(k) for k in ('occluded','partitioned','unresolved'))))
         sign=None
         stall=0
         tolerance=getattr(self,'warehouse_alignment_tolerance_px',10.)
@@ -1647,7 +3251,7 @@ class Live:
                     return None
                 return dict(rows[0])
             try:
-                f,a,b=self.stable(measure,(4,4))
+                f,a,b=self.stable(measure,(4,4),required_frames=WAREHOUSE_PICK_TRACKING_FRAMES)
             except Stop as e:
                 if (e.code=='VISION_UNSTABLE' and prior is not None and
                         getattr(self,'recover_pick_target',False)):
@@ -1673,17 +3277,34 @@ class Live:
                     raise Stop('OUT_OF_REACH','같은 큐브를 다시 측정했지만 차체 이동으로 도달할 위치가 확인되지 않았습니다.')
             elif not b['clipped'] and not b.get('occluded') and 190<=b['cx']<=466 and b['bottom']<219:
                 raise Stop('OUT_OF_REACH','영상에서 먼 큐브로 확인돼 팔이나 집게를 움직이지 않았습니다.')
-            error=331-b['cx']
+            # Bias only the size of an in-progress approach. Candidate
+            # identity and arrival above are always read from unshifted pixels.
+            raw_error=331-b['cx']
+            error=self.warehouse_approach_error_px(a,b,raw_error)
+            previous_sign=sign
             sign=1 if error>0 else -1
             self.emit('warehouse_align',target_px=[round(b['cx'],1),b['bottom']],
                       clipped=b['clipped'])
-            if tolerance<10. and abs(error)<=20.:
+            if (getattr(self,'replan_distance_errors',False) and previous_sign is not None
+                    and previous_sign!=sign and abs(error)<=20.):
+                self.alignment_pulse(error,False,previous_sign=previous_sign)
+            elif tolerance<10. and abs(error)<=20.:
                 if stall and getattr(self,'recover_pick_target',False):
                     self.emit('warehouse_base_recover', stationary_samples=stall,
                               error_px=round(error,1), measured_step_px=round(move,1))
                     self.pulse(sign,abs(error),False,precision=True,stationary_samples=stall)
                 else:
                     self.pulse(sign,abs(error),False,precision=True)
+            elif staged_far and not b['clipped'] and not any(b.get(k) for k in ('occluded','partitioned','unresolved')):
+                # Keep the slow-down based on the actual distance to center.
+                # An approach estimate must not extend a coarse pulse near it.
+                distance=min(abs(error),abs(raw_error))
+                duration=.30 if distance>48 else .24 if distance>21 else .18
+                if previous_sign is not None and previous_sign!=sign:
+                    duration=.18
+                self.emit('warehouse_far_coarse_approach',direction=sign,pulse_ms=round(1000.*duration),
+                          axis_error_px=round(error,1))
+                self.pulse(sign,min(62.,abs(error)),False,approach_duration=duration)
             else:
                 self.pulse(sign,min(62.,abs(error)) if range_only else abs(error),False)
             prior=b
@@ -1694,37 +3315,53 @@ class Live:
         if 'near_tilt' in b:
             return f,a,b
         q=self.guard(force=True)
+        far=(getattr(self,'bounded_far_face_alignment',False) and 208<=b['bottom']<245 and
+             not any(b.get(k) for k in ('partitioned','occluded','unresolved')))
         yaw=vis.warehouse_yaw(a,b,self.cfg['camera'],q[4])
-        if yaw is not None and 611<=q[4]<=627 and 245<=b['bottom']<=282:
-            floor=vis.warehouse_floor_front(a,b,self.cfg['camera'],q[4],yaw)
+        if yaw is not None and 611<=q[4]<=627 and (far or 245<=b['bottom']<=282):
+            floor=(vis.warehouse_floor_front(a,b,self.cfg['camera'],q[4],yaw,wide_yaw=True) if far else
+                   vis.warehouse_floor_front(a,b,self.cfg['camera'],q[4],yaw))
+            if far and (floor is None or abs(math.degrees(floor[1])-yaw)>4.):
+                return f,a,b
             if floor is not None:
                 yaw=math.degrees(floor[1])
-        if yaw is None or abs(yaw)<=getattr(self,'warehouse_face_trigger_deg',10.) or abs(yaw)>23.:
+        if yaw is None or abs(yaw)<=(14.5 if far else getattr(self,'warehouse_face_trigger_deg',10.)) or abs(yaw)>23.:
             return f,a,b
-        if not (at_travel_height(*q[1:3]) and 963<=q[0]<=976 and 611<=q[4]<=628 and
-                q[3]>=465 and not b['clipped'] and
-                245<=b['bottom']<=getattr(self,'warehouse_face_bottom_limit_px',330)):
+        if not (at_travel_height(*q[1:3]) and (955<=q[0]<=975 if far else 963<=q[0]<=976) and
+                611<=q[4]<=628 and q[3]>=465 and not b['clipped'] and
+                (far or 245<=b['bottom']<=getattr(self,'warehouse_face_bottom_limit_px',330))):
             return f,a,b
-        goal=int(np.clip(q[0]+round(yaw*3.2),933,984))
-        if abs(goal-q[0])<10:
+        if far and (self.held is not None or q[3]>490 or (self.bus.read2(4,60)&1023)>85):
+            return f,a,b
+        pan_limits=(955,975) if far else (933,984)
+        goal=int(np.clip(q[0]+round(yaw*3.2),*pan_limits))
+        if abs(goal-q[0])<(5 if far else 10):
             return f,a,b
         self.emit('warehouse_face_alignment',measured_yaw_deg=round(yaw,1),new_pan_tick=goal)
         self.axis(1,goal)
         actual=self.guard(force=True)
         expected=1 if goal<q[0] else -1
+        if far and not (955<=actual[0]<=975 and expected*(q[0]-actual[0])>=2):
+            raise PickTargetLost(b,None)
         def same(a2):
             rows=[v for v in self.warehouse_tracking_boxes(a2) if (not v['clipped'] and
-                  7.<expected*(v['cx']-b['cx'])<125. and
+                  (2. if far else 7.)<expected*(v['cx']-b['cx'])<(45. if far else 125.) and
                   abs(v['bottom']-b['bottom'])<=31 and .72<=v['width']/b['width']<=1.31)]
             return rows[0] if len(rows)==1 else None
         try:
-            _,_,matched=self.stable(same)
+            _,matched_frame,matched=self.stable(same)
         except Stop as e:
             if e.code=='VISION_UNSTABLE' and getattr(self,'recover_pick_target',False):
                 raise PickTargetLost(b,None) from e
             raise
         if abs(actual[0]-goal)<=6:
             self.verified_warehouse_face_pan=actual[0]
+        if (far and matched['bottom']<219 and
+                abs(matched['cx']-331.)>getattr(self,'warehouse_alignment_tolerance_px',10.) and
+                self.warehouse_range_alignment_possible(matched_frame,matched)):
+            # A face rotation can shift a reachable cube outside the normal
+            # pixel gate. Restore centering from the verified floor geometry.
+            matched=dict(matched,alignment_only=True)
         return self.align_pick(initial=matched)
 
     def can_frame_near(self,q):
@@ -2092,16 +3729,33 @@ class Live:
         self.arm_seat_at(x+7.,max(z+1.,raised-7.),(x-8.,x+10.5),(z-1.5,z+16.))
         self.confirm_pad(slot,self.fresh()[1])
 
-    def plan_pick(self,source,target,retry=False):
+    def plan_pick(self,source,target,retry=False,*,near_measure=None):
         b=target['box']
         range_box=target.get('metric_range_box',b)
         near=source=='warehouse' and 'near_tilt' in b
         far=False
+        ref=target.get('metric_view_reference')
+        angled=bool(source=='warehouse' and getattr(ref,'fit',{}).get('angled'))
+        if angled:
+            actual=self.q()
+            if (not self.at_warehouse_pick_pan(actual[0]) or abs(actual[4]-ref.tilt)>2
+                    or not self.p.get('warehouse_use_metric_midface') or ref.floor_edge is None):
+                raise Stop('WAREHOUSE_PICK_PAN_UNCONFIRMED','회전한 큐브의 측정 자세가 달라졌습니다.',
+                           details=dict(pose=actual,target_pan=self.p.get('warehouse_pick_pan'),
+                                        target_tilt=ref.tilt,pan_limit_ticks=5,tilt_limit_ticks=2))
         if source=='warehouse':
             if near:
                 if abs(self.q()[4]-b['near_tilt'])>2:
                     raise Stop('NEAR_TILT','가까운 큐브를 측정한 뒤 카메라 각도가 바뀌었습니다.')
-                x,yaw,error=self.warehouse_near_measure(target['pic'],b,b['near_tilt'])
+                if angled:
+                    front,bearing=ref.floor_edge
+                    # Convert the angled face to the equivalent straight front edge.
+                    depth=front[1]+15.*(1.-math.cos(bearing))
+                    near_measure=(self._near_radius_from_depth(depth),ref.fit['yaw_deg'],
+                                  abs(depth-front[1]))
+                elif near_measure is None:
+                    near_measure=self.warehouse_near_measure(target['pic'],b,b['near_tilt'])
+                x,yaw,error=near_measure
                 self.emit('near_range_verified',radial_mm=round(x,1),depth_check_mm=round(error,1))
             elif (range_box['bottom']<self.p['pickup_bands'][0][0] and self.single_cube_recipe is not None and
                     self.single_cube_recipe.get('mode')=='stack_third'):
@@ -2113,7 +3767,7 @@ class Live:
                          if not (v['clipped'] or v.get('partitioned') or v.get('occluded') or v.get('unresolved'))
                          and abs(v['cx']-b['cx'])<=5 and abs(v['bottom']-b['bottom'])<=5
                          and .90<=v['width']/b['width']<=1.11]
-                if (not (955<=q0[0]<=975) or region is None or not region[2] or
+                if (not (955<=q0[0]<=975 or self.at_warehouse_pick_pan(q0[0])) or region is None or not region[2] or
                         len(matches)!=1):
                     raise Stop('FAR_CUBE_POSE','테두리 안의 창고 안쪽 큐브를 확인하지 못했습니다.')
                 x=far_pick_reach(self.p,range_box,camera,target.get('metric_range_tilt',q0[4]));far=True
@@ -2134,8 +3788,20 @@ class Live:
                     yaw=vis.warehouse_yaw(target['pic'],b,self.cfg['camera'],self.q()[4])
             isolated=(not near and not far and target.get('metric_view_reference') is not None
                       and target['metric_view_reference'].fit.get('isolated_faces'))
-            if yaw is None or abs(yaw)>(15.5 if isolated else 15.):
-                raise Stop('CUBE_FACE_UNALIGNED','창고에서 집게와 평행한 두 면을 확인하지 못했습니다.')
+            if angled:
+                # Centering may still correct a lateral offset. Test the best
+                # available opening here and the actual two gaps before descent.
+                from warehouse_midface import angled_jaw_room
+                yaw=ref.fit['yaw_deg']
+                room=angled_jaw_room(yaw,math.degrees(ref.floor_edge[1]),vis.WAREHOUSE_MAX_OPEN_TICK,0.,
+                                      minimum_mm=self.p['warehouse_side_grip_attempt']['clearance_mm'])
+                if room is None or not room['fits']:
+                    raise Stop('JAW_APERTURE','중앙에 정렬해도 돌아간 큐브의 양쪽 여유가 부족합니다.',
+                               details=dict(phase='angled_plan',room=room,top_deg=yaw,
+                                            floor_deg=math.degrees(ref.floor_edge[1])))
+            elif yaw is None or abs(yaw)>(15.5 if isolated else 15.):
+                raise Stop('CUBE_FACE_UNALIGNED','창고에서 집게와 평행한 두 면을 확인하지 못했습니다.',
+                           details=dict(yaw_deg=yaw,limit_deg=15.5 if isolated else 15.))
             z=35.5
         else:
             record=self.placements.get((source.zone,source.level))
@@ -2163,10 +3829,11 @@ class Live:
             raise Stop('OUT_OF_REACH','팔의 접근과 짧은 상승 자세를 함께 계산할 수 없습니다.') from e
         self.emit('reach_verified', source=source, radial_mm=round(x,1), yaw_deg=round(yaw,1),
                   retry=retry, arm_ticks=list(poses[1]))
-        return dict(source=source,target=target,x=x,z=z,poses=poses,far=far,
+        return dict(source=source,target=target,x=x,z=z,poses=poses,far=far,angled_grip=angled,
                     midface_yaw=yaw if source=='warehouse' and not near and x>=166. else None)
 
-    def jaw(self,goal,when,closing=False,load_limit=None,timeout=2.7,step_limit=None):
+    def jaw(self,goal,when,closing=False,load_limit=None,timeout=JAW_CONTACT_TIMEOUT_S,step_limit=None,
+            allow_partial_open=False):
         self.used.add(4)
         old=self.bus.read2(4,46)
         try:
@@ -2177,6 +3844,7 @@ class Live:
                 last=goal
             end=time.monotonic()+timeout
             hits=0
+            required=JAW_CONTACT_CONFIRM_SAMPLES if closing else 3
             overload=0
             while time.monotonic()<end:
                 q=self.guard()
@@ -2184,6 +3852,10 @@ class Live:
                 if load_limit is not None and l>load_limit:
                     overload+=1
                     if overload>=3 or l>=load_limit+42:
+                        if allow_partial_open and not closing:
+                            self.emit('warehouse_jaw_optional_widening_ended',actual_tick=q[3],
+                                      goal=goal,load=l,load_limit=load_limit)
+                            return None
                         self.emit('warehouse_jaw_aperture_load',actual_tick=q[3],goal=goal,load=l)
                         raise Stop('JAW_APERTURE','집게 폭을 바꾸는 동안 부하가 높게 유지됐습니다.')
                     hits=0
@@ -2193,7 +3865,7 @@ class Live:
                 if closing and (l>201 or q[3]<393):
                     raise Stop('JAW_CONTACT','집게가 정상 접촉 범위를 벗어났습니다.')
                 hits=hits+1 if when(q[3],l) else 0
-                if hits>=3:
+                if hits>=required:
                     if closing:
                         self.emit('jaw_contact_measured',tick=q[3],goal=self.bus.read2(4,42),load=l,pose=q)
                     return q[3]
@@ -2254,45 +3926,58 @@ class Live:
                   jaw_load=load,drift_mm=drift)
         raise Stop('JAW_3D_PROBE','다시 연 집게와 팔의 정지 자세를 확인하지 못했습니다.')
 
+    def prepare_warehouse_wide_pose(self,q):
+        """Adapter hook for restoring a slightly shifted empty travel pose."""
+        return q
+
     def open_warehouse_pick_wide(self):
         q=self.guard(force=True)
-        if (self.region!='warehouse' or self.held is not None or
-                not at_travel_height(*q[1:3]) or not 925<=q[0]<=984 or not 611<=q[4]<=646 or
-                not 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK):
-            raise Stop('JAW_APERTURE','창고를 보는 빈 집게의 높은 자세에서만 넓게 열 수 있습니다.')
-        try:
-            tick=self.jaw(502,lambda v,load:vis.WAREHOUSE_WIDE_OPEN_TICK-1<=v<=vis.WAREHOUSE_MAX_OPEN_TICK and load<=85,
-                          load_limit=118,timeout=6.,step_limit=8)
-        except Stop as error:
-            if error.code!='JAW_APERTURE':
-                raise
-            tick=None
+        def check_empty(p):
+            if (self.region!='warehouse' or self.held is not None or
+                    not 925<=p[0]<=984 or not 611<=p[4]<=646 or
+                    not vis.WAREHOUSE_PREP_OPEN_MIN_TICK<=p[3]<=vis.WAREHOUSE_MAX_OPEN_TICK):
+                raise Stop('JAW_APERTURE','창고를 보며 빈 집게가 열린 상태에서만 집기 폭으로 넓힐 수 있습니다.',
+                           details=dict(phase='before_warehouse_wide_open',pose=p))
+        check_empty(q)
+        if not at_travel_height(*q[1:3]):
+            q=self.prepare_warehouse_wide_pose(q)
+            check_empty(q)
+        if not at_travel_height(*q[1:3]):
+            raise Stop('TRAVEL_HEIGHT','집게를 더 벌리기 전에 팔이 주행 높이 범위에 돌아오지 못했습니다.',
+                       details=dict(phase='before_warehouse_wide_open',pose=q,travel_band=TRAVEL_BAND))
+        tick=self.jaw(502,lambda v,_load:vis.WAREHOUSE_WIDE_OPEN_TICK-1<=v<=vis.WAREHOUSE_MAX_OPEN_TICK,
+                      load_limit=150,timeout=6.,step_limit=8,allow_partial_open=True)
         if tick is not None:
             self.emit('warehouse_pick_wide_open',actual_tick=tick,
                       make_room_mm=round((tick-470)*vis.WAREHOUSE_JAW_MM_PER_TICK,1))
             return tick
         # Stop asking the servo to open farther. If the present aperture is
-        # already usable and the jaw is unloaded after holding that position,
-        # hand off to visual approach instead of failing solely on extra width.
+        # already usable and holds its encoder position, hand off to visual
+        # approach instead of treating extra width as mandatory.
         self.freeze((4,))
         end=time.monotonic()+.85
+        pose_limits={0:2,1:2,2:10,4:2}
+        actual=q
         previous=None
         settled=0
         while time.monotonic()<end:
             actual=self.guard(force=True)
-            if max(abs(actual[j]-q[j]) for j in (0,1,2,4))>2:
+            if any(abs(actual[j]-q[j])>limit for j,limit in pose_limits.items()):
                 break
             load=self.bus.read2(4,60)&1023
-            usable=(465<=actual[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and load<=85 and
+            usable=(465<=actual[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and
                     abs(self.bus.read2(4,42)-actual[3])<=3)
             settled=settled+1 if usable and previous is not None and abs(actual[3]-previous)<=1 else 0
             previous=actual[3]
             if settled>=2:
                 self.emit('warehouse_pick_open_fallback',actual_tick=actual[3],wanted_tick=vis.WAREHOUSE_WIDE_OPEN_TICK,
-                          estimated_extra_mm=round((actual[3]-470)*vis.WAREHOUSE_JAW_MM_PER_TICK,1))
+                          jaw_load=load,estimated_extra_mm=round((actual[3]-470)*vis.WAREHOUSE_JAW_MM_PER_TICK,1))
                 return actual[3]
             self.cancel.wait(.075)
-        raise Stop('JAW_APERTURE','집게의 현재 열린 폭과 낮은 부하를 확인하지 못했습니다.')
+        raise Stop('JAW_APERTURE','집게가 집기 접근에 필요한 열린 폭을 유지하지 못했습니다.',
+                   details=dict(stop_condition='open_aperture_not_stable',start_pose=q,actual_pose=actual,
+                                last_jaw_tick=actual[3],allowed_ticks=(465,vis.WAREHOUSE_MAX_OPEN_TICK),
+                                elbow_delta_ticks=abs(actual[2]-q[2]),elbow_limit_ticks=pose_limits[2]))
 
     def square_warehouse_cube(self,target):
         """Square a floor-supported cube with the stationary jaw, without lifting."""
@@ -2504,38 +4189,380 @@ class Live:
                     sample['open_clearance_mm']<1.35):
                 return None
             return dict(sample,stability_coordinates=[*sample['depth_mm'],*sample['height_mm'],x,z])
-        f,a,sample=self.stable(read,(1.45,1.45,1.45,1.45,.9,.9),timeout=3.)
+        try:
+            f,a,sample=self.stable(read,(1.45,1.45,1.45,1.45,.9,.9),timeout=3.)
+        except Stop as error:
+            if error.code!='VISION_UNSTABLE' or self.region!='warehouse' or self.held is not None:
+                raise
+            self.emit('warehouse_trim_center_unverified',target_mm=target,pose=self.q())
+            raise Stop('JAW_3D_UNCERTAIN','미세 보정 후 집게와 같은 큐브를 영상에서 다시 맞추지 못했습니다.') from error
         sample.pop('stability_coordinates')
         self.emit('warehouse_stalled_trim_center_verified',target_mm=target,pose=self.q(),
                   depth_mm=sample['depth_mm'],height_mm=sample['height_mm'],
                   image=self.capture('trim-center-recheck',f))
         return f,a,sample
 
+    def recover_obscured_open_jaw(self,reference,original,radial,low):
+        """Unmask the jaw tips without advancing the open fingers into the cube."""
+        q=self.guard(force=True)
+        if (self.held is not None or not 465<=q[3]<=481 or
+                not 464<=self.bus.read2(4,42)<=481 or (self.bus.read2(4,60)&1023)>85
+                or abs(q[0]-original[0])>2 or abs(q[4]-reference.tilt)>1):
+            return False
+        _,frame=self.fresh()
+        hit=reference.floor_match(frame)
+        if hit is None or self.near_floor_edge(frame,hit[0],q[4]) is None:
+            return False
+        actual=self.guard(force=True)
+        if max(abs(a-b) for a,b in zip(actual,q))>2:
+            return False
+        x,z=tip(self.model,actual[1:3])
+        nx,nz=x-2.7,z+3.
+        if not (radial[0]+.8<=nx<x<=radial[1]-.8 and low+1.7<=z<=43.):
+            return False
+        goal=solve(self.model,nx,nz,actual[1:3])
+        self.emit('warehouse_open_jaw_unmask',pose=actual,goal=goal)
+        try:
+            self.arm(goal,(max(radial[0],nx-1.3),min(radial[1],x+2.7)),
+                     (max(low,z-1.4),nz+2.),contact_precision=True,warehouse_midface_trim=True)
+        except Stop as error:
+            if error.code!='ARM_STALLED':
+                raise
+            q=self.guard(force=True)
+            now=tip(self.model,q[1:3])
+            if now[0]>x+.5 or now[1]<z-1.:
+                raise
+            self.emit('warehouse_open_jaw_unmask_remeasure',pose=q)
+        return True
+
+    def verify_open_faces_when_probe_occluded(self,reference,opened,open_pose,probe_tick):
+        """Allow a checked contact attempt when narrowing hides a measured tip."""
+        if (self.held is not None or not opened or not opened.get('floor_relative')
+                or self.region!='warehouse' or not 611<=reference.tilt<=646
+                or not np.all(np.isfinite([*opened['depth_mm'],*opened['height_mm'],
+                                            opened['lateral_mm'],opened['yaw_deg'],opened['open_clearance_mm']]))
+                or max(map(abs,opened['depth_mm']))>3.4 or abs(np.mean(opened['depth_mm']))>1.5
+                or max(map(abs,opened['height_mm']))>3.0 or np.ptp(opened['height_mm'])>1.55
+                or abs(opened['lateral_mm'])>1.35 or abs(opened['yaw_deg'])>8.):
+            return None
+        def same_floor(frame):
+            q=self.q()
+            tightened=open_pose[3]-q[3]
+            if (max(abs(q[i]-open_pose[i]) for i in (0,1,2,4))>2
+                    or abs(q[3]-probe_tick)>1 or not 8<=tightened<=20
+                    or (self.bus.read2(4,60)&1023)>85
+                    or opened['open_clearance_mm']-tightened*vis.WAREHOUSE_JAW_MM_PER_TICK*.5<1.15):
+                return None
+            match=reference.floor_match(frame)
+            if match is None:
+                return None
+            box,edge=match
+            return dict(cx=box['cx'],bottom=box['bottom'],
+                        stability_coordinates=[*edge[0],float(np.degrees(edge[1])),q[3]])
+        try:
+            return self.stable(same_floor,(.75,.75,1.1,1.),timeout=1.8)[0]
+        except Stop as error:
+            if error.code!='VISION_UNSTABLE':
+                raise
+            return None
+
+    def confirm_elbow_probe(self,reference,frame,pose):
+        """Check the same floor cube twice after narrowing, before applying pressure."""
+        match=reference.floor_match(frame)
+        if match is None:
+            raise Stop('JAW_3D_PROBE','집게를 좁힌 영상에서 기준 큐브 밑변을 확인하지 못했습니다.')
+        box=match[0]
+        cx,bottom=int(round(box['cx'])),int(round(box['bottom']))
+        area=np.s_[max(0,bottom-139):bottom+25,max(0,cx-127):cx+111]
+        for index in range(2):
+            self.cancel.wait(.13)
+            f,current=self.fresh()
+            q=self.guard(force=True)
+            match=reference.floor_match(current)
+            shift=None if match is None else [abs(match[0][k]-box[k]) for k in ('cx','bottom')]
+            changed=float(np.mean(cv2.absdiff(current[area],frame[area])>40))
+            if (shift is None or max(shift)>=4. or changed>=.04 or
+                    max(abs(x-y) for x,y in zip(pose,q))>2 or not 458<=q[3]<=464):
+                raise Stop('JAW_3D_PROBE','집게를 닫기 직전 큐브 위치나 집게 자세가 달라졌습니다.',
+                           details=dict(frame=index+1,shift_px=shift,shift_limit_px=4.,change=changed,
+                                        change_limit=.04,pose=q,reference_pose=pose,pose_limit_ticks=2,
+                                        probe_ticks=[458,464]))
+        self.emit('warehouse_elbow_cube_still',pose=q,frames=2,shift_px=shift,change=changed)
+
+    def extend_open_elbow(self,origin,sample,radial,vertical,retry=False):
+        """Extend only the elbow. Clip the lead to the checked arc and stop on feedback."""
+        from arm_limits import clip_arm_goal
+        q=self.guard(force=True)
+        s,e=q[1:3]
+        load=self.bus.read2(4,60)&1023
+        if (self.held is not None or self.region!='warehouse' or not self.at_warehouse_pick_pan(q[0])
+                or max(abs(q[i]-origin[i]) for i in (0,1,3,4))>2 or abs(q[3]-sample['jaw_tick'])>1
+                or not 466<=q[3]<=481 or load>85 or not open_elbow_candidate(sample)):
+            return False
+        x,z=tip(self.model,(s,e))
+        yaw=math.radians(sample['yaw_deg'])
+        def clear(ss,ee):
+            if not self.bounds[3][0]<=ee<=self.bounds[3][1]:
+                return False
+            try:
+                px,pz=tip(self.model,(ss,ee))
+            except ValueError:
+                return False
+            dx=px-x
+            return (radial[0]<=px<=radial[1] and vertical[0]<=pz<=vertical[1]
+                    and sample['open_clearance_mm']-abs(dx*math.sin(yaw))>=.5
+                    and np.all(np.hypot(np.subtract(sample['depth_mm'],dx/math.cos(yaw)),
+                                        np.add(sample['height_mm'],z-pz))<=10.))
+        # Observed 576 -> 578 -> 582. A second command takes up play only
+        # when a new image still shows the fingertips short of the cube.
+        stop_tick=origin[2]+6
+        if e>=stop_tick or e<origin[2]-2:
+            return False
+        goal=min(e+(9 if retry else 7),origin[2]+11)
+        goal=clip_arm_goal(3,e,goal,s,q[4])[0]
+        while goal>e and not all(clear(ss,ee) for ss in range(s-2,s+3) for ee in range(e-2,goal+3)):
+            goal-=1
+        if goal<=e:
+            return False
+        old=self.bus.read2(3,46)
+        if not 1<=old<=1500:
+            return False
+        rate=56 if retry else 45
+        self.emit('warehouse_open_elbow_start',pose=q,goal=goal,stop_tick=stop_tick,rate=rate,
+                  retry=retry,depth_mm=sample['depth_mm'],height_mm=sample['height_mm'])
+        try:
+            self.bus.write2(3,46,rate)
+            self.write(3,goal)
+            for _ in range(14 if retry else 10):
+                self.cancel.wait(.045 if retry else .09)
+                live=self.guard(health=(3,))
+                if (max(abs(live[i]-q[i]) for i in (0,1,3,4))>2 or not e-2<=live[2]<=goal+2
+                        or not clear(*live[1:3])):
+                    raise Stop('ARM_TRACKING','팔꿈치를 펴는 동안 측정 자세가 허용 경로를 벗어났습니다.',
+                               details=dict(start=q,pose=live,elbow_ticks=[e-2,goal+2],
+                                            fixed_limit_ticks=2,radial=radial,vertical=vertical))
+                if live[2]>=stop_tick:
+                    break
+        finally:
+            self.freeze((3,))
+            self.bus.write2(3,46,old)
+        self.cancel.wait(.45)
+        actual=self.guard(force=True)
+        if (max(abs(actual[i]-q[i]) for i in (0,1,3,4))>2 or not e-2<=actual[2]<=goal+2
+                or not clear(*actual[1:3])):
+            raise Stop('ARM_TRACKING','팔꿈치를 편 뒤 정지 자세가 허용 경로를 벗어났습니다.',
+                       details=dict(start=q,pose=actual,elbow_ticks=[e-2,goal+2],
+                                    fixed_limit_ticks=2,radial=radial,vertical=vertical))
+        self.emit('warehouse_open_elbow_measured',pose=actual,gain_ticks=actual[2]-origin[2],
+                  forward_mm=round(tip(self.model,actual[1:3])[0]-x,2),retry=retry)
+        return True
+
+    def offset_open_grip(self,plan,sample,radial,vertical,*,cube_relative=False,solution=None):
+        """Apply one tool-space offset after nominal alignment, before narrowing."""
+        offset=self.p.get('warehouse_grip_offset_mm')
+        if (not offset or plan.get('source')!='warehouse' or not sample or
+                not sample.get('floor_relative') or self.held is not None or
+                self.region!='warehouse' or not getattr(self,'use_warehouse_pick_pan',False)):
+            return None
+        q=self.guard(force=True)
+        load=self.bus.read2(4,60)&1023
+        if (not self.at_warehouse_pick_pan(q[0]) or not 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK or
+                abs(q[3]-sample['jaw_tick'])>1 or load>85):
+            raise Stop('JAW_3D_ALIGNMENT','집기 위치 보정 전에 열린 집게 자세가 달라졌습니다.',
+                       details=dict(pose=q,open_tick=sample['jaw_tick'],load=load,load_limit=85))
+        start=tuple(q[1:3])
+        x,z=tip(self.model,start)
+        forward,down=offset['forward'],offset['down']
+        yaw=math.radians(sample['yaw_deg'])
+        near,cube_x=near_grip_offset(self.p,plan,x,sample)
+        heights=sample['height_mm']
+        reference_ok=(not near and 611<=q[4]<=630 and cube_x>=150. and
+                      len(sample.get('tip_px',()))==len(heights)==2 and not sample.get('ruler_height_control')
+                      and abs(sample['yaw_deg'])<=7.5 and abs(sample['tilt_deg'])<=7.5
+                      and abs(sample['lateral_mm'])<=2.
+                      and all(math.isfinite(v) for v in (*sample['depth_mm'],*heights)))
+        measured=reference_ok and all(abs(h)<=GRIP_REFERENCE_HEIGHT_MM for h in heights)
+        # Keep the measured upward arc for low tips. The perpendicular
+        # target is selected only with two verified side contacts.
+        raise_low_tips=reference_ok and not measured and min(heights)>=0.
+        if cube_relative:
+            # Already advanced tips need only the remaining distance. Do not
+            # cancel the reach by aligning to the uncorrected centre first.
+            measured=raise_low_tips=False
+            if solution is not None:
+                # The arm may have settled after the last frame. Subtract
+                # the live end point from the same, absolute tool target.
+                tx,tz=solution['target_mm']
+                forward,down=tx-x,z-tz
+            else:
+                forward,down=pick_pan_contact_target(sample,offset)
+            forward=max(0.,forward)
+            down=max(0.,down)
+            if (max(forward,down)<.7 and radial[0]<=x<=radial[1] and vertical[0]<=z<=vertical[1]):
+                self.emit('warehouse_pick_pan_target_reached',pose=q,remaining_mm=[forward,down])
+                plan['warehouse_balance_proof']=True
+                return 0.,0.
+        elif measured or raise_low_tips:
+            forward,down=measured_grip_travel(sample,forward,down,self.p['warehouse_pick_frame'])
+            if raise_low_tips:
+                down=min(down,0.)
+        # The pads must still land on the side faces, even at a rotated cube.
+        # Test the quantized trajectory, including any intermediate elbow arc.
+        def fits(pose):
+            px,pz=tip(self.model,pose)
+            dx,dz=px-x,z-pz
+            return (sample['open_clearance_mm']-abs(dx*math.sin(yaw))>=.5 and
+                    max(np.hypot(np.subtract(sample['depth_mm'],dx/math.cos(yaw)),
+                                 np.add(sample['height_mm'],dz)))<=10.)
+        max_down=max(0.,z-vertical[0]-.8)
+        max_up=max(0.,vertical[1]-.8-z)
+        for scale in (1.,.8,.6,.4,.2):
+            target=(x+min(forward*scale,max(0.,radial[1]-.7-x)),
+                    z-max(-max_up,min(down*scale,max_down)))
+            try:
+                rounded=solve(self.model,*target,start)
+            except ValueError:
+                continue
+            goal=closest_open_arm_goal(self.model,start,rounded,target,radial,vertical,self.bounds,refine=True)
+            if goal is None or goal==start or not all(fits(v) for v in arm_tick_path(start,goal)):
+                continue
+            gx,gz=tip(self.model,goal)
+            if (gx<x-.3 or gz>z+max(0.,-down)+.3 or max(gx-x,abs(z-gz))<.7 or
+                    max(abs(gx-target[0]),abs(gz-target[1]))>.75):
+                continue
+            self.emit('warehouse_grip_offset_started',pose=q,target=goal,requested_mm=offset,
+                      cube_relative=cube_relative,measured_reference=measured,raise_low_tips=raise_low_tips,
+                      reference_height_mm=heights,reference_abs_limit_mm=GRIP_REFERENCE_HEIGHT_MM,
+                      adjusted_mm=[round(forward,2),round(down,2)],
+                      near=near,measured_cube_radius_mm=round(cube_x,2),planned_cube_radius_mm=plan.get('x'),
+                      planned_mm=[round(gx-x,2),round(z-gz,2)])
+            self.arm(goal,radial,vertical,contact_precision=True,warehouse_midface_trim=True,
+                     grip_offset=True,offset_near=near,offset_fits=fits)
+            actual=self.guard(force=True)
+            xx,zz=tip(self.model,actual[1:3])
+            delta=(xx-x,z-zz)
+            visual_handoff=abs(xx-gx)<=1.5 and 1.5<zz-gz<=5.
+            if (max(abs(actual[i]-q[i]) for i in (0,3,4))>2 or (self.bus.read2(4,60)&1023)>85
+                    or not radial[0]<=xx<=radial[1] or not vertical[0]<=zz<=vertical[1]
+                    or not fits(actual[1:3]) or (not visual_handoff and max(abs(xx-gx),abs(zz-gz))>1.5)
+                    or max(abs(v-g) for v,g in zip(actual[1:3],goal))>GRIP_OFFSET_TICK_LIMIT):
+                raise Stop('JAW_3D_ALIGNMENT','보정 후 열린 집게가 예상한 접촉 범위를 벗어났습니다.',
+                           details=dict(pose=actual,target=goal,offset_mm=delta,goal_error_mm=[xx-gx,zz-gz],
+                                        goal_limit_mm=1.5,contact_limit_mm=10.,tick_limit=GRIP_OFFSET_TICK_LIMIT))
+            if not cube_relative and (visual_handoff or measured or raise_low_tips):
+                plan['offset_probe_pose']=tuple(actual)
+            self.emit('warehouse_grip_offset_measured',pose=actual,forward_mm=round(delta[0],2),
+                      down_mm=round(delta[1],2),requested_mm=offset)
+            plan['warehouse_balance_proof']=True
+            return delta
+        self.emit('warehouse_grip_offset_limited',pose=q,requested_mm=offset,radial_mm=radial,
+                  vertical_mm=vertical,clearance_mm=sample['open_clearance_mm'],contact_limit_mm=10.)
+        return None
+
     def correct_metric_grip(self,plan,reference):
         """Use cube-relative feedback, then recheck each tip just before closing."""
-        from warehouse_midface import (centered,centered_for_lift,central_in_both_views,central_after_retreat,confirmed_after_retreat,floor_contact_trim_for_lift,
-                                       far_midface_contact,floor_jaw_observation,floor_lateral_trim_for_lift,floor_reach_extension,
-                                       floor_visual_feedback_step,jaw_observation,jaw_tip_reference,
-                                       warehouse_reach_reserve)
+        from warehouse_midface import (NEAR_PAIRED_LATERAL_MM,centered,centered_for_lift,central_in_both_views,central_after_retreat,confirmed_after_retreat,confirmed_center_band,confirmed_extended_grip_attempt,confirmed_middle_after_trim,confirmed_near_side_probe,confirmed_near_trim_contact,confirmed_paired_probe_close,confirmed_side_grip_attempt,floor_contact_trim_for_lift,
+                                       extended_grip_probe_candidate,far_midface_contact,floor_jaw_observation,floor_lateral_trim_for_lift,floor_reach_extension,
+                                       floor_midface_settle_step,floor_visual_feedback_step,in_place_midface_probe_ready,jaw_observation,jaw_tip_reference,
+                                       near_side_probe_window,open_lateral_realign_candidate,probe_position_error_ratio,reachable_side_grip,ruler_grip_observation,ruler_grip_probe_ready,stationary_lateral_trim_allowed,warehouse_depth_allowance,warehouse_reach_reserve)
         adaptive=getattr(self,'adaptive_warehouse_jaws',False)
         use_floor=getattr(reference,'floor_edge',None) is not None
         anchor=reference
         isolated=bool(reference.fit.get('isolated_faces')) or use_floor
         gref=None
+        probe_ref=None
         visibility=dict(cube_changed=0,jaw_unknown=0,camera_changed=0)
+        per_check={}
         original=self.guard(force=True)
+        angled=plan.get('angled_grip',False)
+        if angled:
+            from warehouse_midface import angled_contact_room, angled_contact_ready
+            if not (use_floor and adaptive and self.at_warehouse_pick_pan(original[0])
+                    and self.held is None and reference.fit.get('angled')):
+                raise Stop('JAW_3D_ALIGNMENT','회전한 큐브를 집기 전 기준 자세를 확인하지 못했습니다.',
+                           details=dict(pose=original,phase='angled_contact'))
         near=631<=reference.tilt<=646
+        planned_probe=int(plan.get('center_probe_goal',460 if adaptive else 452))
+        near_probe_min=None
+        side_limits=self.p.get('warehouse_side_grip_attempt')
+        grip_lateral_limit=side_limits['lateral_mm'] if side_limits else 2.
+        trim_lateral_limit=self.p.get('warehouse_stationary_lateral_trim_max_mm',grip_lateral_limit)
+        # A verified open-jaw approach can correct depth and height before
+        # remeasuring lateral alignment. This is not a closing tolerance.
+        approach_lateral_limit=(self.p.get('warehouse_open_approach_lateral_max_mm',grip_lateral_limit)
+                                if adaptive and use_floor else grip_lateral_limit)
         # This is an approach window, not a request to force a stalled joint.
         low=29. if near else 31.
         high=62.
         radial=(132. if near else max(133.,plan['x']-12.),
                 min(197.5 if plan.get('far') else 186.,plan['x']+13.))
 
+        def reject_view(reason,q,**detail):
+            entry=per_check.setdefault(reason,{'count':0})
+            entry['count']+=1
+            entry['last']=dict(detail,pose=q)
+
+        def remember_open_tips(frame,observation,tick):
+            nonlocal gref
+            linkage=observation.get('jaw_linkage',{})
+            predicted=linkage.get('predicted_sides',())
+            pair=jaw_tip_reference(frame,observation['tip_px'],tick,predicted_sides=predicted)
+            if predicted:
+                # Use this frame for the paired aperture check only. Keep the
+                # last directly observed pair for tracking at the open width.
+                plan['warehouse_jaw_linkage_used']=True
+                plan['warehouse_balance_proof']=True
+                self.emit('warehouse_linkage_open_estimated',pose=self.q(),**linkage)
+            else:
+                gref=pair
+            return pair
+
+        def report_window(phase,index,stats,axes):
+            rejected=stats.pop('_rejected_frame',None)
+            named_axes=[axes[i] for i in stats.get('last_window_exceeded_axes',[]) if i<len(axes)]
+            counts={key:value['count'] for key,value in per_check.items()}
+            dominant=max(counts,key=counts.get) if counts else None
+            detail=dict(phase=phase,index=index,stability=dict(stats,axes=axes,exceeded=named_axes),
+                        most_frequent_rejection=dominant,rejections=dict(per_check))
+            if rejected is not None:
+                detail['rejected_frame_id']=rejected.get('frame_id')
+                if rejected.get('jpeg'):
+                    detail['rejected_image']=self.capture('grip-'+phase+'-rejected-'+str(index),rejected)
+            self.emit('warehouse_grip_vision_window_failed',**detail)
+            return detail
+
+        def open_vision_message(detail):
+            state=detail['stability'].get('reason')
+            if state=='measurement_spread_above_tolerance':
+                return '영상에서 집게 위치를 읽었지만 연속 측정값의 차이가 허용 범위를 넘었습니다.'
+            label={
+                'camera_pose_changed':'카메라 또는 팔의 좌우 각도가 기준 자세와 달라졌습니다.',
+                'same_cube_floor_not_verified':'같은 큐브의 바닥 기준선을 다시 확인하지 못했습니다.',
+                'same_cube_surface_not_verified':'같은 큐브의 면을 다시 확인하지 못했습니다.',
+                'camera_tilt_outside_jaw_calibration':'카메라 기울기가 집게 위치 보정 범위를 벗어났습니다.',
+                'projected_jaw_axis_out_of_band':'예측된 집게 중심이 영상 검색 범위를 벗어났습니다.',
+                'projected_jaw_axis_not_near_cube':'예측된 집게 중심과 영상 속 큐브 중심의 차이가 큽니다.',
+                'no_visible_jaw_pair':'영상에서 양쪽 집게 끝을 한 쌍으로 찾지 못했습니다.',
+                'reacquired_tips_disagree_with_previous':'다시 찾은 집게 끝 위치가 앞서 검출한 위치와 일치하지 않습니다.',
+                'jaw_span_fit_residual':'검출된 집게 끝의 3D 위치가 측정된 집게 폭과 일치하지 않습니다.',
+                'jaw_contacts_not_on_opposite_halves':'계산된 두 집게 끝이 큐브 중심을 사이에 두지 않습니다.',
+                'jaw_contacts_do_not_bracket_side_planes':'계산된 두 집게 끝이 큐브 양쪽 면 바깥에 있지 않습니다.',
+            }.get(detail['most_frequent_rejection'])
+            if label:
+                return label
+            return '집게를 닫기 전 영상 재측정에 실패했습니다.'
+
+        applied_offset=None
+        probe_pose=None
         def inspect(a,probe=False,open_sample=None,refresh_pose=None):
             q=self.q()
             if abs(q[0]-original[0])>3 or abs(q[4]-reference.tilt)>2:
                 visibility['camera_changed']+=1
+                reject_view('camera_pose_changed',q,reference_pan=original[0],reference_tilt=reference.tilt,
+                            pan_error_ticks=q[0]-original[0],tilt_error_ticks=q[4]-reference.tilt,
+                            pan_limit_ticks=3,tilt_limit_ticks=2)
                 return None
+            diagnostic={}
             if use_floor:
                 match=reference.floor_match(a)
                 renewed=False
@@ -2545,10 +4572,21 @@ class Live:
                     renewed=match is not None
                 if match is None:
                     visibility['cube_changed']+=1
+                    reject_view('same_cube_floor_not_verified',q,reference_box=getattr(reference,'box',None),
+                                reacquire_allowed=refresh_pose is not None)
                     return None
                 live_box,floor_edge=match
+                search_box=getattr(reference,'box',None) if not renewed else None
+                search={'search_reference':search_box} if search_box is not None else {}
                 found=floor_jaw_observation(a,live_box,self.cfg['camera'],q[4],q[3],
-                                            floor_edge,probe=probe,previous=gref,open_sample=open_sample)
+                                            floor_edge,probe=probe,previous=probe_ref if probe else gref,
+                                            open_sample=open_sample,
+                                            diagnostics=diagnostic,**search)
+                if found is not None and (not probe or open_sample is not None):
+                    found,report=ruler_grip_observation(
+                        self.p.get('warehouse_right_jaw_height_calibration'),found,q,opened=open_sample)
+                    if report is not None:
+                        found['_ruler_height_report']=report
                 if found is not None and refresh_pose is not None:
                     xy,yaw=floor_edge
                     found['stability_coordinates']=[found['cx'],found['bottom'],*xy,
@@ -2557,13 +4595,97 @@ class Live:
                         found['floor_refresh']=match
             elif not reference.unchanged(a):
                 visibility['cube_changed']+=1
+                reject_view('same_cube_surface_not_verified',q,reference_box=reference.box)
                 return None
             else:
                 found=jaw_observation(a,reference.box,self.cfg['camera'],q[4],q[3],reference.fit,
-                                      probe=probe,previous=gref)
+                                      probe=probe,previous=gref,diagnostics=diagnostic)
             if found is None:
                 visibility['jaw_unknown']+=1
+                reject_view(diagnostic.pop('reason','jaw_observation_missing'),q,**diagnostic)
+            if found is not None and applied_offset is not None:
+                # Compare both apertures with the new contact target. Never
+                # bias measured lateral clearance, raw tips or cube position.
+                dx,down=applied_offset
+                depth,height=found['depth_mm'],found['height_mm']
+                if not (np.all(np.hypot(depth,height)<=10.) and found['open_clearance_mm']>=.5):
+                    reject_view('offset_outside_side_faces',q,depth_mm=depth,height_mm=height,
+                                clearance_mm=found['open_clearance_mm'],minimum_mm=.5,limit_mm=10.)
+                    return None
+                d=np.add(depth,dx/math.cos(math.radians(found['yaw_deg'])))
+                h=np.subtract(height,down)
+                found=dict(found,raw_contact_mm=[depth,height],offset_mm=applied_offset,
+                           depth_mm=d.tolist(),height_mm=h.tolist(),cx=float(d.mean()),bottom=float(h.mean()))
             return found
+
+        def offset_and_recheck(sample,*,cube_relative=False,solution=None):
+            nonlocal applied_offset,gref,probe_pose
+            if not (adaptive and use_floor):
+                return None
+            plan.pop('offset_probe_pose',None)
+            travel=self.offset_open_grip(plan,sample,radial,(low,high),cube_relative=cube_relative,solution=solution)
+            if travel is None:
+                return None
+            probe_pose=plan.pop('offset_probe_pose',None)
+            # Check calibrated reaches and partial offsets at both widths
+            # using raw contacts, without applying the old offset a second time.
+            applied_offset=travel if probe_pose is None else None
+            if cube_relative:
+                # Use the same target at both apertures, even if a joint
+                # stopped short. Validate actual motion against raw images.
+                bias=self.p['warehouse_grip_offset_mm']
+                applied_offset=(solution['correction_mm'] if solution is not None
+                                else (bias['forward'],bias['down']))
+            gref=None
+            def same_faces(pic):
+                fresh=inspect(pic)
+                if fresh is None:
+                    return None
+                if probe_pose is not None:
+                    q=self.guard(force=True)
+                    if (max(abs(v-w) for v,w in zip(q,probe_pose))>2
+                            or (self.bus.read2(4,60)&1023)>85 or not offset_probe_ready(fresh)):
+                        reject_view('offset_unconfirmed_side_faces',q,depth_mm=fresh['depth_mm'],
+                                    height_mm=fresh['height_mm'],height_limit_mm=4.,side_limit_mm=7.)
+                        return None
+                    dx,down=travel
+                    travel_depth=dx/math.cos(math.radians(fresh['yaw_deg']))
+                    if (np.any(np.abs(np.subtract(fresh['depth_mm'],sample['depth_mm'])+travel_depth)>2.5)
+                            or np.any(np.abs(np.subtract(fresh['height_mm'],sample['height_mm'])-down)>2.5)):
+                        reject_view('offset_camera_motion_mismatch',q,travel_mm=travel,limit_mm=2.5)
+                        return None
+                    return fresh
+                expected_depth,expected_height=sample['depth_mm'],sample['height_mm']
+                if cube_relative:
+                    dx,down=travel
+                    raw_depth,raw_height=fresh['raw_contact_mm']
+                    expected_depth=np.subtract(expected_depth,dx/math.cos(math.radians(fresh['yaw_deg'])))
+                    expected_height=np.add(expected_height,down)
+                else:
+                    raw_depth,raw_height=fresh['depth_mm'],fresh['height_mm']
+                for name,value,limit in (
+                        ('open_width_ticks',abs(fresh['jaw_tick']-sample['jaw_tick']),2),
+                        ('lateral_mm',abs(fresh['lateral_mm']),grip_lateral_limit),
+                        ('depth_change_mm',max(abs(np.subtract(raw_depth,expected_depth))),2.5),
+                        ('height_change_mm',max(abs(np.subtract(raw_height,expected_height))),2.5)):
+                    if not np.isfinite(value) or value>limit:
+                        reject_view('offset_'+name,self.q(),actual=float(value),limit=limit)
+                        return None
+                return fresh
+            per_check.clear()
+            stats={}
+            try:
+                photo,frame,live=self.stable(same_faces,(1.45,1.45),timeout=3.,required_frames=2,
+                                             diagnostics=stats,axes=('depth_residual_mm','height_residual_mm'))
+            except Stop as error:
+                if error.code!='VISION_UNSTABLE':
+                    raise
+                detail=report_window('offset',1,stats,['depth_residual_mm','height_residual_mm'])
+                raise Stop('JAW_3D_UNCERTAIN','집기 위치 보정 뒤 같은 큐브 양쪽의 접촉 위치를 확인하지 못했습니다.',
+                           details=detail) from error
+            self.emit('warehouse_grip_offset_verified',observation=live,
+                      image=self.capture('warehouse-offset',photo))
+            return frame,live
 
         known_tick=plan.get('warehouse_measured_open_tick')
         keep_open=(known_tick is not None and abs(original[3]-known_tick)<=3 and
@@ -2573,25 +4695,55 @@ class Live:
             self.open_jaw()
         widened_for_reach=False
         reopened_for_view=False
+        retreated_for_view=False
         reach_retry=None
         level_target=None
+        level_takeup=False
+        level_reframe_used=False
+        limited_approach=None
+        center_raise_used=False
+        midface_settle_used=False
+        in_place_midface_probe=False
+        elbow_probe=False
+        relative_rechecked=False
+        plan.pop('warehouse_elbow_probe',None)
+        best_effort=False
+        allow_reachable_grip=adaptive and use_floor and self.p.get('warehouse_try_reachable_grip',False)
+        paired_warehouse_grip=(allow_reachable_grip and plan.get('source')=='warehouse'
+                               and not plan.get('far') and self.held is None)
+        near_pair_allowed=near and paired_warehouse_grip
         no_reach_gain=0
+        path_rechecks=0
+        retreat_reframe=False
         retreat_attempted=False
-        for step in range(8 if adaptive else 5):
+        descent_retries=0
+        descent_retry=None
+        # A valid pair in one fresh warehouse frame is enough at each
+        # aperture. The later geometry comparison and contact check stay.
+        jaw_frames=1 if adaptive and use_floor and self.held is None else 3
+        step=-1
+        while step+1<(8 if adaptive else 5):
+            step+=1
             refresh_pose=None
             if (adaptive and use_floor and self.held is None and
                     hasattr(reference,'floor_reacquire')):
                 q=self.guard(force=True)
                 if 466<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and (self.bus.read2(4,60)&1023)<=85:
                     refresh_pose=q
+            per_check.clear()
+            stats={}
+            axes=['mean_depth_mm','mean_height_mm']
             try:
                 if refresh_pose is None:
-                    f,a,o=self.stable(inspect,(1.85,1.85),timeout=5.)
+                    f,a,o=self.stable(inspect,(1.85,1.85),timeout=5.,diagnostics=stats,required_frames=jaw_frames)
                 else:
+                    axes+=['floor_x_mm','floor_y_mm','floor_yaw_deg','reacquired']
                     f,a,o=self.stable(lambda a:inspect(a,refresh_pose=refresh_pose),
-                                      (1.85,1.85,.85,.85,1.25,0.),timeout=5.)
+                                      (1.85,1.85,.85,.85,1.25,0.),timeout=5.,diagnostics=stats,
+                                      required_frames=jaw_frames)
             except Stop as e:
                 if e.code!='VISION_UNSTABLE':raise
+                detail=report_window('open',step,stats,axes)
                 q=self.guard(force=True)
                 if (adaptive and use_floor and not reopened_for_view and self.held is None and
                         visibility['jaw_unknown']>=3 and visibility['cube_changed']==0 and
@@ -2601,16 +4753,26 @@ class Live:
                     # Stationary arm, same camera and cube. A small opening
                     # brings two otherwise ambiguous fasteners into view.
                     reopened_for_view=True
-                    if self.jaw(481,lambda tick,load:477<=tick<=481 and load<=85) is not None:
+                    opened=self.jaw(481,lambda tick,load:477<=tick<=481 and load<=85)
+                    if opened is None:
+                        self.freeze((4,))
+                    else:
                         actual=self.guard(force=True)
                         if max(abs(actual[j]-q[j]) for j in (0,1,2,4))<=2:
                             self.emit('warehouse_jaw_view_reopened',from_tick=q[3],actual_tick=actual[3])
                             gref=None
                             continue
+                if (adaptive and use_floor and near and not retreated_for_view and step+1<8
+                        and visibility['jaw_unknown']>=3 and visibility['cube_changed']==0
+                        and visibility['camera_changed']==0):
+                    retreated_for_view=True
+                    if self.recover_obscured_open_jaw(reference,original,radial,low):
+                        gref=None
+                        continue
                 f,_=self.fresh()
                 self.emit('warehouse_midface_unresolved',pose=self.q(),
-                          image=self.capture('unresolved-open-jaws',f),**visibility)
-                raise Stop('JAW_3D_UNCERTAIN','양쪽 집게 끝과 큐브 옆면 중앙을 함께 확인하지 못해 닫지 않았습니다.') from e
+                          image=self.capture('unresolved-open-jaws',f),vision=detail,**visibility)
+                raise Stop('JAW_3D_UNCERTAIN',open_vision_message(detail),details=detail) from e
             renewed=o.pop('floor_refresh',None)
             o.pop('stability_coordinates',None)
             if renewed is not None:
@@ -2618,11 +4780,209 @@ class Live:
                           yaw_deg=round(math.degrees(renewed[1][1]),2),
                           remaining_reach_mm=round(o['cx'],2))
                 reference=reference.with_floor_match(*renewed)
+                # A live remeasurement of both jaws and the same floor
+                # cube justifies the bounded near probe at this angle too.
+                if (paired_warehouse_grip and 625<=reference.tilt<=630
+                        and near_side_probe_window(o,planned_probe,lateral_mm=NEAR_PAIRED_LATERAL_MM) is not None):
+                    near_pair_allowed=True
+            ruler_report=o.pop('_ruler_height_report',None)
             self.emit('warehouse_metric_midface',step=step,observation=o,
                       image=self.capture('warehouse-midface-'+str(step),f))
+            if ruler_report is not None:
+                self.emit('warehouse_right_jaw_ruler_height',step=step,**ruler_report)
             if adaptive:
-                gref=jaw_tip_reference(a,o['tip_px'],self.q()[3])
-            if centered(o,isolated) or retreat_attempted and central_after_retreat(o):
+                probe_ref=remember_open_tips(a,o,self.q()[3])
+            # Before a coupled trim, try the observed elbow-only approach.
+            # A near camera angle can make a coupled height correction pull
+            # the tips back out even though the jaws already flank the cube.
+            if (adaptive and use_floor and not angled and not wide and planned_probe==460
+                    and plan.get('source')=='warehouse' and self.held is None and not plan.get('far')
+                    and self.at_warehouse_pick_pan(original[0]) and open_elbow_candidate(o)
+                    and (near or not centered(o,isolated))):
+                origin=self.guard(force=True)
+                for retry in (False,True):
+                    if retry and (self.q()[2]>=origin[2]+5 or np.mean(o['depth_mm'])<=1.):
+                        break
+                    if not self.extend_open_elbow(origin,o,radial,(low,high),retry):
+                        break
+                    elbow_probe=True
+                    gref=None
+                    per_check.clear()
+                    stats={}
+                    try:
+                        f,a,o=self.stable(inspect,(1.45,1.45),timeout=3.,required_frames=2,diagnostics=stats)
+                    except Stop as error:
+                        if error.code!='VISION_UNSTABLE':
+                            raise
+                        detail=report_window('elbow',int(retry)+1,stats,['depth_mm','height_mm'])
+                        raise Stop('JAW_3D_UNCERTAIN','팔꿈치를 편 뒤 같은 큐브 양옆을 다시 확인하지 못했습니다.',
+                                   details=detail) from error
+                if elbow_probe:
+                    open_pose=self.guard(force=True)
+                    if (not offset_probe_ready(o) or o['open_clearance_mm']<=2.45
+                            or abs(o['lateral_mm'])>=1.9 or max(np.hypot(o['depth_mm'],o['height_mm']))>=6.7
+                            or abs(open_pose[3]-o['jaw_tick'])>1 or (self.bus.read2(4,60)&1023)>85):
+                        raise Stop('JAW_3D_ALIGNMENT','팔꿈치 보정 뒤 양쪽 집게의 접촉 위치나 열린 폭을 확인하지 못했습니다.',
+                                   details=dict(pose=open_pose,depth_mm=o['depth_mm'],height_mm=o['height_mm'],
+                                                lateral_mm=o['lateral_mm'],clearance_mm=o['open_clearance_mm'],
+                                                height_limit_mm=4.,side_limit_mm=6.7,lateral_limit_mm=1.9,
+                                                clearance_min_mm=2.45))
+                    open_sample=o
+                    probe_pose=open_pose
+                    probe_ref=remember_open_tips(a,o,o['jaw_tick'])
+                    self.emit('warehouse_open_elbow_ready',pose=open_pose,observation=o,
+                              image=self.capture('elbow-ready',f))
+                    break
+            # At the perpendicular pick pan, solve for the contact point
+            # before any nominal-centre retreat. Keep the measured elbow-only
+            # route for low tips and the ruler/angled calibrations separate.
+            wide_near_ready=False
+            bias=self.p.get('warehouse_grip_offset_mm')
+            if (bias and adaptive and use_floor and not angled and self.held is None
+                    and plan.get('source')=='warehouse' and self.at_warehouse_pick_pan(original[0])
+                    and o.get('floor_relative') and not o.get('ruler_height_control')
+                    and len(o.get('tip_px',()))==2 and 'jaw_ends_mm' in o
+                    and abs(o['yaw_deg'])<=9. and abs(o['tilt_deg'])<=7.5
+                    and abs(o['lateral_mm'])<=grip_lateral_limit and o['open_clearance_mm']>=.5
+                    and np.all(np.hypot(o['depth_mm'],o['height_mm'])<=10.)
+                    and np.ptp(o['height_mm'])<=2.8):
+                pose=self.guard(force=True)
+                solution=pick_pan_solution(self.p,pose,tip(self.model,pose[1:3]),o)
+                remaining=solution['remaining_mm']
+                if (wide and o['open_clearance_mm']-(o['jaw_tick']-473)*vis.WAREHOUSE_JAW_MM_PER_TICK*.5>=.5
+                        and min(o['depth_mm'])>=-5. and max(o['depth_mm'])<=5.
+                        and max(map(abs,o['height_mm']))<=3.5):
+                    # Re-measure at the calibrated open width before using
+                    # depth from a wider jaw, which shifts the visible tips.
+                    wide_near_ready=True
+                elif (not wide and 466<=o['jaw_tick']<=481 and
+                      (max(map(abs,remaining))<.7 or
+                       0.<=remaining[0]<=10. and 0.<=remaining[1]<=9. and
+                       max(o['height_mm'])<=GRIP_REFERENCE_HEIGHT_MM and
+                       max(np.hypot(o['depth_mm'],o['height_mm']))<=7.)):
+                    self.emit('warehouse_pick_pan_contact_target',pose=pose,step=step,
+                              bias_mm=bias,solution=solution,remaining_mm=[round(v,2) for v in remaining],
+                              raw_depth_mm=o['depth_mm'],raw_height_mm=o['height_mm'])
+                    adjusted=offset_and_recheck(o,cube_relative=True,solution=solution)
+                    if adjusted is not None:
+                        a,open_sample=adjusted
+                        open_pose=self.guard(force=True)
+                        probe_ref=remember_open_tips(a,open_sample,open_sample['jaw_tick'])
+                        relative_rechecked=True
+                        break
+            if angled:
+                # Keep the fingers wide while verifying both contacts. The
+                # usual 473/460 tick probe can already strike a rotated corner.
+                q=self.guard(force=True)
+                x,z=tip(self.model,q[1:3])
+                minimum=side_limits['clearance_mm']
+                room=angled_contact_room(reference,o,minimum)
+                load=self.bus.read2(4,60)&1023
+                detail=dict(pose=q,room=room,depth_mm=o['depth_mm'],height_mm=o['height_mm'],
+                            load=load,load_limit=85,contact_limit_mm=10.,height_limit_mm=4.,
+                            mean_depth_limit_mm=2.5,height_spread_limit_mm=2.8,reference_tick=o['jaw_tick'])
+                self.emit('warehouse_angled_contact_measured',**detail)
+                if (not self.at_warehouse_pick_pan(q[0]) or abs(q[3]-o['jaw_tick'])>1 or load>85
+                        or room is None or not room['fits'] or not radial[0]<=x<=radial[1]
+                        or not low<=z<=high):
+                    raise Stop('JAW_3D_ALIGNMENT','열린 집게의 양쪽 여유나 정지 자세를 확인하지 못했습니다.',
+                               details=detail)
+                if angled_contact_ready(o):
+                    def confirm(pic):
+                        sample=inspect(pic)
+                        if sample is None or not angled_contact_ready(sample):
+                            return None
+                        current=angled_contact_room(reference,sample,minimum)
+                        if current is None or not current['fits']:
+                            return None
+                        if (abs(current['offset_mm']-room['offset_mm'])>1. or
+                                max(abs(np.subtract(sample['depth_mm'],o['depth_mm'])))>1.5 or
+                                max(abs(np.subtract(sample['height_mm'],o['height_mm'])))>1.5):
+                            return None
+                        return sample
+                    _,_,final=self.stable(confirm,(1.,1.),timeout=2.5,required_frames=1)
+                    actual=self.guard(force=True)
+                    if (not self.at_warehouse_pick_pan(actual[0]) or abs(actual[4]-reference.tilt)>2
+                            or max(abs(a-b) for a,b in zip(q,actual))>1
+                            or (self.bus.read2(4,60)&1023)>85):
+                        raise Stop('JAW_3D_ALIGNMENT','집게를 닫기 직전 자세가 바뀌었습니다.',
+                                   details=dict(before=q,actual=actual,limit_ticks=1))
+                    plan['warehouse_balance_proof']=True
+                    adjusted=offset_and_recheck(final)
+                    if adjusted is not None:
+                        _,final=adjusted
+                        actual=self.guard(force=True)
+                        room=angled_contact_room(reference,final,minimum)
+                        if room is None or not room['fits'] or not angled_contact_ready(final):
+                            raise Stop('JAW_3D_ALIGNMENT','보정 후 회전한 큐브 양쪽 여유를 확인하지 못했습니다.',
+                                       details=dict(pose=actual,room=room,offset_mm=applied_offset))
+                    self.emit('warehouse_angled_close_ready',pose=actual,room=angled_contact_room(reference,final,minimum),
+                              depth_mm=final['depth_mm'],height_mm=final['height_mm'])
+                    return tip(self.model,actual[1:3])
+            if limited_approach is not None:
+                q=self.guard(force=True)
+                x,z=tip(self.model,q[1:3])
+                if (self.held is not None or not 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK or
+                        (self.bus.read2(4,60)&1023)>85 or not radial[0]<=x<=radial[1] or not low+.6<=z<=high):
+                    raise limited_approach
+                if reachable_side_grip(o) or extended_grip_probe_candidate(o):
+                    best_effort=True
+                else:
+                    goal=(open_shoulder_center_goal(self.model,q[1:3],o)
+                          if not center_raise_used and level_takeup and step+1<8
+                          and max(abs(q[j]-original[j]) for j in (0,4))<=2 else None)
+                    if goal is None:
+                        raise limited_approach
+                    xx,zz=tip(self.model,goal)
+                    if not (xx+.85<=radial[1] and zz+.85<=high and self.bounds[2][0]<=goal[0]<=self.bounds[2][1]):
+                        raise limited_approach
+                    center_raise_used=True
+                    self.emit('warehouse_open_center_height_recovery',pose=q,target=goal,
+                              depth_mm=round(xx-x,2),rise_mm=round(zz-z,2))
+                    self.arm(goal,(max(radial[0],x-1.),xx+.85),(max(low,z-1.),zz+.85),
+                             contact_precision=True,warehouse_midface_trim=True)
+                    limited_approach=None
+                    level_target=None
+                    level_takeup=False
+                    gref=None
+                    continue
+            if (allow_reachable_grip and plan.get('far') and reachable_side_grip(o) and
+                    max(map(abs,o['depth_mm']))<=5. and max(map(abs,o['height_mm']))<=2.1 and
+                    abs(o['lateral_mm'])<=1.15):
+                # An open grip can already reach both faces even when the
+                # exact depth target is a few mm farther. Probe here before
+                # asking a stretched elbow for that last bit of travel.
+                q=self.guard(force=True)
+                if (self.held is None and 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and
+                        (self.bus.read2(4,60)&1023)<=85 and
+                        abs(q[0]-original[0])<=2 and abs(q[4]-reference.tilt)<=2):
+                    x,z=tip(self.model,q[1:3])
+                    best_effort=radial[0]<=x<=radial[1] and low+.6<=z<=high
+            ruler_ready=ruler_grip_probe_ready(o)
+            if near_pair_allowed and abs(o['lateral_mm'])>1.9:
+                q=self.guard(force=True)
+                xx,zz=tip(self.model,q[1:3])
+                if (466<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and abs(q[3]-o.get('jaw_tick',0))<=1
+                        and (self.bus.read2(4,60)&1023)<=85 and radial[0]<=xx<=radial[1] and low+.6<=zz<=high):
+                    candidate=o
+                    if wide:
+                        lost_clearance=max(0.,(q[3]-473)*vis.WAREHOUSE_JAW_MM_PER_TICK*.5)
+                        candidate=dict(o,jaw_tick=473,open_clearance_mm=o['open_clearance_mm']-lost_clearance)
+                    window=near_side_probe_window(candidate,planned_probe,lateral_mm=NEAR_PAIRED_LATERAL_MM)
+                    wide_near_ready=wide and window is not None
+                    if window is not None:
+                        self.emit('warehouse_near_in_place_probe_preferred',pose=q,
+                                  lateral_mm=round(o['lateral_mm'],2),clearance_mm=round(o['open_clearance_mm'],2),
+                                  minimum_probe_tick=window,wide=wide)
+                    elif (near and not plan.get('warehouse_near_base_realign_done')
+                            and not plan.get('target',{}).get('box',{}).get('rim_supported')
+                            and open_lateral_realign_candidate(o,lateral_limit_mm=grip_lateral_limit)):
+                        self.emit('warehouse_near_base_realign_requested',pose=q,lateral_mm=round(o['lateral_mm'],2),
+                                  depth_mm=o['depth_mm'],clearance_mm=round(o['open_clearance_mm'],2),
+                                  in_place_probe_possible=window is not None)
+                        raise JawLateralTrim(o['lateral_mm'],near_base_realign=True)
+            if not angled and (wide_near_ready or abs(o['lateral_mm'])<=grip_lateral_limit and
+                    (best_effort or ruler_ready or centered(o,isolated) or retreat_attempted and central_after_retreat(o))):
                 if wide:
                     q=self.guard(force=True)
                     # First come down with the wider fingers. Before the
@@ -2642,11 +5002,89 @@ class Live:
                     self.emit('warehouse_pick_probe_aperture',wide_tick=q[3],actual_tick=actual[3])
                     wide=False
                     continue
+                biases=(self.p.get('warehouse_midface_forward_bias_mm',0.),
+                        self.p.get('warehouse_midface_lower_bias_mm',0.))
+                if (allow_reachable_grip and self.held is None and not ruler_ready and
+                        in_place_midface_probe_ready(o,planned_probe)):
+                    q=self.guard(force=True)
+                    x,z=tip(self.model,q[1:3])
+                    in_place_midface_probe=(abs(q[3]-o['jaw_tick'])<=1 and (self.bus.read2(4,60)&1023)<=85
+                                            and abs(q[0]-original[0])<=2 and abs(q[4]-reference.tilt)<=2
+                                            and radial[0]<=x<=radial[1] and low+.6<=z<=high)
+                    if in_place_midface_probe:
+                        self.emit('warehouse_open_midface_settle_skipped',pose=q,reason='in_place_probe_ready',
+                                  probe_tick=planned_probe,depth_mm=o['depth_mm'],height_mm=o['height_mm'],
+                                  lateral_mm=round(o['lateral_mm'],2),clearance_mm=round(o['open_clearance_mm'],2))
+                if (adaptive and use_floor and any(biases) and not (in_place_midface_probe or best_effort or ruler_ready
+                        or retreat_attempted or midface_settle_used)
+                        and step+1<8 and self.held is None):
+                    delta=floor_midface_settle_step(o,*biases)
+                    matched=reference.floor_match(a) if delta is not None else None
+                    if matched is not None and matched[0] is not None and matched[1] is not None:
+                        q=self.guard(force=True)
+                        x,z=tip(self.model,q[1:3])
+                        dx,dz=delta
+                        nx,nz=x+dx,z+dz
+                        if (self.near_floor_edge(a,matched[0],q[4]) is not None and
+                                465<=q[3]<=481 and (self.bus.read2(4,60)&1023)<=85 and
+                                abs(q[0]-original[0])<=2 and abs(q[4]-reference.tilt)<=2 and
+                                radial[0]<=nx<=radial[1]-.7 and low+.8<=nz<=high):
+                            midface_settle_used=True
+                            goal=solve(self.model,nx,nz,q[1:3])
+                            self.emit('warehouse_open_midface_settle',pose=q,target=goal,
+                                      forward_mm=round(dx,2),down_mm=round(-dz,2))
+                            local_r=(max(radial[0],x-2.5),min(radial[1],nx+1.2))
+                            local_z=(max(low,nz-1.),min(high,z+1.6))
+                            try:
+                                self.arm(goal,local_r,local_z,contact_precision=True,
+                                         warehouse_midface_trim=True)
+                            except Stop as error:
+                                local_miss=(error.code=='ARM_TRACKING' and
+                                            getattr(error,'details',{}).get('stop_condition')=='arm_workspace')
+                                if error.code!='ARM_STALLED' and not local_miss:
+                                    raise
+                                actual=self.guard(force=True)
+                                xx,zz=tip(self.model,actual[1:3])
+                                # The trim is optional. A small recoil below its
+                                # tighter window may be re-observed at rest, but
+                                # not if the physical workspace or jaw pose changed.
+                                recoil=.75 if local_miss else 0.
+                                if (not (max(radial[0],local_r[0]-recoil)<=xx<=local_r[1] and
+                                         max(low+(.6 if local_miss else 0.),local_z[0]-recoil)<=zz<=local_z[1]) or
+                                        max(abs(actual[j]-q[j]) for j in (0,3,4))>2 or
+                                        (self.bus.read2(4,60)&1023)>85):
+                                    raise
+                                self.emit('warehouse_open_midface_settle_remeasure',pose=actual,
+                                          forward_mm=round(xx-x,2),down_mm=round(z-zz,2),reason=error.code,
+                                          local_radial_mm=local_r,local_height_mm=local_z,
+                                          radial_mm=round(xx,2),height_mm=round(zz,2))
+                            # No grip on planned values. Check the same cube
+                            # and both open jaws again at the measured pose.
+                            gref=None
+                            continue
                 open_sample=o if use_floor and 'jaw_ends_mm' in o else None
                 open_pose=self.q()
+                if ruler_ready:
+                    self.emit('warehouse_ruler_height_probe_ready',pose=open_pose,
+                              depth_mm=o['depth_mm'],height=o['ruler_height_control'])
                 break
             q=self.q()
             x,z=tip(self.model,q[1:3])
+            stationary_trim=(adaptive and use_floor and not wide and self.held is None and bool(side_limits)
+                             and stationary_lateral_trim_allowed(o,clearance_mm=side_limits['clearance_mm'],
+                                                                 lateral_mm=trim_lateral_limit))
+            if (allow_reachable_grip and (near_pair_allowed or near or stationary_trim) and not wide and self.held is None
+                    and 466<=q[3]<=478 and abs(q[3]-o.get('jaw_tick',0))<=1 and (self.bus.read2(4,60)&1023)<=85
+                    and radial[0]<=x<=radial[1] and low+.6<=z<=high):
+                lateral_limit=NEAR_PAIRED_LATERAL_MM if near_pair_allowed else grip_lateral_limit
+                window=near_side_probe_window(o,planned_probe,lateral_mm=lateral_limit)
+                if window is not None:
+                    near_probe_min=window
+                    open_sample,open_pose=o,q
+                    self.emit('warehouse_near_center_probe_allowed',pose=q,lateral_mm=round(o['lateral_mm'],2),
+                              lateral_limit_mm=lateral_limit,clearance_mm=round(o['open_clearance_mm'],2),
+                              minimum_probe_tick=window)
+                    break
             if level_target is not None and (level_target[0]-x<.65 or o['cx']<.65):
                 level_target=None
             if use_floor and adaptive and self.held is None:
@@ -2665,16 +5103,30 @@ class Live:
                 gref=None
                 continue
             use_extension=planned_extension is not None and o['open_clearance_mm']>=.3
-            if (adaptive and use_floor and not use_extension and self.held is None and not wide and
+            if (adaptive and use_floor and not stationary_trim and not use_extension and self.held is None and not wide and
                     not plan.get('far') and 'near_tilt' not in plan.get('target',{}).get('box',{}) and
-                    1.9<abs(o['lateral_mm'])<=3.2 and o['open_clearance_mm']>=1.35 and
-                    abs(o['yaw_deg'])<=10.5 and max(map(abs,o['depth_mm']+o['height_mm']))<=5.):
+                    open_lateral_realign_candidate(o,lateral_limit_mm=grip_lateral_limit)):
+                self.emit('warehouse_open_lateral_realign_needed',pose=q,lateral_mm=round(o['lateral_mm'],2),
+                          depth_mm=o['depth_mm'],height_mm=o['height_mm'],yaw_deg=round(o['yaw_deg'],2),
+                          clearance_mm=round(o['open_clearance_mm'],2),lateral_limit_mm=grip_lateral_limit)
                 raise JawLateralTrim(o['lateral_mm'])
+            yaw_limit=43. if angled else (15.5 if isolated else 10.)
             if not use_extension and (o['open_clearance_mm']<.45
-                    or abs(o['lateral_mm'])>(1.9 if use_floor else 1.5 if isolated else 3.4)
-                    or abs(o['yaw_deg'])>(15.5 if isolated else 10.) or
+                    or abs(o['lateral_mm'])>approach_lateral_limit and not stationary_trim
+                    or abs(o['yaw_deg'])>yaw_limit or
                     max(abs(v) for v in o['depth_mm']+o['height_mm'])>18.):
+                self.emit('warehouse_alignment_gate_rejected',pose=q,lateral_mm=round(o['lateral_mm'],2),
+                          lateral_limit_mm=approach_lateral_limit,
+                          closing_lateral_limit_mm=grip_lateral_limit,
+                          open_clearance_mm=round(o['open_clearance_mm'],2),clearance_min_mm=.45,
+                          yaw_deg=round(o['yaw_deg'],2),yaw_limit_deg=yaw_limit,
+                          depth_mm=o['depth_mm'],height_mm=o['height_mm'],offset_limit_mm=18.)
                 raise Stop('JAW_3D_ALIGNMENT','집게가 모서리를 스치지 않고 양쪽 면 중앙에 닿을 범위가 아닙니다.')
+            if (not use_extension and not stationary_trim
+                    and grip_lateral_limit<abs(o['lateral_mm'])<=approach_lateral_limit):
+                self.emit('warehouse_open_approach_lateral_accepted',pose=q,step=step,
+                          lateral_mm=round(o['lateral_mm'],2),approach_limit_mm=approach_lateral_limit,
+                          closing_limit_mm=grip_lateral_limit,clearance_mm=round(o['open_clearance_mm'],2))
             floor_relative=o.get('floor_relative',False)
             if use_extension and o['open_clearance_mm']<.9:
                 # Narrow but measured entrance. Retain the tested
@@ -2682,11 +5134,21 @@ class Live:
                 dx,dz=min(planned_extension,3.6),0.
             elif floor_relative:
                 clean_advance=(o['open_clearance_mm']>=1.8 and abs(o['lateral_mm'])<=1.3 and abs(o['yaw_deg'])<=8.)
-                advance_cap=min(planned_extension,7. if clean_advance else 5.5) if use_extension else 7.
+                allowance=warehouse_depth_allowance(o,self.p.get('warehouse_open_reach_extra_mm',0.)) if adaptive else 7.
+                advance_cap=min(planned_extension,allowance if clean_advance else 5.5) if use_extension else allowance
                 dx,dz=floor_visual_feedback_step(o,max(-4.2,radial[0]-x),min(advance_cap,radial[1]-x))
+                if dx>7.2:
+                    self.emit('warehouse_deeper_open_approach',remaining_mm=round(o['cx'],2),
+                              commanded_mm=round(dx,2),allowance_mm=round(allowance,2))
             else:
                 dx=float(np.clip(.79*np.mean(o['depth_mm']),-4.2,5.5))
                 dz=float(np.clip(.80*np.mean(o['height_mm']),-5.,4.5))
+            if stationary_trim:
+                dx=float(np.clip(dx,-2.7,2.7))
+                dz=float(np.clip(dz,-2.7,2.4))
+                self.emit('warehouse_stationary_lateral_trim',pose=q,step=step,lateral_mm=o['lateral_mm'],
+                          clearance_mm=o['open_clearance_mm'],depth_step_mm=dx,height_step_mm=dz,
+                          calibrated=bool(o.get('ruler_height_control')))
             forward_reach=adaptive and use_floor and self.held is None and dx>=2.5
             coupled_room=(forward_reach and 1.65<=o['open_clearance_mm'] and
                           abs(o['lateral_mm'])<=1.85 and abs(o['yaw_deg'])<=10.5)
@@ -2720,23 +5182,72 @@ class Live:
             nz=max(floor+.6,z+dz if abs(dz)>=1.3 else z)
             if level_target is not None:
                 nz=level_target[1]
+            elif (self.p.get('warehouse_open_reach_extra_mm',0.)>0 and coupled_room and
+                  -3.5<=min(o['height_mm'])<=max(o['height_mm'])<=-2.5 and
+                  (plan.get('far') or dx>7.) and z>=floor+.6):
+                # When both depth and height are short, reach with open
+                # jaws at the measured height first, then read both tips
+                # again and correct only the remaining height.
+                level_target=(nx,z)
+                nz=z
+                self.emit('warehouse_deeper_before_lowering',depth_mm=round(dx,2),
+                          keep_height_mm=round(z,2),initial_height_error_mm=round(dz,2))
+            if (stationary_trim and abs(o['lateral_mm'])>grip_lateral_limit
+                    and math.hypot(nx-x,nz-z)<.65):
+                self.emit('warehouse_stationary_lateral_trim_needs_realign',pose=q,
+                          lateral_mm=o['lateral_mm'],limit_mm=grip_lateral_limit)
+                raise JawLateralTrim(o['lateral_mm'])
             if not (radial[0]<=nx<=radial[1] and floor+.6<=nz<=high and
                     math.hypot(nx-x,nz-z)>=(.65 if floor_relative else .9)):
                 raise Stop('JAW_3D_RANGE','확인한 팔 범위 안에서 큐브 옆면 중앙까지 보정하지 못했습니다.')
             if floor_relative:
                 self.emit('warehouse_floor_midface_correction',step=step,measured_depth_mm=round(o['cx'],2),
                           extend_mm=round(nx-x,2),height_mm=round(nz-z,2),max_radial_mm=round(radial[1],2))
+            metric_retreat_safe=(not floor_relative and self.region=='warehouse' and 31.<=floor<=z<=44.
+                                 and nx<x-.65 and nz<z-1. and len(o.get('tip_px',()))==2
+                                 and o['open_clearance_mm']>=1.65 and abs(o['lateral_mm'])<=2.
+                                 and abs(o['yaw_deg'])<=8.5 and abs(o['tilt_deg'])<=6.)
             try:
                 goal=solve(self.model,nx,nz,q[1:3])
                 limits=radial
                 mode='coupled'
                 heights=(floor,high+5.)
                 options={}
+                level_lower_cap=None
                 if level_target is not None:
-                    mode='level'
-                    heights=(max(floor,nz-2.),min(high,nz+2.))
-                    limits=(max(radial[0],x-1.5),min(radial[1],nx+1.5))
+                    mode='level_takeup' if level_takeup else 'level'
+                    # If a 2 mm ceiling left a 5–6 tick elbow setpoint
+                    # inside the servo's deadband, allow one measured
+                    # upward arc. Keep the original floor and end height.
+                    heights=(max(floor,nz-2.),min(high,nz+(3.55 if level_takeup else 2.)))
+                    # The setting is for the ordinary midface approach.
+                    # Far-extension grips keep their narrower tracking band.
+                    if not plan.get('far'):
+                        level_lower_cap=self.p.get('warehouse_level_reach_lower_cap_mm')
+                    limits=level_open_reach_limits(radial,x,nx,lower_cap_mm=level_lower_cap)
                     options['level_reach']=True
+                    arc_min=4.5 if level_takeup else 5.5
+                    if (adaptive and self.held is None and dx>=arc_min and min(o['depth_mm'])>=3.5 and
+                            o['open_clearance_mm']>=1.65 and abs(o['lateral_mm'])<=1.85 and abs(o['yaw_deg'])<=9.):
+                        # A strict horizontal command can leave the elbow
+                        # only 4–6 ticks of lead at this extension. Take a
+                        # short *upward* arc with open jaws first, then
+                        # remeasure height and the remaining side contacts.
+                        for advance in range(12,7,-1):
+                            candidate=(q[1],q[2]+advance)
+                            if not self.bounds[3][0]<=candidate[1]<=self.bounds[3][1]:
+                                continue
+                            ax,az=tip(self.model,candidate)
+                            sweep=(ax-x)*abs(np.sin(np.deg2rad(o['yaw_deg'])))
+                            if (2.8<=ax-x<=min(6.,dx-.35) and .8<=az-z<=3.65 and
+                                    ax+.55<=radial[1] and o['open_clearance_mm']-sweep>=1.05):
+                                goal=candidate
+                                mode='open_elbow_arc'
+                                heights=(max(floor,z-1.25),min(high,z+4.05))
+                                limits=(max(radial[0],x-1.5),min(radial[1],ax+1.3))
+                                self.emit('warehouse_open_elbow_arc',pose=q,goal=goal,
+                                          depth_mm=round(ax-x,2),rise_mm=round(az-z,2))
+                                break
                 elif use_extension and (not coupled_room or reach_retry=='elbow'):
                     # Prefer elbow alone when its small upward arc keeps
                     # both tips near the measured mid-height. The shoulder
@@ -2756,28 +5267,183 @@ class Live:
                         goal=min(elbows)[1]
                         mode='elbow'
                     if not coupled_room or mode=='elbow':
-                        limits=elbow_reach_limits(radial,x,nx,o['open_clearance_mm'])
+                        limits=elbow_reach_limits(radial,x,nx,o['open_clearance_mm'],
+                                                  stationary_trim=stationary_trim and self.region=='warehouse')
                     if mode=='elbow':
                         self.emit('warehouse_elbow_reach',palm_clearance_mm=round(o['open_clearance_mm'],2),
                                   elbow_delta=goal[1]-q[2],shoulder_delta=goal[0]-q[1])
                     if goal[1]<=q[2]:
                         raise Stop('JAW_3D_RANGE','팔꿈치를 펴는 확인된 접근 자세를 계산하지 못했습니다.')
+                if retreat_reframe:
+                    retreat_reframe=False
+                    if mode=='coupled' and self.held is None:
+                        if not floor_relative and not metric_retreat_safe:
+                            raise Stop('JAW_3D_ALIGNMENT','어깨를 먼저 내릴 수 있는 양쪽 집게 여유를 다시 확인하지 못했습니다.')
+                        # A short retreat can have less depth error than the
+                        # minimum usable shoulder movement. Allow a partial
+                        # height correction first, then remeasure the tips.
+                        slack=.35 if floor_relative else 1.
+                        alternative=open_retreat_shoulder_goal(self.model,q[1:3],(nx,nz),limits,heights,
+                                                               getattr(self,'bounds',{}),depth_slack=slack)
+                        if alternative is not None:
+                            goal=alternative
+                            mode='retreat_shoulder'
+                            self.emit('warehouse_retreat_shoulder_replan',pose=q,target=goal,
+                                      target_mm=tip(self.model,goal))
                 if forward_reach:
                     self.emit('warehouse_reach_strategy',mode=mode,retry=reach_retry,
-                              from_mm=round(x,2),goal_mm=round(nx,2),joint_goal=goal)
+                              from_mm=round(x,2),goal_mm=round(nx,2),min_radial_mm=round(limits[0],2),joint_goal=goal)
+                if level_takeup:
+                    self.emit('warehouse_level_reach_takeup',pose=q,target=goal,
+                              remaining_depth_mm=round(nx-x,2),height_mm=round(nz,2),corridor=heights)
                 retreat_attempted=bool(adaptive and floor_relative and self.held is None and nx<x-.6)
-                precise_reach=forward_reach or floor_relative and adaptive
+                precise_reach=(forward_reach or floor_relative and adaptive
+                               or mode=='retreat_shoulder' and metric_retreat_safe)
                 if forward_reach and level_target is None:
                     def check_depth(p):
                         px,pz=tip(self.model,p[1:3])
                         if px-x<dx*.55 and z-pz>max(2.5,z-nz+1.5):
                             raise Stop('WAREHOUSE_REACH_DRIFT','앞으로 뻗는 동안 집게 높이가 먼저 낮아졌습니다.')
                     options['monitor']=check_depth
-                self.arm(goal,limits,heights,seat_precision=True,contact_precision=precise_reach,**options)
+                if descent_retry is not None:
+                    last_pose,old_r,old_z=descent_retry
+                    limits=(max(limits[0],old_r[0]),min(limits[1],old_r[1]))
+                    heights=(max(heights[0],old_z[0]),min(heights[1],old_z[1]))
+                    if (self.held is not None or max(abs(a-b) for a,b in zip(last_pose,q))>3
+                            or not 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK or (self.bus.read2(4,60)&1023)>85
+                            or len(o.get('tip_px',()))!=2 or o['open_clearance_mm']<.65
+                            or not limits[0]<=x<=limits[1] or not heights[0]<=z<=heights[1]):
+                        raise Stop('JAW_3D_ALIGNMENT','하강 재시도 전에 양쪽 집게 여유와 같은 경로를 다시 확인하지 못했습니다.',
+                                   details=dict(pose=q,retry=descent_retries,clearance_mm=o['open_clearance_mm']))
+                if adaptive and (floor_relative or descent_retry is not None) and self.held is None:
+                    requested=goal
+                    point=(nx,nz) if mode in ('coupled','level','level_takeup') else tip(self.model,requested)
+                    goal=closest_open_arm_goal(self.model,q[1:3],requested,point,limits,heights,
+                                              getattr(self,'bounds',{}),
+                                              fixed_shoulder=mode in ('elbow','open_elbow_arc'))
+                    if descent_retry is not None and mode=='retreat_shoulder' and goal is not None and goal[1]!=q[2]:
+                        # This is a shoulder-only fallback. Do not let
+                        # quantization turn it back into an elbow command.
+                        goal=None
+                    if goal is None:
+                        self.emit('warehouse_no_quantized_correction_path',pose=q,target=requested,
+                                  requested_mm=point,radial=limits,vertical=heights)
+                        raise Stop('ARM_PATH','현재 관절값에서 안전 범위 안에 드는 보정 눈금을 찾지 못했습니다.')
+                    if goal!=requested:
+                        self.emit('warehouse_arm_goal_quantized_inside',pose=q,target=requested,selected=goal,
+                                  requested_mm=point,selected_mm=tip(self.model,goal),radial=limits,vertical=heights)
+                    if getattr(self,'replan_distance_errors',False) and forward_reach:
+                        def confirm_same_cube(p):
+                            try:
+                                _,_,fresh_view=self.stable(lambda frame:inspect(frame,refresh_pose=p),
+                                                            (1.85,1.85,.85,.85,1.25,0.),timeout=2.5,required_frames=2)
+                            except Stop as failure:
+                                if failure.code!='VISION_UNSTABLE':
+                                    raise
+                                return False
+                            return fresh_view['open_clearance_mm']>=.65
+                        options['distance_context']=dict(outer_radial=radial,confirm=confirm_same_cube)
+                        if (mode in ('level','level_takeup') and level_lower_cap is not None and
+                                limits[0]<max(radial[0],x-1.5)):
+                            # This leg already has its permitted recoil room.
+                            # A replan must not extend that relaxed floor again.
+                            options['distance_context']['recoil_floor_mm']=limits[0]
+                if descent_retry is not None:
+                    self.emit('warehouse_midface_descent_retry_command',attempt=descent_retries,pose=q,
+                              goal=goal,mode=mode,radial=limits,vertical=heights)
+                    descent_retry=None
+                self.arm(goal,limits,heights,seat_precision=True,contact_precision=precise_reach,
+                         warehouse_midface_trim=adaptive and floor_relative,**options)
                 no_reach_gain=0
                 reach_retry=None
                 level_target=None
+                level_takeup=False
             except Stop as e:
+                if e.code=='ARM_TRACKING' and level_target is not None and self.held is None:
+                    stopped=self.guard(force=True)
+                    rx,rz=tip(self.model,stopped[1:3])
+                    empty_checked=(max(abs(stopped[j]-q[j]) for j in (0,3,4))<=2 and
+                                   465<=stopped[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and
+                                   (self.bus.read2(4,60)&1023)<=85 and floor+.6<=rz<=high and
+                                   radial[0]<=rx<=radial[1])
+                    if (empty_checked and self.p.get('warehouse_open_reach_extra_mm',0.)>0 and
+                            not level_reframe_used and .0<heights[0]-rz<=.5 and limits[0]-.65<=rx<=limits[1]):
+                        # A transient dip just outside the local path does not
+                        # authorize more motion. Resume only after the next
+                        # loop has measured the same cube and both tips anew.
+                        level_reframe_used=True
+                        level_target=(nx,rz)
+                        level_takeup=True
+                        gref=None
+                        self.emit('warehouse_level_reach_height_remeasure',pose=stopped,
+                                  below_local_path_mm=round(heights[0]-rz,2))
+                        continue
+                    if (empty_checked and limits[0]-1.<=rx<limits[0] and heights[0]<=rz<=heights[1]):
+                        if (allow_reachable_grip and limited_approach is None and step+1<8 and
+                                (reachable_side_grip(o) or extended_grip_probe_candidate(o))):
+                            limited_approach=e
+                            self.emit('warehouse_reach_limited_recheck',pose=stopped,reason=e.code)
+                            gref=None
+                            continue
+                        if not level_reframe_used and step+1<8 and nx-rx>=2.5:
+                            level_reframe_used=True
+                            level_target=(nx,rz)
+                            level_takeup=True
+                            gref=None
+                            self.emit('warehouse_level_reach_radial_remeasure',pose=stopped,
+                                      recoil_mm=round(limits[0]-rx,2))
+                            continue
+                        self.emit('warehouse_level_reach_reframe',pose=stopped,
+                                  recoil_mm=round(limits[0]-rx,2))
+                        raise Stop('WAREHOUSE_REACH_REFRAME','작은 뒤쪽 반동을 확인해 빈 팔에서 다시 접근합니다.') from e
+                stalled_retreat=(e.code in ('ARM_STALLED','ARM_DEADLINE') and mode=='coupled' and dx<-.65 and dz<-.65)
+                recheck_metric_retreat=stalled_retreat and metric_retreat_safe
+                local_descent_stall=(e.code in ('ARM_STALLED','ARM_DEADLINE') and adaptive
+                                     and self.region=='warehouse' and self.held is None
+                                     and nz<z-.65 and len(o.get('tip_px',()))==2
+                                     and o['open_clearance_mm']>=.65
+                                     and (floor_relative or metric_retreat_safe))
+                if local_descent_stall:
+                    stopped=self.guard(force=True)
+                    rx,rz=tip(self.model,stopped[1:3])
+                    stopped_in_path=(max(abs(stopped[j]-q[j]) for j in (0,3,4))<=2
+                                     and 465<=stopped[3]<=vis.WAREHOUSE_MAX_OPEN_TICK
+                                     and (self.bus.read2(4,60)&1023)<=85
+                                     and limits[0]<=rx<=limits[1] and heights[0]<=rz<=heights[1])
+                    if not stopped_in_path:
+                        raise
+                    if descent_retries>=WAREHOUSE_MIDFACE_DESCENT_RETRIES:
+                        details=dict(pose=stopped,retries=descent_retries,mode=mode,last_code=e.code)
+                        self.emit('warehouse_midface_descent_retry_exhausted',**details)
+                        raise Stop('ARM_STALLED','집게 위치를 다시 재고 하강을 세 번 더 실행했지만 관절이 따라오지 않았습니다.',
+                                   details=details) from e
+                    descent_retries+=1
+                    descent_retry=(stopped,limits,heights)
+                    retreat_reframe=stalled_retreat or mode=='retreat_shoulder'
+                    gref=None
+                    # A resend is not a new geometry correction. Keep the
+                    # separate correction-step budget and take a fresh view.
+                    step-=1
+                    self.emit('warehouse_midface_descent_retry_scheduled',attempt=descent_retries,pose=stopped,
+                              reason=e.code,mode=mode,metric_retreat=recheck_metric_retreat)
+                    continue
+                if ((e.code in ('ARM_PATH','ARM_TRACKING','ARM_DEADLINE') or stalled_retreat)
+                        and adaptive and (floor_relative or recheck_metric_retreat) and self.held is None
+                        and path_rechecks<2 and step+1<8):
+                    stopped=self.guard(force=True)
+                    rx,rz=tip(self.model,stopped[1:3])
+                    if (max(abs(stopped[j]-q[j]) for j in (0,3,4))<=2
+                            and 465<=stopped[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and (self.bus.read2(4,60)&1023)<=85
+                            and radial[0]<=rx<=radial[1] and floor<=rz<=high):
+                        # The driver has not sent the rejected path, or froze
+                        # after a tracking error. Read the same cube and both
+                        # tips again before planning from actual encoders.
+                        path_rechecks+=1
+                        retreat_reframe=stalled_retreat
+                        gref=None
+                        self.emit('warehouse_arm_path_remeasure',pose=stopped,reason=e.code,attempt=path_rechecks,
+                                  metric_retreat=recheck_metric_retreat)
+                        continue
                 if e.code!='ARM_STALLED' and not (forward_reach and e.code in ('ARM_DEADLINE','WAREHOUSE_REACH_DRIFT')):
                     raise
                 actual=self.guard(force=True)
@@ -2790,6 +5456,16 @@ class Live:
                     continue
                 radial_gain=xx-x
                 no_reach_gain=0 if radial_gain>=.65 else no_reach_gain+1
+                if (allow_reachable_grip and limited_approach is None and step+1<8 and
+                        (no_reach_gain>=2 or level_takeup and radial_gain<.65)
+                        and (reachable_side_grip(o) or extended_grip_probe_candidate(o)) and
+                        max(abs(actual[j]-q[j]) for j in (0,3,4))<=2 and
+                        465<=actual[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and (self.bus.read2(4,60)&1023)<=85 and
+                        radial[0]<=xx<=radial[1] and floor+.6<=zz<=high):
+                    limited_approach=e
+                    self.emit('warehouse_reach_limited_recheck',pose=actual,reason=e.code)
+                    gref=None
+                    continue
                 if no_reach_gain>2:
                     raise Stop('WAREHOUSE_REACH_STALLED','집게를 다시 측정하고 접근 경로를 바꿨지만 더 뻗지 못했습니다.') from e
                 if level_target is not None or (nx-xx>=.65 and z-zz>=2.5 and radial_gain<dx*.55):
@@ -2799,6 +5475,8 @@ class Live:
                         raise
                     if level_target is None:
                         level_target=(nx,zz)
+                    elif radial_gain<.65 and not level_takeup and o['open_clearance_mm']>=1.65 and abs(o['lateral_mm'])<=1.85:
+                        level_takeup=True
                     self.emit('warehouse_level_reach_remeasure',pose=actual,radial_mm=round(xx,2),
                               hold_height_mm=round(level_target[1],2),
                               remaining_depth_mm=round(level_target[0]-xx,2))
@@ -2814,44 +5492,71 @@ class Live:
         else:
             raise Stop('JAW_3D_LIMIT','정해진 보정 횟수 내에 두 옆면 중앙을 맞추지 못했습니다.')
 
-        squeeze=int(plan.get('center_probe_goal',460 if adaptive else 452))
+        adjusted=None if elbow_probe or relative_rechecked else offset_and_recheck(open_sample)
+        if adjusted is not None:
+            a,open_sample=adjusted
+            open_pose=self.guard(force=True)
+            probe_ref=remember_open_tips(a,open_sample,open_sample['jaw_tick'])
+        squeeze=planned_probe
         if not 445<=squeeze<=(461 if adaptive else 454):
             raise Stop('JAW_3D_PROBE','확인된 집게 검사 폭이 아닙니다.')
+        near_trim_allowed=(near and adaptive and use_floor and allow_reachable_grip and
+                           not plan.get('far') and self.held is None)
+        # Only the final measured contact trim extends inward. The cube
+        # selection and the initial approach keep their original limits.
+        trim_radial=(NEAR_PROBE_TRIM_MIN_RADIAL_MM,radial[1]) if near_trim_allowed else radial
         try:
             previous_error=None
             checked_open=None
+            near_trim_reprobe=False
             repeat_probe=bool(adaptive and use_floor and self.held is None)
             for attempt in range(3 if use_floor and adaptive else 2):
                 if attempt and open_sample is not None:
-                    _,a,open_sample=checked_open or self.stable(inspect,(1.45,1.45),timeout=3.)
+                    _,a,open_sample=checked_open or self.stable(inspect,(1.45,1.45),timeout=3.,required_frames=jaw_frames)
                     checked_open=None
                     open_pose=self.q()
-                    gref=jaw_tip_reference(a,open_sample['tip_px'],open_sample['jaw_tick'])
+                    probe_ref=remember_open_tips(a,open_sample,open_sample['jaw_tick'])
+                contact_from_open=False
                 while True:
                     q0=self.guard(force=True)
+                    opened=open_sample['jaw_tick'] if open_sample is not None else None
                     def probe_width(tick,load):
-                        return (squeeze-6<=tick<=squeeze+6 and load<=95 and
-                                (open_sample is None or 8<=open_sample['jaw_tick']-tick<=29))
-                    actual_probe=self.jaw(squeeze,probe_width)
+                        if elbow_probe:
+                            return 458<=tick<=464 and load<85
+                        return warehouse_probe_width_accepted(squeeze,tick,load,opened=opened,near_min=near_probe_min)
+                    probe_options=dict(step_limit=5,load_limit=95) if near_probe_min is not None else {}
+                    if elbow_probe:
+                        probe_options=dict(load_limit=95)
+                    actual_probe=self.jaw(squeeze,probe_width,**probe_options)
+                    if elbow_probe and actual_probe is not None:
+                        self.cancel.wait(.45)
+                        self.guard(force=True)
                     if actual_probe is None:
                         actual=self.guard(force=True)
-                        self.emit('warehouse_probe_width_missed',goal=squeeze,actual_tick=actual[3],
-                                  jaw_load=self.bus.read2(4,60)&1023,
-                                  open_tick=open_sample['jaw_tick'] if open_sample else None)
-                        if repeat_probe and open_sample is not None:
-                            opened=open_sample['jaw_tick']
+                        limits=vis.WAREHOUSE_PROBE_NARROWING_TICKS
+                        delta=opened-actual[3] if opened is not None else None
+                        detail=dict(goal=squeeze,actual_tick=actual[3],jaw_load=self.bus.read2(4,60)&1023,
+                                    open_tick=opened,closing_delta_ticks=delta,closing_delta_limits=limits,
+                                    probe_goal_tolerance_ticks=6,load_limit=95,near_min_tick=near_probe_min)
+                        if elbow_probe:
+                            detail.update(probe_tick_limits=[458,464],load_exclusive_limit=85)
+                            detail.pop('probe_goal_tolerance_ticks')
+                        self.emit('warehouse_probe_width_missed',**detail)
+                        if not elbow_probe and near_probe_min is None and repeat_probe and delta is not None:
                             narrower=max(449,squeeze-5)
                             remaining=open_sample['open_clearance_mm']-(opened-narrower)*vis.WAREHOUSE_JAW_MM_PER_TICK/2
-                            if (0<=opened-actual[3]<8 and remaining>=.85 and
+                            if (0<=delta<limits[0] and remaining>=.85 and
                                     (self.bus.read2(4,60)&1023)<=85 and
                                     max(abs(actual[j]-q0[j]) for j in (0,1,2,4))<=1):
                                 repeat_probe=False
                                 squeeze=narrower
                                 self.emit('warehouse_probe_undertravel_retry',goal=squeeze,clearance_mm=round(remaining,2))
                                 continue
-                        raise Stop('JAW_3D_PROBE','큐브에 힘을 주지 않는 범위에서 집게 폭을 확인하지 못했습니다.')
+                        raise Stop('JAW_3D_PROBE','큐브에 힘을 주지 않는 범위에서 집게 폭을 확인하지 못했습니다.',details=detail)
                     drifted=0
                     previous_visibility=visibility.copy()
+                    per_check.clear()
+                    stats={}
                     def paired_probe(a):
                         nonlocal drifted
                         q=self.q()
@@ -2860,56 +5565,201 @@ class Live:
                                 np.linalg.norm(np.asarray(tip(self.model,q[1:3]))-
                                                tip(self.model,open_pose[1:3]))>1.):
                             drifted+=1
+                            reject_view('arm_or_camera_drift_during_probe',q,open_pose=open_pose,
+                                        pan_tilt_limit_ticks=1,tip_drift_limit_mm=1.)
                             return None
-                        return inspect(a,True,open_sample)
+                        measured=inspect(a,True,open_sample)
+                        if probe_pose is not None and measured is not None and not offset_probe_ready(measured,open_sample):
+                            reject_view('offset_paired_faces_disagree',q,depth_mm=measured['depth_mm'],
+                                        height_mm=measured['height_mm'],agreement_mm=2.5,side_limit_mm=7.)
+                            return None
+                        return measured
                     try:
-                        f,_,o=self.stable(paired_probe,(1.65,1.65),timeout=3.5 if repeat_probe else 5.)
+                        f,probe_frame,o=self.stable(paired_probe,(1.65,1.65),timeout=3.5 if repeat_probe else 5.,diagnostics=stats,
+                                          required_frames=2 if probe_pose is not None else jaw_frames)
                         break
                     except Stop as e:
                         if e.code!='VISION_UNSTABLE':raise
                         q=self.guard(force=True)
+                        detail=report_window('probe',attempt+1,stats,['mean_depth_mm','mean_height_mm'])
                         self.emit('warehouse_paired_probe_unstable',attempt=attempt+1,pose=q,
                                   open_pose=open_pose if open_sample is not None else None,
                                   pose_rejections=drifted,probe_tick=actual_probe,
                                   vision_rejections={k:v-previous_visibility[k] for k,v in visibility.items()})
-                        if (not repeat_probe or open_sample is None or not 449<=q[3]<=466 or
+                        if probe_pose is not None:
+                            raise Stop('JAW_3D_PROBE','추가 보정 후 같은 큐브의 양쪽 접촉점을 두 폭에서 확인하지 못했습니다.',
+                                       details=detail) from e
+                        if (near_probe_min is None and adaptive and use_floor and open_sample is not None and drifted==0
+                                and not open_sample.get('ruler_height_control')
+                                and visibility['jaw_unknown']-previous_visibility['jaw_unknown']>=3
+                                and visibility['cube_changed']==previous_visibility['cube_changed']
+                                and visibility['camera_changed']==previous_visibility['camera_changed']):
+                            checked=self.verify_open_faces_when_probe_occluded(
+                                reference,open_sample,open_pose,actual_probe)
+                            if checked is not None:
+                                # Do not call this a verified grip. The normal
+                                # width/load check and visual proof lift still
+                                # have to succeed before transporting the cube.
+                                self.emit('warehouse_occluded_probe_contact_attempt',
+                                          open_depth_mm=open_sample['depth_mm'],
+                                          open_height_mm=open_sample['height_mm'],
+                                          probe_tick=actual_probe,image=self.capture('occluded-probe-floor',checked))
+                                contact_from_open=True
+                                break
+                        if (near_probe_min is not None or not repeat_probe or open_sample is None or not 449<=q[3]<=466 or
                                 (self.bus.read2(4,60)&1023)>95 or
                                 max(abs(q[k]-q0[k]) for k in (0,4))>2 or
                                 np.linalg.norm(np.asarray(tip(self.model,q[1:3]))-
                                                tip(self.model,q0[1:3]))>1.5):
-                            raise Stop('JAW_3D_PROBE','집게 폭을 바꾸기 전후 영상에서 같은 접촉 위치를 확인하지 못했습니다.') from e
+                            raise Stop('JAW_3D_PROBE','집게 폭을 바꾸기 전후 영상에서 같은 접촉 위치를 확인하지 못했습니다.',
+                                       details=detail) from e
                         repeat_probe=False
                         # Reopen at the same stationary arm pose and require a
                         # fresh pair, rather than reusing a marginal frame.
                         open_pose=self.settle_open_probe(q)
-                        _,a,open_sample=self.stable(inspect,(1.45,1.45),timeout=2.8)
+                        _,a,open_sample=self.stable(inspect,(1.45,1.45),timeout=2.8,required_frames=jaw_frames)
                         if (open_sample['open_clearance_mm']<1.2 or
                                 max(map(abs,open_sample['depth_mm']+open_sample['height_mm']))>7.):
                             raise Stop('JAW_3D_PROBE','새 영상에서 양쪽 집게의 재확인 여유가 부족합니다.') from e
                         open_pose=self.q()
-                        gref=jaw_tip_reference(a,open_sample['tip_px'],open_sample['jaw_tick'])
+                        probe_ref=remember_open_tips(a,open_sample,open_sample['jaw_tick'])
                         # With both ends identified again, use a second calibrated
                         # aperture if the measured clearance permits the extra travel.
                         narrower=max(449,squeeze-5)
                         if open_sample['open_clearance_mm']-(open_pose[3]-narrower)*vis.WAREHOUSE_JAW_MM_PER_TICK/2>=1.2:
                             squeeze=narrower
                         self.emit('warehouse_paired_probe_retry',attempt=attempt+1,open_pose=open_pose,goal=squeeze)
+                if contact_from_open:
+                    break
                 self.emit('warehouse_metric_midface_probe',attempt=attempt+1,observation=o,
                           image=self.capture('warehouse-midface-probe{}'.format('-retry' if attempt else ''),f))
                 q=self.guard(force=True)
+                linkage=o.get('jaw_linkage',{})
+                if linkage.get('predicted_sides'):
+                    self.emit('warehouse_linkage_probe_estimated',pose=q,attempt=attempt+1,**linkage)
                 if max(abs(q[k]-q0[k]) for k in (0,1,2,4))>3:
                     raise Stop('JAW_3D_PROBE','집게 폭을 확인하는 중 팔이나 카메라 위치가 바뀌었습니다.')
-                if (centered_for_lift(o) or central_in_both_views(open_sample,o) or
+                near_paired=(near_pair_allowed and self.held is None and
+                             confirmed_near_side_probe(open_sample,o,lateral_mm=NEAR_PAIRED_LATERAL_MM))
+                probe_lateral_limit=(NEAR_PAIRED_LATERAL_MM if near_pair_allowed and
+                                     (near_probe_min is not None or near_paired) else grip_lateral_limit)
+                if abs(o['lateral_mm'])>probe_lateral_limit:
+                    details=dict(pose=q,lateral_mm=o['lateral_mm'],limit_mm=probe_lateral_limit,
+                                 clearance_mm=o['open_clearance_mm'])
+                    self.emit('warehouse_grip_lateral_over_limit',**details)
+                    lateral=floor_lateral_trim_for_lift(o,open_sample) if use_floor and self.held is None else None
+                    if lateral is not None:
+                        raise JawLateralTrim(lateral)
+                    raise Stop('JAW_CENTER_NOT_VERIFIED','좌우 오차가 허용 범위를 넘어 집게를 닫지 않았습니다.',details=details)
+                if probe_pose is not None:
+                    if elbow_probe:
+                        self.confirm_elbow_probe(reference,probe_frame,q)
+                        plan['warehouse_elbow_probe']=True
+                        plan['warehouse_balance_proof']=True
+                    self.emit('warehouse_offset_paired_contact',pose=q,depth_mm=o['depth_mm'],
+                              height_mm=o['height_mm'],lateral_mm=o['lateral_mm'],clearance_mm=o['open_clearance_mm'])
+                    break
+                if open_sample is not None and open_sample.get('ruler_height_control'):
+                    if not o.get('ruler_height_control'):
+                        raise Stop('JAW_3D_PROBE','보정 높이에서 집게 폭을 바꾸기 전후의 같은 접촉점을 확인하지 못했습니다.',
+                                   details=dict(open_pose=open_pose,pose=q,paired_aperture=o.get('paired_aperture',False)))
+                    if ruler_grip_probe_ready(open_sample) and confirmed_center_band(open_sample,o):
+                        plan['warehouse_balance_proof']=True
+                        self.emit('warehouse_ruler_height_contact_attempt',pose=q,depth_mm=o['depth_mm'],
+                                  height=o['ruler_height_control'],clearance_mm=round(o['open_clearance_mm'],2))
+                        break
+                if near_probe_min is not None or near_paired and abs(o['lateral_mm'])>1.9:
+                    if not (near_paired or confirmed_near_side_probe(open_sample,o,lateral_mm=probe_lateral_limit)):
+                        self.emit('warehouse_near_center_probe_disagreed',pose=q,
+                                  lateral_delta_mm=round(abs(o['lateral_mm']-open_sample['lateral_mm']),3),
+                                  depth_delta_mm=np.abs(np.subtract(o['depth_mm'],open_sample['depth_mm'])).tolist(),
+                                  height_delta_mm=np.abs(np.subtract(o['height_mm'],open_sample['height_mm'])).tolist())
+                        raise Stop('JAW_CENTER_NOT_VERIFIED','두 집게 폭의 영상에서 양쪽 접촉 위치가 일치하지 않았습니다.')
+                    plan['warehouse_balance_proof']=True
+                    self.emit('warehouse_near_center_contact_attempt',pose=q,depth_mm=o['depth_mm'],
+                              height_mm=o['height_mm'],lateral_mm=round(o['lateral_mm'],2),
+                              clearance_mm=round(o['open_clearance_mm'],2))
+                    break
+                trimmed_center=(adaptive and attempt>0 and previous_error is not None and
+                                confirmed_middle_after_trim(open_sample,o))
+                if (centered_for_lift(o) or central_in_both_views(open_sample,o) or trimmed_center or
                         plan.get('far') and far_midface_contact(open_sample,o) or
                         retreat_attempted and confirmed_after_retreat(open_sample,o)):
+                    if best_effort:
+                        plan['warehouse_reach_limited_grip']=True
                     self.emit('warehouse_center_grip_verified',depth_mm=o['depth_mm'],
+                              height_mm=o['height_mm'],lateral_mm=round(o['lateral_mm'],2),
+                              verified_after_trim=trimmed_center)
+                    break
+                if (in_place_midface_probe and attempt==0 and self.held is None
+                        and confirmed_center_band(open_sample,o)):
+                    # Both apertures put both tips close enough to the face
+                    # centers. Require a balanced proof lift rather than an
+                    # optional arm correction to an ideal pose.
+                    plan['warehouse_balance_proof']=True
+                    self.emit('warehouse_in_place_midface_contact_verified',pose=q,depth_mm=o['depth_mm'],
+                              height_mm=o['height_mm'],clearance_mm=round(o['open_clearance_mm'],2))
+                    break
+                if (allow_reachable_grip and attempt>0 and previous_error is not None and self.held is None
+                        and confirmed_center_band(open_sample,o)):
+                    plan['warehouse_balance_proof']=True
+                    self.emit('warehouse_center_band_contact_attempt',pose=q,depth_mm=o['depth_mm'],
+                              height_mm=o['height_mm'],face_error_mm=np.hypot(o['depth_mm'],o['height_mm']).tolist(),
+                              clearance_mm=round(o['open_clearance_mm'],2))
+                    break
+                if (near_trim_reprobe and (self.bus.read2(4,60)&1023)<=95 and abs(q[3]-actual_probe)<=3
+                        and confirmed_near_trim_contact(open_sample,o,lateral_mm=grip_lateral_limit)):
+                    px,pz=tip(self.model,q[1:3])
+                    if trim_radial[0]<=px<=trim_radial[1] and low+.6<=pz<=high:
+                        plan['warehouse_balance_proof']=True
+                        self.emit('warehouse_near_trim_rechecked_contact_attempt',pose=q,
+                                  depth_mm=o['depth_mm'],height_mm=o['height_mm'],
+                                  lateral_mm=o['lateral_mm'],clearance_mm=o['open_clearance_mm'])
+                        break
+                near_trim_reprobe=False
+                contact_possible=allow_reachable_grip and reachable_side_grip(open_sample,o)
+                # When both open tips are similarly high but still on the
+                # side faces, do not make a far grip depend on a small coupled
+                # descent. Keep asymmetric or lateral corrections in use.
+                common_high=contact_possible and max(open_sample['height_mm'])<=-2.5
+                if contact_possible and (best_effort or plan.get('far') and common_high):
+                    plan['warehouse_reach_limited_grip']=True
+                    plan['warehouse_balance_proof']=True
+                    self.emit('warehouse_reach_limited_grip_verified',pose=q,
+                              reason=limited_approach.code if limited_approach is not None else 'PAIRED_FACES_REACHABLE',
+                              depth_mm=o['depth_mm'],height_mm=o['height_mm'],
+                              lateral_mm=round(o['lateral_mm'],2),clearance_mm=round(o['open_clearance_mm'],2))
+                    break
+                if (allow_reachable_grip and best_effort and self.held is None
+                        and confirmed_extended_grip_attempt(open_sample,o)):
+                    plan['warehouse_reach_limited_grip']=True
+                    plan['warehouse_balance_proof']=True
+                    self.emit('warehouse_extended_grip_attempt',pose=q,depth_mm=o['depth_mm'],
+                              height_mm=o['height_mm'],face_error_mm=np.hypot(o['depth_mm'],o['height_mm']).tolist(),
+                              clearance_mm=round(o['open_clearance_mm'],2))
+                    break
+                marginal=(o['open_clearance_mm']<1.05 or abs(o['lateral_mm'])>1.5)
+                if (adaptive and use_floor and marginal and side_limits and self.held is None and
+                        confirmed_side_grip_attempt(open_sample,o,**side_limits)):
+                    # This admits a guarded close, not a successful pickup.
+                    # finish_pick still has to measure jaw contact and lift.
+                    if best_effort:
+                        plan['warehouse_reach_limited_grip']=True
+                    plan['warehouse_balance_proof']=True
+                    self.emit('warehouse_side_grip_attempt_allowed',pose=q,depth_mm=o['depth_mm'],
+                              height_mm=o['height_mm'],lateral_mm=round(o['lateral_mm'],2),
+                              clearance_mm=round(o['open_clearance_mm'],2))
+                    break
+                if adaptive and use_floor and self.held is None and confirmed_paired_probe_close(open_sample,o):
+                    plan['warehouse_balance_proof']=True
+                    self.emit('warehouse_paired_probe_close_allowed',pose=q,depth_mm=o['depth_mm'],
                               height_mm=o['height_mm'],lateral_mm=round(o['lateral_mm'],2))
                     break
+                if best_effort:
+                    raise Stop('JAW_REACH_LIMITED','현재 자세에서 집게가 큐브 양쪽 면에 닿을 위치인지 확인하지 못했습니다.')
                 # Correct only a visible, improving miss. A second trim is
                 # allowed for servo under-travel, never on unchanged feedback.
-                error=max(max(map(abs,o['depth_mm']))/3.15,abs(np.mean(o['depth_mm']))/1.2,
-                          max(map(abs,o['height_mm']))/2.1,abs(np.mean(o['height_mm']))/1.25,
-                          abs(o['lateral_mm'])/1.5)
+                error=max(probe_position_error_ratio(o),abs(o['lateral_mm'])/1.5)
                 can_trim=(use_floor and self.held is None and
                           (attempt==0 or adaptive and attempt==1 and error<=previous_error-.15))
                 if (plan.get('far') and adaptive and use_floor and self.held is None and attempt==1
@@ -2928,6 +5778,34 @@ class Live:
                     raise Stop('JAW_3D_PROBE','좁힌 뒤 한쪽이라도 옆면 중앙에서 벗어나 집게를 닫지 않았습니다.')
                 dx,dz=trim
                 probe_x,probe_z=tip(self.model,q[1:3])
+                tx,tz=probe_x+dx,probe_z+dz
+                outside=not (trim_radial[0]<=tx<=trim_radial[1] and low+.6<=tz<=high)
+                if (outside and near_trim_allowed and trim_radial[0]<=probe_x<=trim_radial[1]
+                        and low+.6<=probe_z<=high and (self.bus.read2(4,60)&1023)<=95
+                        and abs(q[3]-actual_probe)<=3
+                        and confirmed_near_trim_contact(open_sample,o,lateral_mm=grip_lateral_limit)):
+                    # The optional correction would leave the checked arm
+                    # corridor. Keep the measured probe pose and require
+                    # the normal contact checks and a balanced visual lift.
+                    plan['warehouse_balance_proof']=True
+                    self.emit('warehouse_near_trim_boundary_contact_attempt',pose=q,
+                              requested_mm=[tx,tz],actual_mm=[probe_x,probe_z],
+                              radial=trim_radial,vertical=(low+.6,high),depth_mm=o['depth_mm'],
+                              height_mm=o['height_mm'],lateral_mm=o['lateral_mm'],
+                              clearance_mm=o['open_clearance_mm'])
+                    break
+                if outside:
+                    requested=(tx,tz)
+                    bounded=(float(np.clip(tx,*trim_radial)),float(np.clip(tz,low+.6,high)))
+                    if (not near_trim_allowed or not all(map(math.isfinite,requested))
+                            or math.hypot(tx-bounded[0],tz-bounded[1])>1.25
+                            or math.hypot(probe_x-bounded[0],probe_z-bounded[1])<.65):
+                        raise Stop('JAW_3D_PROBE','중앙을 다시 맞출 목표가 확인된 팔 범위를 벗어났습니다.',
+                                   details=dict(pose=q,requested_mm=requested,actual_mm=(probe_x,probe_z),
+                                                radial=trim_radial,vertical=(low+.6,high)))
+                    tx,tz=bounded
+                    self.emit('warehouse_near_trim_target_bounded',pose=q,requested_mm=requested,
+                              bounded_mm=bounded,radial=trim_radial,vertical=(low+.6,high))
                 still=self.settle_open_probe(q)
                 def opened_probe(a):
                     q=self.q()
@@ -2939,7 +5817,6 @@ class Live:
                 _,_,opened=self.stable(opened_probe,(1.85,1.85),timeout=2.8)
                 q=self.guard(force=True)
                 x,z=tip(self.model,q[1:3])
-                tx,tz=probe_x+dx,probe_z+dz
                 sweep=abs((tx-x)*np.sin(np.deg2rad(opened['yaw_deg'])))
                 if (opened['open_clearance_mm']-sweep<1.2 or not opened.get('floor_relative') or
                         not 465<=q[3]<=481 or (self.bus.read2(4,60)&1023)>85 or
@@ -2947,35 +5824,60 @@ class Live:
                         np.linalg.norm(np.asarray((x,z))-tip(self.model,still[1:3]))>.9 or
                         max(map(abs,opened['depth_mm']+opened['height_mm']))>7.):
                     raise Stop('JAW_3D_PROBE','집게를 다시 연 뒤 작은 보정에 필요한 여유를 확인하지 못했습니다.')
-                if not (radial[0]<=tx<=radial[1] and low+.6<=tz<=high):
-                    raise Stop('JAW_3D_PROBE','중앙을 다시 맞출 위치가 확인된 팔 범위를 벗어났습니다.')
                 self.emit('warehouse_probe_trim',attempt=attempt+1,offset_mm=round(tx-x,2),height_mm=round(tz-z,2),
                           target_radial_mm=round(tx,2))
+                goal=solve(self.model,tx,tz,q[1:3])
+                if near_trim_allowed:
+                    goal=closest_open_arm_goal(self.model,q[1:3],goal,(tx,tz),trim_radial,(low+.6,high),
+                                               getattr(self,'bounds',{}))
+                    if goal is None:
+                        raise Stop('ARM_PATH','집게를 다시 맞출 때 팔 범위에 들어오는 관절 목표를 찾지 못했습니다.',
+                                   details=dict(pose=q,requested_mm=(tx,tz),radial=trim_radial,vertical=(low+.6,high)))
                 try:
-                    self.arm(solve(self.model,tx,tz,q[1:3]),radial,(low,high+5.),
-                             seat_precision=True,contact_precision=True)
+                    self.arm(goal,trim_radial,(low,high+5.),
+                             seat_precision=True,contact_precision=True,warehouse_midface_trim=adaptive and use_floor)
                 except Stop as e:
                     if e.code!='ARM_STALLED':
                         raise
-                    nx,nz=tip(self.model,self.guard(force=True)[1:3])
+                    actual=self.guard(force=True)
+                    nx,nz=tip(self.model,actual[1:3])
+                    if (near_trim_allowed and attempt<2 and trim_radial[0]<=nx<=trim_radial[1] and low+.6<=nz<=high
+                            and abs(nx-tx)<=3. and abs(nz-tz)<=3.
+                            and max(abs(actual[j]-q[j]) for j in (0,3,4))<=2
+                            and 465<=actual[3]<=481 and (self.bus.read2(4,60)&1023)<=85
+                            and confirmed_near_trim_contact(open_sample,o,lateral_mm=grip_lateral_limit)):
+                        self.emit('warehouse_near_trim_stationary_reprobe',pose=actual,
+                                  target_mm=[tx,tz],actual_mm=[nx,nz])
+                        gref=None
+                        previous_error=error
+                        near_trim_reprobe=True
+                        continue
                     check_center=(adaptive and attempt<2 and dx>=-.6 and
                                   open_sample is not None and o.get('paired_aperture'))
                     if check_center or abs(nx-tx)>.65 or abs(nz-tz)>1.:
                         if not (adaptive and attempt<2 and opened['open_clearance_mm']>=1.35
                                 and abs(nx-tx)<=3. and abs(nz-tz)<=2.5 and
-                                radial[0]<=nx<=radial[1] and low+.6<=nz<=high
+                                trim_radial[0]<=nx<=trim_radial[1] and low+.6<=nz<=high
                                 and (dx<-.6 or check_center)):
                             raise
                         self.emit('warehouse_probe_trim_remeasure',target_mm=[tx,tz],actual_mm=[nx,nz])
                         if check_center:
                             gref=None
-                            checked_open=self.recheck_trim_center(inspect,(tx,tz),radial,(low+.6,high),q)
+                            checked_open=self.recheck_trim_center(inspect,(tx,tz),trim_radial,(low+.6,high),q)
                 retreat_attempted=retreat_attempted or dx<-.6
                 gref=None
                 previous_error=error
         except Stop:
             self.open_jaw()
             raise
+        if o.get('ruler_height_control'):
+            # The calibrated geometry authorizes a close, not a successful
+            # pickup. Keep the short, balanced proof before transport.
+            plan['warehouse_ruler_height_used']=True
+            plan['warehouse_balance_proof']=True
+        if o.get('jaw_linkage',{}).get('predicted_sides'):
+            plan['warehouse_jaw_linkage_used']=True
+            plan['warehouse_balance_proof']=True
         return tip(self.model,self.q()[1:3])
 
     def warehouse_pick_hover(self,pre,down,radial,vertical,down_radial,reference):
@@ -2994,16 +5896,23 @@ class Live:
         x,z=tip(self.model,q[1:3])
         px,pz=tip(self.model,pre)
         _,dz=tip(self.model,down)
+        joint_error=max(abs(q[j]-pre[j-1]) for j in (1,2))
+        height_difference=z-pz
+        ordinary=(joint_error<=(10 if 174.<=px<=197. else 8) and abs(x-px)<=4.2
+                  and -3.5<=height_difference<=2.2)
+        # This is a stop above the cube with an empty gripper, not a grip
+        # endpoint. If depth is already aligned, recheck the next descent
+        # from that higher measured pose instead of insisting on both ticks.
+        high_near_hover=(px<174. and joint_error<=12 and abs(x-px)<=2.5
+                         and 0.<=height_difference<=4.)
         if not (self.region=='warehouse' and self.held is None and
                 925<=q[0]<=984 and 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK and 611<=q[4]<=646 and
                 abs(q[4]-reference.tilt)<=2 and max(abs(q[j]-start[j]) for j in (0,3,4))<=3 and
-                max(abs(q[j]-pre[j-1]) for j in (1,2))<=(10 if 174.<=px<=197. else 8) and
-                down_radial[0]<=x<=down_radial[1] and abs(x-px)<=4.2 and
-                51.<=z<=65. and -3.5<=z-pz<=2.2 and z-dz>=12. and
+                (ordinary or high_near_hover) and down_radial[0]<=x<=down_radial[1] and
+                51.<=z<=65. and z-dz>=12. and
                 (self.bus.read2(4,60)&1023)<=85):
             raise error
-        for fraction in np.linspace(0.,1.,19):
-            axes=tuple(int(round(v+(g-v)*fraction)) for v,g in zip(q[1:3],down))
+        for axes in arm_tick_path(q[1:3],down):
             try:
                 rx,rz=tip(self.model,axes)
             except ValueError:
@@ -3027,25 +5936,221 @@ class Live:
         # The next descent still starts from live encoders and checks its path.
         self.stable(same_cube,(.9,.9,1.6),timeout=2.8)
         self.emit('warehouse_hover_reverified',pose=q,goal=pre,
-                  remaining_radial_mm=round(px-x,2),height_difference_mm=round(z-pz,2))
+                  remaining_radial_mm=round(px-x,2),height_difference_mm=round(height_difference,2),
+                  remaining_ticks=[g-v for v,g in zip(q[1:3],pre)],reason=error.code,
+                  handoff='nominal' if ordinary else 'high_near_hover')
+
+    def _centered_near_measure(self,radial,before,after,*,measured_lateral=None):
+        from warehouse_midface import NEAR_PAIRED_LATERAL_MM, WAREHOUSE_PROBE_CENTER_X_MM, pick_reference_measurement
+        old,old_yaw=before
+        new,new_yaw=after
+        yaw=float(np.degrees(new_yaw))
+        shift=float(new[1]-old[1])
+        axis=(self.warehouse_pick_axis(self.q()) if getattr(self,'use_warehouse_pick_pan',False)
+              else WAREHOUSE_PROBE_CENTER_X_MM)
+        lateral=float(new[0]+15.*np.sin(new_yaw)-axis)
+        lateral_limit=self.p.get('warehouse_side_grip_attempt',{}).get('lateral_mm',NEAR_PAIRED_LATERAL_MM)
+        measures=dict(lateral_mm=pick_reference_measurement(lateral if measured_lateral is None else measured_lateral,0.,lateral_limit),
+                      yaw_deg=pick_reference_measurement(yaw,0.,9.),depth_mm=pick_reference_measurement(shift,0.,4.5),
+                      yaw_change_deg=pick_reference_measurement(yaw,np.degrees(old_yaw),4.))
+        exceeded={axis:measure for axis,measure in measures.items() if measure['excess']>0.}
+        if exceeded:
+            raise Stop('NEAR_GEOMETRY','차체를 맞춘 뒤 같은 큐브의 밑변과 양쪽 면 위치를 확인하지 못했습니다.',
+                       details=dict(stop_condition='near_cube_geometry_outside_limit',exceeded=exceeded))
+        (y0,x0),(y1,x1)=self.p['pickup_bands'][-2:]
+        camera=self.cfg['camera']
+        d0=vis.warehouse_point((331.,y0),camera)[1]
+        d1=vis.warehouse_point((331.,y1),camera)[1]
+        updated=float(radial-(x0-x1)*shift/(d1-d0))
+        lo,hi=self.p['warehouse_near_min_radial_mm'],self.p['pick_radial_range_mm'][1]
+        if not lo<=updated<=hi:
+            raise Stop('OUT_OF_REACH_NEAR','차체 정렬 뒤 다시 잰 큐브 위치가 근거리 집기 범위를 벗어났습니다.',
+                       details=dict(actual_radial_mm=updated,limit_radial_mm=[lo,hi],excess_mm=max(lo-updated,updated-hi)))
+        return updated,yaw,abs(shift)
+
+    def _warehouse_grip_plan_from_floor_match(self,plan,ref,f,frame,match,tilt,*,before=None):
+        target=plan['target']
+        old,old_edge=(ref.box,ref.floor_edge) if before is None else before
+        box,edge=match
+        box=dict(box)
+        if 'near_tilt' in target['box']:
+            box['near_tilt']=tilt
+        renewed=ref.with_floor_match(box,edge)
+        updated=dict(target,box=box,frame=f,pic=frame,metric_view_reference=renewed)
+        if 'metric_range_box' in target:
+            # Translate the range measurement in its calibrated camera view.
+            base=target['metric_range_box']
+            previous_tilt=target.get('metric_range_tilt',tilt)
+            old_px,new_px=vis.projected_tilt_pixels(np.float64([[old['cx'],old['bottom']],
+                                      [box['cx'],box['bottom']]]),self.cfg['camera'],tilt,previous_tilt)
+            updated['metric_range_box']=dict(base,cx=base['cx']+new_px[0]-old_px[0],
+                                              bottom=base['bottom']+new_px[1]-old_px[1])
+        near_measure=(self._centered_near_measure(plan['x'],old_edge,edge)
+                      if 'near_tilt' in box and not plan.get('angled_grip') else None)
+        # The image was just verified. Recompute the arm path without
+        # running the transfer adapter's camera and chassis search again.
+        options={} if near_measure is None else dict(near_measure=near_measure)
+        revised=Live.plan_pick(self,'warehouse',updated,**options)
+        revised['metric_midface_reference']=renewed
+        if near_measure is not None:
+            self.emit('warehouse_near_axis_reacquired',target_px=[box['cx'],box['bottom']],
+                      radial_mm=round(near_measure[0],2),depth_shift_mm=round(near_measure[2],2))
+        return revised
+
+    def recheck_warehouse_pick_reference(self,plan,reference):
+        from warehouse_midface import pick_reference_measurement
+        rejected=[]
+        pending=None
+        last_frame=None
+        floor=getattr(reference,'floor_edge',None) is not None
+        for attempt in range(1,4):
+            try:
+                f,live=self.fresh()
+            except Stop as error:
+                if error.code!='STALE_CAMERA':
+                    raise
+                rejected.append(dict(attempt=attempt,reason='fresh_frame_unavailable',camera=getattr(error,'details',{})))
+                pending=None
+                continue
+            last_frame=f
+            q=self.q()
+            check=dict(attempt=attempt,frame_id=f.get('frame_id') if f is not None else None,pose=q)
+            tilt=pick_reference_measurement(q[4],reference.tilt,2)
+            if tilt['excess']>0:
+                rejected.append(dict(check,reason='camera_tilt_outside_reference',tilt_ticks=tilt))
+                pending=None
+                continue
+            strict={}
+            if reference.unchanged(live,diagnostics=strict):
+                if rejected:
+                    self.emit('warehouse_pick_reference_rechecked',**check,mode='same_position',prior_failures=rejected)
+                return f,reference
+            check.update(reason=strict.get('reason','same_cube_not_confirmed'),strict=strict)
+            if floor and attempt>1:
+                reread={}
+                match=reference.floor_reacquire(live,diagnostics=reread)
+                if match is None:
+                    pending=None
+                    check['reacquire']=reread
+                else:
+                    edge=match[1]
+                    if pending is not None:
+                        position=float(np.linalg.norm(edge[0]-pending[0]))
+                        yaw=float(np.degrees(edge[1]-pending[1]))
+                        repeat=dict(position_mm=pick_reference_measurement(position,0.,.9),
+                                    yaw_deg=pick_reference_measurement(yaw,0.,1.6))
+                        if all(m['excess']==0 for m in repeat.values()):
+                            revised=self._warehouse_grip_plan_from_floor_match(plan,reference,f,live,match,q[4])
+                            self.emit('warehouse_pick_reference_rechecked',**check,mode='replanned_floor',
+                                      prior_radial_mm=plan['x'],radial_mm=revised['x'],
+                                      measured_xy_mm=edge[0].tolist(),measured_yaw_deg=float(np.degrees(edge[1])),
+                                      prior_failures=rejected)
+                            plan.update(revised)
+                            return f,revised['metric_midface_reference']
+                        check['reacquire']=dict(reason='fresh_cube_positions_disagree',**repeat)
+                    else:
+                        check['reacquire']=dict(reason='awaiting_second_floor_measurement',
+                                                actual_measurements=1,required_measurements=2)
+                    pending=edge
+            rejected.append(check)
+        last=rejected[-1]
+        condition=last.get('reacquire',last)['reason']
+        readings=last.get('reacquire') or last.get('strict') or last.get('tilt_ticks') or last.get('camera') or {}
+        detail=dict(stop_condition=condition,measurements=readings,attempts=len(rejected),reference_box=reference.box,
+                    reference_tilt_tick=reference.tilt,last_failure=last,frame_failures=rejected)
+        if last_frame is not None:
+            detail['evidence_frame_id']=last_frame.get('frame_id')
+            detail['image']=self.capture('warehouse-pick-reference-rejected',last_frame)
+        self.emit('warehouse_pick_reference_unresolved',**detail)
+        raise Stop('JAW_CUBE_MOVED','새 영상에서 같은 큐브의 위치를 다시 확인하지 못했습니다.',details=detail)
+
+    def check_angled_entry(self,reference):
+        from warehouse_midface import angled_jaw_room
+        q=self.guard(force=True)
+        _,frame=self.fresh()
+        diagnostic={}
+        match=reference.floor_match(frame,diagnostics=diagnostic)
+        if (match is None or not self.at_warehouse_pick_pan(q[0]) or abs(q[4]-reference.tilt)>2
+                or self.held is not None or not at_travel_height(*q[1:3])):
+            raise Stop('JAW_CUBE_MOVED','집게를 벌린 뒤 같은 큐브와 집기 자세를 확인하지 못했습니다.',
+                       details=dict(phase='angled_entry',pose=q,vision=diagnostic,
+                                    target_pan=self.p['warehouse_pick_pan'],target_tilt=reference.tilt))
+        box,(front,bearing)=match
+        offset=float(front[0]+15.*math.sin(bearing)-self.warehouse_pick_axis(q))
+        top=vis.warehouse_yaw(frame,box,self.cfg['camera'],q[4])
+        room=None if top is None else angled_jaw_room(top,math.degrees(bearing),q[3],offset,
+                    minimum_mm=self.p['warehouse_side_grip_attempt']['clearance_mm'])
+        detail=dict(pose=q,top_deg=top,floor_deg=math.degrees(bearing),offset_mm=offset,
+                    original_top_deg=reference.fit['yaw_deg'],agreement_limit_deg=4.,room=room)
+        self.emit('warehouse_angled_entry',**detail)
+        if room is None or abs(top-reference.fit['yaw_deg'])>4.:
+            raise Stop('JAW_CUBE_MOVED','집기 직전 윗면과 밑변으로 같은 큐브 방향을 확인하지 못했습니다.',details=detail)
+        if not room['fits']:
+            raise Stop('JAW_APERTURE','현재 집게 폭에서 돌아간 큐브의 한쪽 이상 여유가 부족합니다.',details=detail)
+        return reference.with_floor_match(box,match[1])
+
+    def calibrate_pick_approach(self,plan,reference):
+        """Use the latest floor view after wheel alignment to plan the open approach."""
+        if (not getattr(self,'use_warehouse_pick_pan',False) or self.held is not None
+                or getattr(reference,'floor_edge',None) is None or plan.get('resume_far')):
+            return
+        pose=self.guard(force=True)
+        frame=warehouse_pick_frame(self.p,pose)
+        if (not frame or abs(pose[4]-reference.tilt)>2 or not at_travel_height(*pose[1:3])
+                or not self.p.get('warehouse_use_metric_midface')):
+            return
+        front,yaw=reference.floor_edge
+        half=self.cfg['cube']['edge_mm']/2.
+        point=(front[0]+half*math.sin(yaw),front[1]-half*math.cos(yaw),86.81-half)
+        lateral,radius,height=floor_center_in_arm(frame,point)
+        old_x=plan['x']
+        near='near_tilt' in plan['target']['box']
+        lo=self.p['warehouse_near_min_radial_mm'] if near else 140.
+        hi=199. if plan.get('far') else 176.
+        # Preserve the independently checked hover corridor. A contradictory
+        # floor fix is not authority to extend past its outer edge.
+        if (not np.all(np.isfinite([lateral,radius,height])) or abs(radius-old_x)>8.
+                or abs(lateral)>self.p['warehouse_open_approach_lateral_max_mm']):
+            self.emit('warehouse_pick_frame_disagreement',pose=pose,nominal_mm=old_x,
+                      radius_mm=radius,limit_mm=8.,lateral_mm=lateral)
+            return
+        x=max(lo,min(hi,old_x+float(np.clip(radius-old_x,-3.,3.))))
+        # Stop at observation height first. The pad bias belongs only to
+        # the final two-jaw measurement, once the floor is visible again.
+        z=max(plan['z'],height)
+        try:
+            goals=[solve(self.model,x,h,pose[1:3]) for h in (z+20.,z,z+11.)]
+            for goal in goals:
+                gx,gz=tip(self.model,goal)
+                if (abs(gx-x)>1. or not 31.<=gz<=110. or
+                        any(not self.bounds[j][0]<=v<=self.bounds[j][1] for j,v in zip((2,3),goal))):
+                    raise ValueError('joint or workspace bound')
+        except ValueError:
+            self.emit('warehouse_pick_frame_unreachable',pose=pose,target_mm=[x,z])
+            return
+        self.emit('warehouse_pick_frame_approach',pose=pose,nominal_mm=[old_x,plan['z']],
+                  measured_mm=[lateral,radius,height],approach_mm=[x,z],goals=goals)
+        plan.update(x=x,z=z,poses=goals)
 
     def pick(self,plan):
-        src,tar,x,z=plan['source'],plan['target'],plan['x'],plan['z']
+        src=plan['source']
         if src=='warehouse' and self.p.get('warehouse_use_metric_midface',False):
             reference=plan.get('metric_midface_reference')
             if reference is None:
-                reference=self.metric_grip_reference(tar)
+                reference=self.metric_grip_reference(plan['target'])
             else:
-                f, live=self.fresh()
-                if abs(self.q()[4]-reference.tilt)>2 or not reference.unchanged(live):
-                    raise Stop('JAW_CUBE_MOVED','카메라를 다시 맞춘 뒤 같은 큐브가 그대로 있는지 확인하지 못했습니다.')
+                f,reference=self.recheck_warehouse_pick_reference(plan,reference)
                 edge=getattr(reference,'floor_edge',None)
                 self.emit('warehouse_pick_anchor',box=reference.box,pose=self.q(),
                           floor_yaw_deg=None if edge is None else round(math.degrees(edge[1]),2),
                           image=self.capture('warehouse-pick-anchor',f))
             plan['metric_midface_reference']=reference
+            self.calibrate_pick_approach(plan,reference)
+        tar,x,z=plan['target'],plan['x'],plan['z']
         if src=='warehouse' and plan.get('warehouse_wide_approach'):
             plan['warehouse_measured_open_tick']=self.open_warehouse_pick_wide()
+            if plan.get('angled_grip'):
+                plan['metric_midface_reference']=self.check_angled_entry(plan['metric_midface_reference'])
         else:
             self.open_jaw()
         box=tar['box']
@@ -3068,10 +6173,11 @@ class Live:
                 self.emit('far_open_pose_within_mm',radial_mm=ax,height_mm=az)
         else:
             if tip(self.model,self.q()[1:3])[1]>90.:
-                self.arm_at(min(x,150.),84.,radial,vertical)
+                self.arm_at(min(x,150.),84.,radial,vertical,warehouse_approach_waypoint=src=='warehouse')
             if far:
                 hover=solve(self.model,min(x,189.),72.,self.q()[1:3])
-                self.arm(hover,(128.,max(198.,x+5.)),(57.,93.),empty_recovery=True)
+                self.arm(hover,(128.,max(198.,x+5.)),(57.,93.),empty_recovery=True,
+                         warehouse_approach_waypoint=src=='warehouse')
             down_radial=(max(near_floor,x-12. if far else x-8.),x+6.)
             ref=plan.get('metric_midface_reference')
             floor_entry=(src=='warehouse' and not far and getattr(ref,'floor_edge',None) is not None)
@@ -3080,8 +6186,14 @@ class Live:
             else:
                 self.arm(pre,radial,vertical,seat_precision=far)
             self.stable(lambda a:self.same_floor(a,tar))
-            self.arm(down,down_radial,vertical,
-                     seat_precision=far,floor_pick_entry=(floor_entry or far and getattr(ref,'floor_edge',None) is not None))
+            # The far metric route can rebuild the floor/jaw observation from
+            # the final view even when the raised view had no visible edge.
+            # A bounded open-jaw handoff never bypasses the following vision checks.
+            far_visual_entry=(far and src=='warehouse' and ref is not None and
+                              getattr(self,'adaptive_warehouse_jaws',False) and
+                              self.p.get('warehouse_use_metric_midface',False))
+            self.arm(down,down_radial,vertical,seat_precision=far,warehouse_pick_descent=src=='warehouse' and not far,
+                     floor_pick_entry=(floor_entry or far and getattr(ref,'floor_edge',None) is not None or far_visual_entry))
         f,ground_frame,before=self.stable(lambda a:self.same_floor(a,tar))
         if (src=='warehouse' and tilt is None and getattr(self,'adaptive_warehouse_jaws',False)):
             pose=self.q()
@@ -3123,10 +6235,48 @@ class Live:
                 raise Stop('OUT_OF_REACH','보정한 위치에서 확인 상승 자세를 계산하지 못했습니다.') from e
             if plan.get('centered_grip'):
                 self.probe_warehouse_center(plan,before)
-        tick=self.jaw(392,lambda t,l:396<=t<=409 and 108<=l<=196,closing=True)
+        low_load=getattr(self,'warehouse_contact_load_min',108) if src=='warehouse' else 108
+        if src=='warehouse' and plan.get('warehouse_elbow_probe'):
+            low_load=85
+        recent=deque(maxlen=6)
+        counts=dict(width_below=0,width_above=0,load_below=0,load_above=0,valid=0)
+        streak=0
+        best_streak=0
+        total=0
+        def contact(t,load):
+            nonlocal streak,best_streak,total
+            failures=[]
+            for failed,key in ((t<396,'width_below'),(t>409,'width_above'),
+                               (load<low_load,'load_below'),(load>196,'load_above')):
+                if failed:
+                    failures.append(key)
+                    counts[key]+=1
+            total+=1
+            recent.append(dict(tick=t,load=load,failed_checks=failures))
+            streak=0 if failures else streak+1
+            best_streak=max(best_streak,streak)
+            if not failures:
+                counts['valid']+=1
+            return not failures
+        tick=self.jaw(392,contact,closing=True)
         if tick is None:
-            raise NoLift('NO_CONTACT','집게 폭과 압력이 함께 확인되지 않아 잡기로 판정하지 않았습니다.')
-        self.held={'tick':tick,'source':src,'contact':[x,z],'near_pick':tilt is not None,'far_pick':far}
+            last=recent[-1] if recent else {}
+            detail=dict(stop_condition='jaw_contact_samples_not_confirmed',goal=392,tick=last.get('tick'),
+                        load=last.get('load'),last_failed_checks=last.get('failed_checks'),samples_read=total,
+                        jaw_tick_limits=(396,409),load_limits=(low_load,196),
+                        required_consecutive=JAW_CONTACT_CONFIRM_SAMPLES,longest_consecutive=best_streak,
+                        timeout_s=JAW_CONTACT_TIMEOUT_S,counts=counts,recent_samples=list(recent))
+            self.emit('jaw_no_contact',**detail)
+            raise NoLift('NO_CONTACT','집게 폭과 구동 출력이 함께 확인되지 않아 접촉으로 판정하지 않았습니다.',
+                         details=detail)
+        self.held={'tick':tick,'source':src,'contact':[x,z],'near_pick':tilt is not None,'far_pick':far,
+                   'close_pose':self.q(),'close_confirmed':True}
+        if self.cancel.wait(PICK_GRIP_SETTLE_SECONDS):
+            raise InterruptedError('집게가 안정되는 동안 정지 요청이 들어왔습니다.')
+        self.emit('pick_grip_settled',pose=self.q(),settle_seconds=PICK_GRIP_SETTLE_SECONDS)
+        outcome=self.prepare_warehouse_transport(plan)
+        if outcome is not None:
+            return outcome
         if far and plan.get('metric_midface_reference') is not None:
             # Closing can settle the cube on the floor. Measure its actual
             # bottom and the loaded arm pose at this instant for the lift.
@@ -3140,9 +6290,63 @@ class Live:
             self.emit('far_grip_contact',pose=actual,contact_mm=[x,z],bottom_px=before['bottom'],
                       image=self.capture('far-contact',f))
         proof=self.proof_lift(plan,up,before,baseline,(max(near_floor,x-(5.5 if plan.get('far_retry') else 9.)),x+7.),vertical)
-        if proof is self.held and self.held.get('lift_proven'):
-            return proof
-        return self.verify_proof_lift(src,before,baseline,tilt)
+        if proof is not self.held or not self.held.get('lift_proven'):
+            proof=self.verify_proof_lift(src,before,baseline,tilt)
+        if (plan.get('warehouse_balance_proof') or plan.get('warehouse_reach_limited_grip')) and not proof.get('lift_balance_verified'):
+            self.verify_warehouse_grip_balance(before)
+        return proof
+
+    def prepare_warehouse_transport(self,plan):
+        # The single-cube transfer can keep lifting instead of running the
+        # standalone short-rise test. Other workflows keep their own proof.
+        return None
+
+    def verify_warehouse_grip_balance(self,before,*,hold_check=None):
+        """Only hand a relaxed grasp to transport after a stable short lift."""
+        anchor=self.guard(force=True)
+        hold_check=hold_check or self.check_hold
+        hold_check()
+        rejections={}
+        def read(frame):
+            q=hold_check()
+            if not transport_pose_matches(anchor,q,rejections):
+                return None
+            boxes=[]
+            rejected=[]
+            for b in vis.red_boxes(frame):
+                center_delta=b['cx']-before['cx']
+                ratio=b['width']/before['width']
+                rise=before['bottom']-b['bottom']
+                failed={}
+                if b['clipped']:
+                    failed['cube_clipped']=True
+                if abs(center_delta)>24.:
+                    failed['center_offset']=dict(actual_px=center_delta,limit_px=24.)
+                if not .69<=ratio<=1.32:
+                    failed['width_ratio']=dict(actual=ratio,limits=(.69,1.32))
+                if not 8.<=rise<=78.:
+                    failed['bottom_rise']=dict(actual_px=rise,limits_px=(8.,78.))
+                if failed:
+                    if len(rejected)<8:
+                        rejected.append(dict(cube_px=(b['cx'],b['bottom']),failed_checks=failed))
+                else:
+                    boxes.append(b)
+            if len(boxes)!=1:
+                return record_measurement_rejection(rejections,'cargo_lift_candidate_count',
+                                                    matched_count=len(boxes),required=1,rejected_candidates=rejected)
+            edge=measured_transport_edge(frame,rejections,box=boxes[0])
+            if edge is not None:
+                return dict(edge,stability_coordinates=[edge['cx'],edge['bottom'],edge['tilt']])
+            return None
+        try:
+            f,_,edge=self.stable(read,(3.,3.,2.),timeout=3.,axes=TRANSPORT_VIEW_AXES)
+        except Stop as error:
+            if error.code!='VISION_UNSTABLE':
+                raise
+            raise self.cargo_vision_stop('warehouse_grip_balance',error,rejections) from error
+        self.held['transport_grip_view']=dict(edge=edge,pose=anchor)
+        self.emit('warehouse_grip_balance_verified',pose=anchor,tilt_deg=round(edge['tilt'],2),
+                  image=self.capture('balanced-proof-lift',f))
 
     def proof_lift(self,plan,up,before,baseline,radial,vertical):
         self.arm(up,radial,vertical,gripped=True,
@@ -3151,13 +6355,14 @@ class Live:
     def contact_hold(self,before):
         return self.check_hold()
 
-    def verify_proof_lift(self,src,before,baseline=None,tilt=None,*,fixed_view=None):
+    def verify_proof_lift(self,src,before,baseline=None,tilt=None,*,fixed_view=None,hold_check=None,require_metric=False):
         heights=[]
         metric=[]
         frames=[]
         spatial=[]
+        wide_proof=False
         for _ in range(3):
-            q=self.contact_hold(before)
+            q=hold_check() if hold_check is not None else self.contact_hold(before)
             f,a=self.fresh()
             if fixed_view is not None and (abs(q[0]-fixed_view[0])>1 or abs(q[4]-fixed_view[1])>1):
                 raise Stop('LIFT_UNCERTAIN','접촉 때와 카메라 방향이 달라 큐브의 상승량을 비교할 수 없습니다.')
@@ -3169,9 +6374,10 @@ class Live:
                 frames.append(f)
                 continue
             lateral=24 if src=='warehouse' and getattr(self,'adaptive_warehouse_jaws',False) else 18
+            max_rise_px=65. if src=='warehouse' and self.held.get('firm_proof_target') and isinstance(baseline,dict) else 47.
             choices=[v for v in vis.red_boxes(a) if abs(v['cx']-before['cx'])<=lateral
                      and .69<=v['width']/before['width']<=1.32 and
-                     before['bottom']-47<=v['bottom']<=before['bottom']+7]
+                     before['bottom']-max_rise_px<=v['bottom']<=before['bottom']+7]
             if src!='warehouse':
                 # At shelf pickup the lower support can merge with the target.
                 # Verify the held upper component independently in that case.
@@ -3180,12 +6386,13 @@ class Live:
             if len(choices)!=1:
                 raise Stop('LIFT_UNCERTAIN','들기 후 큐브 위치가 불확실해서 자동 재시도하지 않습니다.')
             heights.append(before['bottom']-choices[0]['bottom'])
+            wide_proof=wide_proof or heights[-1]>47.
             if isinstance(baseline,dict) and abs(q[0]-baseline['pan'])<=2 and abs(q[4]-baseline['tilt'])<=1:
                 edge=self.near_floor_edge(a,choices[0],q[4])
                 if edge is not None and max(edge[4],baseline['edge'][4])<=2.8:
                     rise=edge[3]-baseline['edge'][3]
                     arm_rise=tip(self.model,q[1:3])[1]-self.held['contact'][1]
-                    if 7.<=rise<=18. and abs(arm_rise-rise)<=3.:
+                    if 7.<=rise<=18. and abs(arm_rise-rise)<=(3.5 if require_metric else 3.):
                         spatial.append(rise)
             frames.append(f)
         metric_proof=len(spatial)==3 and np.ptp(spatial)<=2.
@@ -3194,6 +6401,10 @@ class Live:
                       image=self.capture('far-after-lift',frames[-1]))
         if fixed_view is not None and np.ptp(heights)>4.:
             raise Stop('LIFT_UNCERTAIN','연속 영상에서 큐브가 들린 위치를 안정적으로 유지하지 못했습니다.')
+        if (require_metric or wide_proof) and not (metric_proof or len(metric)==3 and min(metric)>=7. and max(metric)<=18.
+                                   and np.ptp(metric)<=2. and
+                                   abs(tip(self.model,q[1:3])[1]-self.held['contact'][1]-np.median(metric))<=3.):
+            raise Stop('LIFT_UNCERTAIN','낮은 집게 출력에서 영상과 관절값이 같은 상승량을 보여주지 못했습니다.')
         if min(heights)<9. and not metric_proof:
             if metric and max(metric)>=4.:
                 raise Stop('LIFT_UNCERTAIN','큐브가 바닥에 남았는지 확인하지 못했습니다.')
@@ -3202,8 +6413,13 @@ class Live:
             raise Stop('LIFT_UNCERTAIN','근거리 큐브의 실제 상승량이 영상과 일치하지 않습니다.')
         proof=self.capture('pick-{}'.format(self.sequence),frames[-1])
         self.held['lift_proven']=True
+        lifted_box=found if tilt is not None else choices[0]
+        if isinstance(a,np.ndarray) and a.ndim==3 and all(k in lifted_box for k in ('x','y','width','height')):
+            edge=vis.transport_cube_edge(a,lifted_box)
+            if edge is not None:
+                self.held['transport_grip_view']=dict(edge=edge,pose=q)
         self.emit('lift_verified',source=src,rise_px=round(float(np.median(heights)),1),
-                  rise_mm=round(float(np.median(spatial)),1) if metric_proof else None,image=proof)
+                  rise_mm=round(float(np.median(spatial or metric)),1) if metric_proof or metric else None,image=proof)
         return self.held
 
     def pick_far_after_stop(self,checkpoint):
@@ -3335,10 +6551,13 @@ class Live:
                          True,warehouse_raise=True,before_travel_height=True)
         self.to_high(hold)
         self.axis(5,self.p['marker_tilt'],True)
-        self.ensure_visible(True)
+        self.confirm_transport_height(hold)
         hold.pop('transport_edge',None)
         if self.single_cube_recipe is not None:
             self.emit('transport_height_verified',pose=self.q())
+
+    def confirm_transport_height(self,hold):
+        self.ensure_visible(True)
 
     def placement_observation(self,slot,a,level):
         if not self.confirm_pad(slot,a,allow_unknown=self.single_cube_recipe is not None):

@@ -2,17 +2,112 @@
 
 from itertools import combinations
 from copy import copy
+from functools import lru_cache
+from pathlib import Path
 
 import cv2
 import numpy as np
 
+from cube_instances import _red_mask
 from loading_vision import (projected_tilt_pixels, top_face, warehouse_basis, warehouse_cube_profile,
                             warehouse_floor_front, warehouse_yaw,
                             warehouse_jaw_pixels, warehouse_jaw_points, warehouse_paired_fasteners,
-                            warehouse_planar_points, WAREHOUSE_MAX_OPEN_TICK)
+                            warehouse_planar_points, WAREHOUSE_JAW_MM_PER_TICK, WAREHOUSE_MAX_OPEN_TICK,
+                            WAREHOUSE_PROBE_NARROWING_TICKS)
 
 # Measured closed-axis reference in the local warehouse floor calibration.
 WAREHOUSE_PROBE_CENTER_X_MM = 16.25
+
+
+def right_jaw_ruler_report(calibration, observation, pose):
+    """Read the ruler fit from the warehouse-frame screw height, not pixels."""
+    if not calibration or not observation.get('floor_relative') or 'jaw_ends_mm' not in observation:
+        return None
+    pan,shoulder,elbow,jaw,tilt=pose
+    if jaw!=calibration['jaw_tick']:
+        return None
+    taught=(pan in calibration.get('observed_pan_ticks',[calibration['pan_tick']])
+            and tilt==calibration['tilt_tick'])
+    view=calibration.get('warehouse_reacquired_view',{})
+    # floor_jaw_observation has already transformed the two image rays
+    # using the live tilt. Warehouse pan is a rotation about the vertical,
+    # not another adjustment to that measured vertical component.
+    reprojected=(bool(view) and view['pan_ticks'][0]<=pan<=view['pan_ticks'][1]
+                 and view['tilt_ticks'][0]<=tilt<=view['tilt_ticks'][1]
+                 and abs(observation.get('yaw_deg',float('inf')))<=8.5 and observation.get('open_clearance_mm',0.)>=1.3)
+    if not (taught or reprojected):
+        return None
+    original_elbow=calibration['elbow_ticks']
+    direct=taught and original_elbow[0]<=elbow<=original_elbow[1]
+    elbow_range=original_elbow if direct or not reprojected else view['elbow_ticks']
+    result=dict(id=calibration['id'],mode='observation_only',pose=pose,
+                view='ruler_view' if direct else 'reacquired_warehouse_view')
+    if not (calibration['shoulder_ticks'][0]<=shoulder<=calibration['shoulder_ticks'][1]
+            and elbow_range[0]<=elbow<=elbow_range[1]):
+        return dict(result,status='outside_measured_joint_range')
+    raw=86.81-float(observation['jaw_ends_mm'][1][2])
+    samples=calibration['samples']
+    x=np.asarray([s['raw_screw_mm'] for s in samples],float)
+    lo,hi=float(np.min(x)),float(np.max(x))
+    result.update(raw_right_screw_mm=round(raw,3) if np.isfinite(raw) else None,raw_screw_range_mm=[lo,hi])
+    # Small projection noise near a measured endpoint can use that endpoint;
+    # never extrapolate the ruler fit itself beyond the measured heights.
+    margin=.002 if direct else view.get('raw_endpoint_margin_mm',.002)
+    if not np.isfinite(raw) or raw<lo-margin or raw>hi+margin:
+        return dict(result,status='outside_measured_height_range')
+    result['raw_endpoint_clamped']=not lo<=raw<=hi
+    raw=min(hi,max(lo,raw))
+    design=np.column_stack((x,np.ones(len(samples))))
+    values=np.asarray([[r['ruler_screw_mm'],r['ruler_contact_mm']] for r in samples],float)
+    fit=np.linalg.lstsq(design,values,rcond=-1.)[0]
+    screw,contact=np.dot([raw,1.],fit)
+    result.update(status='estimate',
+                  estimated_right_screw_mm=round(float(screw),2),
+                  estimated_right_contact_mm=round(float(contact),2),
+                  max_ruler_fit_residual_mm=np.round(np.max(np.abs(design@fit-values),axis=0),2).tolist(),
+                  measured_contact_range_mm=[float(np.min(values[:,1])),float(np.max(values[:,1]))])
+    return result
+
+
+def ruler_grip_observation(calibration, observation, pose, *, opened=None):
+    """Replace only the common-mode height error and retain both raw tip heights."""
+    if not calibration or not observation.get('floor_relative'):
+        return observation,None
+    raw=observation['height_mm']
+    if len(raw)!=2 or not np.all(np.isfinite(raw)):
+        return observation,None
+    if opened is not None:
+        base=opened.get('ruler_height_control')
+        if (not observation.get('paired_aperture') or base is None or base['id']!=calibration['id']
+                or max(abs(pose[i]-base['open_pose'][i]) for i in (0,1,2,4))>1):
+            return observation,None
+        report=None
+        shift,target=base['common_shift_mm'],base['target_contact_mm']
+        opened_pose=base['open_pose']
+    else:
+        report=right_jaw_ruler_report(calibration,observation,pose)
+        if report is None or report['status']!='estimate':
+            return observation,report
+        target=float(calibration['preferred_contact_mm'])
+        shift=target-report['estimated_right_contact_mm']-raw[1]
+        opened_pose=pose
+    heights=[float(h)+shift for h in raw]
+    meta=dict(id=calibration['id'],target_contact_mm=target,common_shift_mm=shift,open_pose=opened_pose,
+              raw_height_error_mm=list(raw),corrected_height_error_mm=heights)
+    if report is not None:
+        report=dict(report,mode='grip_height',**{k:meta[k] for k in
+                    ('target_contact_mm','common_shift_mm','raw_height_error_mm','corrected_height_error_mm')})
+    return dict(observation,height_mm=heights,bottom=float(np.mean(heights)),ruler_height_control=meta),report
+
+
+def ruler_grip_probe_ready(observation):
+    """An approved height still needs both visible faces near their centers."""
+    o=observation
+    return (bool(o.get('ruler_height_control')) and extended_grip_probe_candidate(o)
+            and abs(o['height_mm'][1])<=2.1 and np.ptp(o['height_mm'])<=1.8
+            and max(np.hypot(o['depth_mm'],o['height_mm']))<=5.
+            and abs(o['lateral_mm'])<=1.5 and abs(o['yaw_deg'])<=8.5
+            and o['open_clearance_mm']>=1.5)
 
 
 def pose(corners, camera, tilt, max_yaw=13.):
@@ -401,6 +496,29 @@ def centered(observation,isolated_faces=False):
             and o['open_clearance_mm']>=(.75 if floor_contacts else .5))
 
 
+def open_lateral_realign_candidate(observation, *, lateral_limit_mm):
+    """The grasp is still open. Recover small lateral errors without closing."""
+    d=observation['depth_mm']
+    h=observation['height_mm']
+    return (observation.get('floor_relative') and lateral_limit_mm<abs(observation['lateral_mm'])<=3.2
+            and observation['open_clearance_mm']>=1.35 and abs(observation['yaw_deg'])<=10.5
+            and (max(map(abs,(*d,*h)))<=5. or
+                 (max(map(abs,d))<=6.2 and max(map(abs,h))<=2.8
+                  and abs(float(np.mean(d)))<=3.6)))
+
+
+def stationary_lateral_trim_allowed(o, *, clearance_mm, lateral_mm):
+    """Keep a marginal lateral miss in place while correcting depth/height."""
+    return (o.get('floor_relative') and 'jaw_ends_mm' in o
+            and len(o['depth_mm'])==len(o['height_mm'])==2
+            and np.all(np.isfinite([*o['depth_mm'],*o['height_mm'],o['lateral_mm'],
+                                    o['yaw_deg'],o['tilt_deg'],o['open_clearance_mm']]))
+            and 1.9<abs(o['lateral_mm'])<=lateral_mm
+            and o['open_clearance_mm']>=max(1.3,clearance_mm)
+            and max(map(abs,o['depth_mm']))<=7. and max(map(abs,o['height_mm']))<=10.5
+            and np.ptp(o['height_mm'])<=2.3 and abs(o['yaw_deg'])<=8.5 and abs(o['tilt_deg'])<=6.)
+
+
 def floor_reach_extension(o,available_mm):
     """Predict an open-jaw forward translation in the measured cube frame."""
     if (not o.get('floor_relative') or not 3.<=o['cx']<=12. or
@@ -442,6 +560,50 @@ def floor_visual_feedback_step(o, minimum_mm, maximum_mm, *, keep_height=False):
     return dx,dz
 
 
+def floor_midface_settle_step(o, forward_bias, lower_bias):
+    """Bias the final open approach slightly forward and down within each face."""
+    if (not o.get('floor_relative') or 'jaw_ends_mm' not in o or
+            not np.all(np.isfinite([*o['depth_mm'],*o['height_mm'],o['lateral_mm'],
+                                    o['yaw_deg'],o['tilt_deg'],o['open_clearance_mm']])) or
+            abs(o['yaw_deg'])>8.5 or abs(o['lateral_mm'])>1.25 or abs(o['tilt_deg'])>6. or
+            o['open_clearance_mm']<1.8 or max(map(abs,o['depth_mm']))>4. or
+            max(map(abs,o['height_mm']))>3.5 or np.ptp(o['height_mm'])>1.8):
+        return None
+    yaw=np.deg2rad(o['yaw_deg'])
+    dx=float(np.clip((np.mean(o['depth_mm'])+np.clip(forward_bias,0.,2.))*np.cos(yaw),0.,5.))
+    dz=float(np.clip(np.mean(o['height_mm'])-np.clip(lower_bias,0.,1.5),-3.4,0.))
+    # The bias must not turn a close jaw into one that sits toward a
+    # corner. This also cancels that axis when it is already past target.
+    depth=np.asarray(o['depth_mm'])
+    height=np.asarray(o['height_mm'])
+    dx=min(dx,max(0.,float((np.min(depth)+3.5)*np.cos(yaw))))
+    dz=max(dz,min(0.,float(np.max(height)-3.5)))
+    if dx<.65:
+        dx=0.
+    if abs(dz)<.85:
+        dz=0.
+    if (not dx and not dz or
+            max(map(abs,depth-dx/np.cos(yaw)))>3.5+1e-6 or max(map(abs,height-dz))>3.5+1e-6 or
+            o['open_clearance_mm']-dx*abs(np.sin(yaw))<1.5):
+        return None
+    return dx,dz
+
+
+def warehouse_depth_allowance(o, extra_mm):
+    """Give an open approach extra depth only when both measured tips are short."""
+    if (not o.get('floor_relative') or min(o['depth_mm'])<2. or
+            abs(o['lateral_mm'])>1.3 or abs(o['yaw_deg'])>8. or o['tilt_deg']>8. or
+            max(map(abs,o['height_mm']))>4.5 or o['open_clearance_mm']<1.8):
+        return 7.
+    theta=np.deg2rad(o['yaw_deg'])
+    available_clearance=o['open_clearance_mm']-1.
+    # Predict the clearance over the full planned translation. The
+    # feedback step independently caps travel to the observed center.
+    limit=7.+float(np.clip(extra_mm,0.,5.))
+    yaw_sweep=abs(np.sin(theta))
+    return max(7.,min(limit,available_clearance/yaw_sweep)) if yaw_sweep>1e-6 else limit
+
+
 def warehouse_reach_reserve(nominal,current,z,o,*,far=False):
     """Offer extra reach only for a measured short, open and clear approach."""
     if (not o.get('floor_relative') or not 32.<=z<=46. or
@@ -472,12 +634,50 @@ def floor_probe_trim(o):
     return dx if abs(dx)<=2.8 and centered(predicted,True) else None
 
 
-def centered_for_lift(o):
+MAX_PROBE_TIP_DEPTH_MM = 3.15
+MAX_PROBE_MEAN_DEPTH_MM = 2.0
+MAX_PROBE_TIP_HEIGHT_MM = 2.5
+PAIRED_PROBE_TIP_TOLERANCE_MM = 4.0
+
+
+def in_place_midface_probe_ready(opened,probe_tick):
+    """Prefer checking the current pose when no further arm motion is needed."""
+    if not opened.get('floor_relative') or 'jaw_ends_mm' not in opened:
+        return False
+    d,h=opened['depth_mm'],opened['height_mm']
+    if (len(d)!=2 or len(h)!=2 or not np.all(np.isfinite(
+            [*d,*h,opened['lateral_mm'],opened['yaw_deg'],opened['tilt_deg'],opened['open_clearance_mm']]))):
+        return False
+    tick=opened['jaw_tick']
+    if not 465<=tick<=481 or not 8<=tick-probe_tick<=29:
+        return False
+    # Use the narrowest opening the probe controller can report as valid.
+    narrowed=tick-max(probe_tick-6,tick-29)
+    remaining=opened['open_clearance_mm']-narrowed*WAREHOUSE_JAW_MM_PER_TICK*.5
+    mean_depth=abs(np.mean(d))
+    # When each tip is already in the central band, a marginal difference
+    # in the mean need not move the arm before the second aperture check.
+    depth_ready=(mean_depth<=2. or
+                 (mean_depth<=2.1 and max(map(abs,d))<=3. and max(map(abs,h))<=2.1))
+    return (remaining>=1.5 and abs(opened['lateral_mm'])<=1.5 and abs(opened['yaw_deg'])<=8.5
+            and abs(opened['tilt_deg'])<=6. and max(map(abs,d))<=3.5 and depth_ready
+            and max(map(abs,h))<=MAX_PROBE_TIP_HEIGHT_MM and np.ptp(h)<=1.8)
+
+
+def probe_position_error_ratio(o, *, depth_limit_mm=MAX_PROBE_TIP_DEPTH_MM,
+                               height_limit_mm=MAX_PROBE_TIP_HEIGHT_MM):
+    """Normalize depth and height residuals by the final probe limits."""
+    return max(max(map(abs,o['depth_mm']))/depth_limit_mm,
+               abs(np.mean(o['depth_mm']))/MAX_PROBE_MEAN_DEPTH_MM,
+               max(map(abs,o['height_mm']))/height_limit_mm)
+
+
+def centered_for_lift(o, *, depth_limit_mm=MAX_PROBE_TIP_DEPTH_MM,
+                      height_limit_mm=MAX_PROBE_TIP_HEIGHT_MM):
     """Check actual contacts at the probe aperture, not just a reachable pose."""
     return (abs(o['lateral_mm'])<=1.5 and o['tilt_deg']<=8.
             and abs(o['yaw_deg'])<=10.5 and o['open_clearance_mm']>=1.05
-            and max(map(abs,o['depth_mm']))<=3.15 and abs(np.mean(o['depth_mm']))<=1.2
-            and max(map(abs,o['height_mm']))<=2.1 and abs(np.mean(o['height_mm']))<=1.25
+            and probe_position_error_ratio(o,depth_limit_mm=depth_limit_mm,height_limit_mm=height_limit_mm)<=1.
             and np.ptp(o['height_mm'])<=1.8)
 
 
@@ -534,6 +734,135 @@ def confirmed_after_retreat(opened,probe):
                 for k in ('depth_mm','height_mm')))
 
 
+def _measured_side_grip(opened,probe,*,wider):
+    if opened is None or (probe is not None and not probe.get('paired_aperture')):
+        return False
+    samples=(opened,) if probe is None else (opened,probe)
+    lateral_limit_mm=3.0 if wider else 1.85
+    for o in samples:
+        if (not o.get('floor_relative') or 'jaw_ends_mm' not in o or
+                len(o['depth_mm'])!=2 or len(o['height_mm'])!=2 or
+                not np.all(np.isfinite([*o['depth_mm'],*o['height_mm'],o['lateral_mm'],
+                                        o['yaw_deg'],o['tilt_deg'],o['open_clearance_mm']])) or
+                np.ptp(o['height_mm'])>2.3 or abs(o['lateral_mm'])>lateral_limit_mm or
+                abs(o['yaw_deg'])>10.5 or abs(o['tilt_deg'])>7.5 or o['open_clearance_mm']<1.3):
+            return False
+        if wider:
+            # Measure each tip from the center of the face it contacts.
+            if np.max(np.hypot(o['depth_mm'],o['height_mm']))>10.:
+                return False
+        elif max(map(abs,o['depth_mm']))>6. or max(map(abs,o['height_mm']))>5.:
+            return False
+    return probe is None or (abs(opened['yaw_deg']-probe['yaw_deg'])<=1.5 and
+                             all(np.max(np.abs(np.subtract(opened[k],probe[k])))<=1.75
+                                 for k in ('depth_mm','height_mm')))
+
+
+def reachable_side_grip(opened,probe=None):
+    """After a stalled approach, both jaws can touch the middle of the faces."""
+    return _measured_side_grip(opened,probe,wider=False)
+
+
+def confirmed_extended_grip_attempt(opened,probe):
+    """Permit a proof lift within 10 mm only with both apertures measured."""
+    return probe is not None and _measured_side_grip(opened,probe,wider=True)
+
+
+def extended_grip_probe_candidate(opened):
+    """A stationary open grasp can be measured again at the probe width."""
+    return _measured_side_grip(opened,None,wider=True)
+
+
+def confirmed_paired_probe_close(opened,probe):
+    """Permit a close at the wider tolerance after measuring both apertures."""
+    limit=PAIRED_PROBE_TIP_TOLERANCE_MM
+    return (confirmed_extended_grip_attempt(opened,probe)
+            and max(map(abs,(*opened['depth_mm'],*opened['height_mm'])))<=limit
+            and centered_for_lift(probe,depth_limit_mm=limit,height_limit_mm=limit))
+
+
+def confirmed_middle_after_trim(opened,probe):
+    # The nominal target stays unchanged. After a trim, two verified
+    # apertures can independently place all four samples in the central
+    # quarter of a 30 mm side, without asking for another sub-mm correction.
+    if not reachable_side_grip(opened,probe):
+        return False
+    return (all(max(map(abs,o['depth_mm']))<=3.5 and max(map(abs,o['height_mm']))<=3.75
+                and np.ptp(o['height_mm'])<=1.45 and abs(o['lateral_mm'])<=1.05
+                and abs(o['yaw_deg'])<=8.5 and o['open_clearance_mm']>=1.6
+                for o in (opened,probe))
+            and abs(opened['lateral_mm']-probe['lateral_mm'])<=1.2)
+
+
+def confirmed_center_band(opened,probe):
+    """A measured 5 mm face-center band permits a close and proof lift only."""
+    return (confirmed_extended_grip_attempt(opened,probe)
+            and all(np.max(np.hypot(o['depth_mm'],o['height_mm']))<=5.
+                    and abs(o['yaw_deg'])<=8.5 and abs(o['tilt_deg'])<=6.
+                    and abs(o['lateral_mm'])<=1.5 and o['open_clearance_mm']>=1.5
+                    for o in (opened,probe)))
+
+
+def confirmed_near_trim_contact(opened,probe,*,lateral_mm):
+    """A fallback close at a reachable near pose still needs two measured apertures."""
+    return (confirmed_side_grip_attempt(opened,probe,clearance_mm=1.5,
+                                        lateral_mm=min(NEAR_PAIRED_LATERAL_MM,lateral_mm))
+            and all(abs(o['yaw_deg'])<=8.5 and
+                    max(np.hypot(o['depth_mm'],o['height_mm']))<=5.
+                    for o in (opened,probe)))
+
+
+def confirmed_side_grip_attempt(opened,probe,*,clearance_mm,lateral_mm,lateral_agreement_mm=.9):
+    """Allow a grip attempt with consistent, measured offsets on both faces."""
+    if opened is None or not probe.get('paired_aperture'):
+        return False
+    for o in (opened,probe):
+        if (not o.get('floor_relative') or 'jaw_ends_mm' not in o or
+                not np.all(np.isfinite([*o['depth_mm'],*o['height_mm'],o['lateral_mm'],
+                                        o['yaw_deg'],o['tilt_deg'],o['open_clearance_mm']])) or
+                len(o['depth_mm'])!=2 or len(o['height_mm'])!=2 or
+                max(map(abs,o['depth_mm']))>4.2 or max(map(abs,o['height_mm']))>4.0 or
+                np.ptp(o['height_mm'])>1.8 or abs(o['lateral_mm'])>lateral_mm or
+                abs(o['yaw_deg'])>9. or abs(o['tilt_deg'])>6. or o['open_clearance_mm']<clearance_mm):
+            return False
+    return (abs(opened['yaw_deg']-probe['yaw_deg'])<=2. and
+            abs(opened['lateral_mm']-probe['lateral_mm'])<=lateral_agreement_mm and
+            all(np.max(np.abs(np.subtract(opened[k],probe[k])))<=1.5
+                for k in ('depth_mm','height_mm')))
+
+
+NEAR_PAIRED_LATERAL_MM = 3.0
+
+
+def near_side_probe_window(opened,probe_tick,*,lateral_mm=NEAR_PAIRED_LATERAL_MM):
+    """A small lateral-model disagreement must not block a non-contact probe."""
+    if (not opened or not opened.get('floor_relative') or 'jaw_ends_mm' not in opened
+            or not np.all(np.isfinite([*opened['depth_mm'],*opened['height_mm'],opened['lateral_mm'],
+                                        opened['yaw_deg'],opened['tilt_deg'],opened['open_clearance_mm']]))
+            or len(opened['depth_mm'])!=2 or len(opened['height_mm'])!=2
+            or not 1.9<abs(opened['lateral_mm'])<=lateral_mm or abs(opened['yaw_deg'])>8.5
+            or abs(opened['tilt_deg'])>6. or np.ptp(opened['height_mm'])>1.8
+            or max(np.hypot(opened['depth_mm'],opened['height_mm']))>5.):
+        return None
+    tick=opened['jaw_tick']
+    # Account for the worst observed width, not just the commanded width.
+    minimum=int(np.ceil(tick-2.*(opened['open_clearance_mm']-.5)/WAREHOUSE_JAW_MM_PER_TICK))
+    if not 466<=tick<=478 or not minimum<=probe_tick<=tick-8:
+        return None
+    return minimum
+
+
+def confirmed_near_side_probe(opened,probe,*,lateral_mm=NEAR_PAIRED_LATERAL_MM):
+    # Slight aperture asymmetry shifts the inferred center, even when the
+    # two actual side contacts barely change. Require independent depth and
+    # height agreement before permitting the larger center-estimate spread.
+    return (confirmed_side_grip_attempt(opened,probe,clearance_mm=.5,lateral_mm=lateral_mm,lateral_agreement_mm=1.2)
+            and abs(opened['yaw_deg']-probe['yaw_deg'])<=1.2
+            and all(max(np.hypot(o['depth_mm'],o['height_mm']))<=5. for o in (opened,probe))
+            and all(np.max(np.abs(np.subtract(opened[key],probe[key])))<=1.
+                    for key in ('depth_mm','height_mm')))
+
+
 def floor_contact_trim_for_lift(o):
     """Propose an open-jaw trim that would put both contacts inside lift limits."""
     if not o.get('floor_relative') or o['open_clearance_mm']<1.05 or abs(o['yaw_deg'])>10.5:
@@ -580,67 +909,363 @@ def floor_lateral_trim_for_lift(o,opened=None):
     return None
 
 
-def jaw_tip_reference(frame, points, aperture):
-    """Remember each screw patch only from a geometrically accepted pair."""
+def jaw_tip_reference(frame, points, aperture, *, predicted_sides=()):
+    """Anchor screw patches and the two distal metal links to a verified open pair."""
     mono=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-    return (tuple(map(tuple,points)),tuple(mono[y-7:y+8,x-7:x+8].copy() for x,y in points),aperture)
+    points=tuple(tuple(int(round(v)) for v in p) for p in points)
+    patches=tuple(None if side in predicted_sides else mono[y-7:y+8,x-7:x+8].copy()
+                  for side,(x,y) in zip(('left','right'),points))
+    span=points[1][0]-points[0][0]
+    if not 96<=span<=210:
+        return points,patches,aperture,None
+    hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
+    links=[]
+    # Only the distal shafts above/outboard of the screws, not the screw
+    # itself, the cube edge or the stationary backdrop under the fingers.
+    uplow,uphigh=max(13.,.09*span),min(68.,.39*span)
+    width=min(11.,.063*span)
+    for i,(x,y) in enumerate(points):
+        reach=int(uphigh*.65+width+3)
+        x0,x1=max(0,x-reach),min(mono.shape[1],x+reach+1)
+        y0,y1=max(0,y-int(uphigh)-4),min(mono.shape[0],y-int(uplow)+4)
+        if min(x1-x0,y1-y0)<9:
+            return points,patches,aperture,None
+        yy,xx=np.ogrid[y0:y1,x0:x1]
+        up=y-yy
+        out=(2*i-1)*(xx-x)
+        gray=mono[y0:y1,x0:x1]
+        mask=((up>=uplow)&(up<=uphigh)&(abs(out-.64*up)<=width)&
+              (hsv[y0:y1,x0:x1,1]<=102)&(gray>=73)).astype('uint8')
+        features=cv2.goodFeaturesToTrack(gray,18,.018,4.,mask=mask,blockSize=5)
+        if features is None or len(features)<5:
+            return points,patches,aperture,None
+        links.append(features+np.float32([x0,y0]))
+    return points,patches,aperture,(mono,links)
 
 
-def _tracked_tip_pair(frame, box, aperture, previous, probe):
-    points, patches, old_aperture=previous
+def _partly_covered_fastener(frame, points, covered):
+    """Re-fit the visible metal of one tip, ignoring the cube-colored pixels."""
+    from loading_vision import _open_tip_templates
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    neutral=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)[:,:,1]<80
+    x0,y0=points[covered]
+    ox,oy=points[1-covered]
+    templates=[_open_tip_templates(style)[covered].astype(float)
+               for style in (False,True,'near','near_low','high_tilt')]
+    candidates=[]
+    for y in range(y0-4,y0+5):
+        for x in range(x0-6,x0+7):
+            if abs(y-oy)>6 or not 9<=x<gray.shape[1]-9 or not 9<=y<gray.shape[0]-9:
+                continue
+            mask=neutral[y-9:y+10,x-9:x+10]
+            if mask.sum()<110 or mask[3:16,3:16].sum()<35:
+                continue
+            patch=gray[y-9:y+10,x-9:x+10][mask].astype(float)
+            patch-=patch.mean()
+            if np.std(patch)<8.:
+                continue
+            correlations=[]
+            for template in templates:
+                t=template[mask]
+                t-=t.mean()
+                norm=np.linalg.norm(t)*np.linalg.norm(patch)
+                if norm>1.:
+                    correlations.append(float(t@patch/norm))
+            score=max(correlations,default=0.)
+            if score>=.82:
+                candidates.append((score-.007*np.hypot(x-x0,y-y0),x,y,score,int(mask.sum())))
+    if not candidates:
+        return None
+    weight,x,y,score,pixels=max(candidates)
+    if any(s>=weight-.035 and max(abs(u-x),abs(v-y))>3 for s,u,v,_,_ in candidates):
+        return None
+    found=list(points)
+    found[covered]=(x,y)
+    return found,dict(side=('left','right')[covered],original_px=[x0,y0],tip_px=[x,y],
+                      metal_pixels=pixels,template_score=round(score,3))
+
+
+def _track_screw(mono,point,patch,old_aperture,aperture,side,diagnostics=None):
+    # The jaws can only move a short distance during a single
+    # correction or probe; keep each independent screw's identity.
+    x,y=point
+    nudge=int(round(max(-16.,min(16.,.64*(old_aperture-aperture)))))*(1 if side==0 else -1)
+    x0,y0=max(0,x+nudge-21),max(0,y-39)
+    x1,y1=min(mono.shape[1],x+nudge+22),min(mono.shape[0],y+40)
+    if patch is None:
+        return None
+    if patch.shape!=(15,15) or min(x1-x0,y1-y0)<17:
+        if diagnostics is not None:
+            diagnostics.update(reason='tracking_window_invalid',side=('left','right')[side],
+                               previous_pixel=[x,y],window=[x0,y0,x1,y1])
+        return None
+    g=cv2.matchTemplate(mono[y0:y1,x0:x1],patch,cv2.TM_CCOEFF_NORMED)
+    _,score,_,(xx,yy)=cv2.minMaxLoc(g)
+    g[max(0,yy-6):yy+7,max(0,xx-6):xx+7]=-1.
+    margin=score-cv2.minMaxLoc(g)[1] if score>=.72 else None
+    if score<.72 or margin<.055:
+        if diagnostics is not None:
+            diagnostics.update(reason='tracked_tip_score_low' if margin is None else 'tracked_tip_ambiguous',
+                               side=('left','right')[side],score=round(score,3),minimum=.72,
+                               lead=None if margin is None else round(margin,3),minimum_lead=.055)
+        return None
+    return x0+xx+7,y0+yy+7
+
+
+def _tracked_tip_pair(frame, box, aperture, previous, probe,*,diagnostics=None):
+    points,patches,old_aperture=previous[:3]
     mono=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
     hits=[]
-    for i,((x,y),patch) in enumerate(zip(points,patches)):
-        # The jaws can only move a short distance during a single
-        # correction or probe; keep each independent screw's identity.
-        nudge=int(round(max(-16.,min(16.,.64*(old_aperture-aperture)))))*(1 if i==0 else -1)
-        x0,y0=max(0,x+nudge-21),max(0,y-39)
-        x1,y1=min(mono.shape[1],x+nudge+22),min(mono.shape[0],y+40)
-        if patch.shape!=(15,15) or min(x1-x0,y1-y0)<17:
+    for i,(p,patch) in enumerate(zip(points,patches)):
+        hit=_track_screw(mono,p,patch,old_aperture,aperture,i,diagnostics)
+        if hit is None:
             return None
-        g=cv2.matchTemplate(mono[y0:y1,x0:x1],patch,cv2.TM_CCOEFF_NORMED)
-        _,score,_,(xx,yy)=cv2.minMaxLoc(g)
-        g[max(0,yy-6):yy+7,max(0,xx-6):xx+7]=-1.
-        if score<.72 or score-cv2.minMaxLoc(g)[1]<.055:
-            return None
-        hits.append((x0+xx+7,y0+yy+7))
+        hits.append(hit)
     (lx,ly),(rx,ry)=hits
     if (not (96 if probe else 108)<=rx-lx<=191+max(0.,aperture-481)*.88 or abs(ly-ry)>7 or
             abs((lx+rx)*.5-box['cx'])>14. or lx>=box['cx']-25 or rx<=box['cx']+25):
+        if diagnostics is not None:
+            diagnostics.update(reason='tracked_tip_pair_geometry',tips=hits,reference_center_px=float(box['cx']),
+                               span_px=rx-lx,height_difference_px=abs(ly-ry),center_error_px=abs((lx+rx)*.5-box['cx']))
         return None
     return hits
 
 
-def _visible_jaw_pair(frame, box, tilt, tick, probe=False, previous=None, *, min_bottom=205):
+def _linkage_tip_pair(frame,box,tick,previous,visible_pair=None,*,open_recheck=False,
+                      calibrated=False,diagnostics=None):
+    """Follow live shaft features, projecting at most one partly hidden screw."""
+    points,patches,old_tick=previous[:3]
+    reference=previous[3] if len(previous)>3 else None
+    aperture_delta=tick-old_tick
+    aperture_ok=(465<=min(old_tick,tick) and max(old_tick,tick)<=WAREHOUSE_MAX_OPEN_TICK
+                 and (calibrated or abs(aperture_delta)<=2) and all(patch is not None for patch in patches)
+                 if open_recheck else 3<=old_tick-tick<=24)
+    if reference is None or not aperture_ok:
+        return None
+    old_mono,links=reference
+    span_change=0.
+    if calibrated:
+        # Project the measured change in screw spacing into the reference
+        # image. A wider jaw must also show that separation in its links.
+        old_span_mm=47.+(old_tick-474)*WAREHOUSE_JAW_MM_PER_TICK
+        span_change=(points[1][0]-points[0][0])*aperture_delta*WAREHOUSE_JAW_MM_PER_TICK/old_span_mm
+    mono=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    if mono.shape!=old_mono.shape:
+        return None
+    source=np.concatenate(links)
+    lk=dict(winSize=(13,13),maxLevel=2)
+    moved,forward,error=cv2.calcOpticalFlowPyrLK(old_mono,mono,source,None,**lk)
+    if moved is None or forward is None or error is None:
+        return None
+    returned,backward,_=cv2.calcOpticalFlowPyrLK(mono,old_mono,moved,None,**lk)
+    if returned is None or backward is None:
+        return None
+    consistent=(forward.ravel().astype(bool)&backward.ravel().astype(bool)&(error.ravel()<=12.)&
+                (np.linalg.norm((returned-source).reshape(-1,2),axis=1)<=.85))
+    tip_guesses=[]
+    reports=[]
+    keep=[]
+    shifts=[]
+    offset=0
+    for i,(p,features) in enumerate(zip(points,links)):
+        s=slice(offset,offset+len(features))
+        offset=s.stop
+        valid=consistent[s]
+        if np.count_nonzero(valid)<5:
+            return None
+        a,b=source[s][valid],moved[s][valid]
+        model,inliers=cv2.estimateAffinePartial2D(a,b,method=cv2.RANSAC,ransacReprojThreshold=1.15)
+        if model is None or inliers is None:
+            return None
+        chosen=inliers.ravel().astype(bool)
+        count=int(chosen.sum())
+        scale=float(np.hypot(*model[:,0]))
+        turn=float(np.degrees(np.arctan2(model[1,0],model[0,0])))
+        if (count<5 or count/len(a)<.70 or np.ptp(a[chosen,:,1])<15.
+                or not .92<=scale<=1.08 or abs(turn)>9.):
+            return None
+        guess=model@np.r_[p,1.]
+        shift=guess-p
+        inward=shift[0]*(1 if i==0 else -1)
+        aperture_shift=(2*i-1)*span_change*.5
+        motion_ok=(abs(shift[0]-aperture_shift)<=8. and abs(shift[1])<=10. if open_recheck else
+                   1.<=inward<=19. and abs(shift[1])<=5.)
+        if not motion_ok:
+            return None
+        shifts.append(shift)
+        if visible_pair is None:
+            direct=_track_screw(mono,p,patches[i],old_tick,tick,i)
+        else:
+            direct=visible_pair[i]
+        if direct is not None:
+            x,y=direct
+            core=frame[y-2:y+3,x-2:x+3]
+            if (np.linalg.norm(np.subtract(direct,guess))>3.5 or core.shape[:2]!=(5,5)
+                    or np.mean(_red_mask(core))>=.60):
+                direct=None
+        keep.append(direct is not None)
+        tip_guesses.append(direct if direct is not None else tuple(float(v) for v in guess))
+        reports.append(dict(side=('left','right')[i],features=count,turn_deg=round(turn,2),
+                            scale=round(scale,3),inward_px=round(float(inward),2),shift_px=shift.round(2).tolist(),
+                            predicted_tip_px=guess.round(2).tolist(),screw_visible=direct is not None))
+    # Excluding the measured opening change, both shafts should move
+    # together. The left screw must still be visible in the current frame.
+    if open_recheck and (not keep[0] or np.max(np.abs(shifts[1]-shifts[0]-[span_change,0.]))>3.):
+        return None
+    (lx,ly),(rx,ry)=tip_guesses
+    min_span=108 if open_recheck else 96
+    max_span=191+max(0.,tick-481)*.88 if open_recheck else 191
+    if (not any(keep) or visible_pair is not None and not all(keep)
+            or not min_span<=rx-lx<=max_span or abs(ly-ry)>6. or abs((lx+rx)*.5-box['cx'])>14.
+            or lx>=box['cx']-25. or rx<=box['cx']+25.):
+        return None
+    if diagnostics is not None:
+        diagnostics['jaw_linkage']=dict(features=reports,predicted_sides=[s for s,k in zip(('left','right'),keep) if not k],
+                                        open_tick=old_tick,probe_tick=tick)
+        if open_recheck:
+            diagnostics['jaw_linkage'].update(mode='open_recheck',reference_tick=old_tick,actual_tick=tick,
+                                              expected_span_change_px=round(span_change,2))
+    return tip_guesses
+
+
+@lru_cache(maxsize=1)
+def _open_linkage_calibration():
+    """Known open jaw poses with both screws visible, including the far reach."""
+    fixtures=Path(__file__).resolve().parent/'fixtures'
+    measurements=(('618',618,469,((250,242),(411,242))),
+                  ('625',625,474,((247,228),(414,228))),
+                  ('634',634,469,((249,216),(413,216))),
+                  ('641-far',641,470,((258,130),(385,131))),
+                  ('642',642,469,((249,199),(412,199))))
+    return tuple((name,tilt,jaw_tip_reference(cv2.imread(str(fixtures/f'warehouse-linkage-{name}.jpg')),points,tick))
+                 for name,tilt,tick,points in measurements)
+
+
+def _open_linkage_pair(frame,box,tilt,tick,previous,visible_pair,diagnostics):
+    references=[('live',previous)] if previous is not None else []
+    nearest=sorted(_open_linkage_calibration(),key=lambda item:abs(tilt-item[1]))[:2]
+    references.extend((name,ref) for name,_,ref in nearest)
+    tried=[]
+    for name,ref in references:
+        if name=='live' and abs(ref[2]-tick)>2:
+            continue
+        tried.append(name)
+        detail={}
+        pair=_linkage_tip_pair(frame,box,tick,ref,visible_pair,open_recheck=True,
+                               calibrated=name!='live',diagnostics=detail)
+        if pair is not None:
+            trace=dict(detail['jaw_linkage'],reference_source=name)
+            if diagnostics is not None:
+                if visible_pair is None:
+                    diagnostics['jaw_linkage']=trace
+                else:
+                    diagnostics['open_linkage_check']=trace
+            return pair
+    if diagnostics is not None:
+        diagnostics['open_linkage_check']=dict(reason='no_verified_linkage_projection' if tried else
+                                               'no_reference_near_current_open_pose',
+                                               attempted=tried,tilt_tick=tilt,actual_tick=tick)
+    return None
+
+
+def _visible_jaw_pair(frame, box, tilt, tick, probe=False, previous=None, *, min_bottom=205, diagnostics=None,
+                      allow_linkage=False):
     px=None
+    tracked,templates,paired=({},{},{}) if diagnostics is not None else (None,None,None)
+    overlaps=[]
+
+    def metal_centers(points, detail):
+        if points is None:
+            return None
+        blocked=[]
+        for i,(x,y) in enumerate(points):
+            # A gray template can lock on the cube's edge when the jaw
+            # moves. Only rule out a center clearly inside cube color;
+            # a thin reflection or a partially occluded edge is not enough.
+            core=frame[max(0,y-2):y+3,max(0,x-2):x+3]
+            if core.shape[:2]!=(5,5):
+                continue
+            fraction=float(np.mean(_red_mask(core)))
+            if fraction>=.60:
+                if detail is not None:
+                    detail.update(reason='jaw_tip_on_cube_color',side=('left','right')[i],pixel=[x,y],
+                                  cube_color_fraction=round(fraction,2),reject_at=.60)
+                blocked.append(i)
+        if blocked:
+            if len(blocked)==1 and 611<=tilt<=646 and tick<=481:
+                overlaps.append((points,blocked[0]))
+            return None
+        return points
+
     if previous is not None and 611<=tilt<=646 and (436 if probe else 465)<=tick<=WAREHOUSE_MAX_OPEN_TICK:
-        px=_tracked_tip_pair(frame,box,tick,previous,probe)
+        px=metal_centers(_tracked_tip_pair(frame,box,tick,previous,probe,diagnostics=tracked),tracked)
     if px is None:
-        px=warehouse_jaw_pixels(frame,box,tilt,tick,probe=probe,mid_near=True,min_bottom=min_bottom)
+        px=metal_centers(warehouse_jaw_pixels(frame,box,tilt,tick,probe=probe,mid_near=True,
+                                             min_bottom=min_bottom,diagnostics=templates),templates)
         if px is None:
-            px=warehouse_paired_fasteners(frame,box,tilt,tick,probe=probe,min_bottom=min_bottom)
+            px=metal_centers(warehouse_paired_fasteners(frame,box,tilt,tick,probe=probe,
+                                                       min_bottom=min_bottom,diagnostics=paired),paired)
+        if px is None and overlaps:
+            fitted=[]
+            for points,side in overlaps:
+                overlap=_partly_covered_fastener(frame,points,side)
+                if overlap is None:
+                    continue
+                tips,info=overlap
+                (lx,ly),(rx,ry)=tips
+                if ((96 if probe else 108)<=rx-lx<=191 and abs(ly-ry)<=6 and
+                        abs((lx+rx)*.5-box['cx'])<=14.):
+                    fitted.append((tips,info))
+            if fitted and all(np.max(np.abs(np.subtract(tips,fitted[0][0])))<=4 for tips,_ in fitted):
+                px,info=max(fitted,key=lambda pair:pair[1]['template_score'])
+                if diagnostics is not None:
+                    diagnostics['overlap_tip']=info
+        if px is None and diagnostics is not None:
+            diagnostics.update(reason='no_visible_jaw_pair',tracker=tracked,template_search=templates,
+                               pair_search=paired,had_previous_pair=previous is not None)
         if px is not None and previous is not None:
-            points,_,old_aperture=previous
+            points,_,old_aperture=previous[:3]
             move=abs(old_aperture-tick)
             if any(abs(new[0]-old[0])>22+move*.7 or abs(new[1]-old[1])>40
                    for new,old in zip(px,points)):
-                return None
+                if diagnostics is not None:
+                    diagnostics.update(reason='reacquired_tips_disagree_with_previous',tips=px,
+                                       previous=points,limits_px=[22+move*.7,40],tracker=tracked)
+                if not allow_linkage:
+                    return None
+                px=None
+        if px is not None and diagnostics is not None and tracked:
+            diagnostics['tracker_fallback']=tracked
+    if allow_linkage and 611<=tilt<=646:
+        if probe:
+            supported=_linkage_tip_pair(frame,box,tick,previous,px,diagnostics=diagnostics)
+        else:
+            supported=_open_linkage_pair(frame,box,tilt,tick,previous,px,diagnostics)
+        if px is None and supported is not None:
+            px=supported
+            if diagnostics is not None:
+                diagnostics.pop('reason',None)
     return px
 
 
-def jaw_observation(frame, box, camera, tilt, tick, fit, probe=False, previous=None):
-    px=_visible_jaw_pair(frame,box,tilt,tick,probe,previous)
-    measured=warehouse_jaw_points(px,camera,tilt,tick)
+def jaw_observation(frame, box, camera, tilt, tick, fit, probe=False, previous=None,*,diagnostics=None):
+    px=_visible_jaw_pair(frame,box,tilt,tick,probe,previous,diagnostics=diagnostics)
+    if px is None:
+        return None
+    measured=warehouse_jaw_points(px,camera,tilt,tick,diagnostics=diagnostics)
     if measured is None:
         return None
     result=contact_offsets(fit,*measured)
     if result is None:
+        if diagnostics is not None:
+            diagnostics.update(reason='jaw_contacts_not_on_opposite_halves',tip_pixels=px,
+                               jaws_mm=measured[0].tolist(),cube_center_mm=np.asarray(fit['body_center_mm']).tolist())
         return None
     return dict(result,tip_px=px,cx=float(np.mean(result['depth_mm'])),
                 bottom=float(np.mean(result['height_mm'])))
 
 
-def _paired_floor_jaws(px,camera,tilt,tick,open_sample,nominal):
+def _paired_floor_jaws(px,camera,tilt,tick,open_sample,nominal,*,diagnostics=None):
     """Use the stationary, wide-jaw range when only the aperture changed."""
     open_px=np.asarray(open_sample['tip_px'],float)
     opened=np.asarray(open_sample['jaw_ends_mm'],float)
@@ -649,14 +1274,20 @@ def _paired_floor_jaws(px,camera,tilt,tick,open_sample,nominal):
     # A screw may stay in the same pixel while its partner moves inward.
     # Verify narrowing of the pair, then verify its physical span below.
     inward=np.array([delta[0,0],-delta[1,0]])
-    if not (4<=open_sample['jaw_tick']-tick<=29 and
+    minimum,maximum=WAREHOUSE_PROBE_NARROWING_TICKS
+    if not (minimum<=open_sample['jaw_tick']-tick<=maximum and
             np.min(inward)>=0. and np.max(inward)<=19. and inward.sum()>=3. and
             np.max(np.abs(delta[:,1]))<=5.):
+        if diagnostics is not None:
+            diagnostics.update(reason='probe_image_motion_out_of_range',inward_px=inward.tolist(),
+                               vertical_delta_px=delta[:,1].tolist(),jaw_tick_delta=open_sample['jaw_tick']-tick)
         return None
     k,d=(np.asarray(camera[key],float) for key in ('intrinsics','distortion'))
     uv=cv2.undistortPoints(np.asarray(px,float).reshape(-1,1,2),k,d).reshape(-1,2)
     rays=np.c_[uv,np.ones(2)]@warehouse_basis(tilt)
     if np.any(rays[:,1]>=-.2):
+        if diagnostics is not None:
+            diagnostics.update(reason='probe_rays_do_not_intersect_depth',ray_depth=rays[:,1].tolist(),limit=-.2)
         return None
     ends=rays*(opened[:,1]/rays[:,1])[:,None]
     span=float(ends[1,0]-ends[0,0])
@@ -665,14 +1296,22 @@ def _paired_floor_jaws(px,camera,tilt,tick,open_sample,nominal):
             abs(float(raw[:,1].mean()-opened[:,1].mean()))<=3.6 and
             np.max(np.abs(ends[:,2]-opened[:,2]))<=1.65 and
             abs(float((ends-opened)[:,0].mean()))<=1.45):
+        if diagnostics is not None:
+            diagnostics.update(reason='probe_geometry_disagrees_with_open',span_reduction_mm=open_span-span,
+                               span_fit_error_mm=abs(span-(gap+8.)),depth_change_mm=float(raw[:,1].mean()-opened[:,1].mean()),
+                               height_delta_mm=(ends[:,2]-opened[:,2]).tolist(),lateral_change_mm=float((ends-opened)[:,0].mean()),
+                               limits=dict(span_reduction_mm=[1.1,7.5],span_fit_error_mm=1.45,depth_change_mm=3.6,
+                                           height_delta_mm=1.65,lateral_change_mm=1.45))
         return None
     return ends,span-8.
 
 
 def floor_jaw_observation(frame, box, camera, tilt, tick, floor_edge, probe=False, previous=None,
-                          open_sample=None):
+                          open_sample=None, search_reference=None, *, diagnostics=None):
     """Measure the two contacts on the floor-supported cube's actual side planes."""
     if not 611<=tilt<=646:
+        if diagnostics is not None:
+            diagnostics.update(reason='camera_tilt_outside_jaw_calibration',tilt=tilt,limits=[611,646])
         return None
     front,bearing=floor_edge
     cos,sin=np.cos(bearing),np.sin(bearing)
@@ -685,10 +1324,16 @@ def floor_jaw_observation(frame, box, camera, tilt, tick, floor_edge, probe=Fals
     # match and the measured pair still needs to bracket both side planes.
     ray=np.array([WAREHOUSE_PROBE_CENTER_X_MM,center[1],center[2]])@warehouse_basis(tilt).T
     if ray[2]<=30.:
+        if diagnostics is not None:
+            diagnostics.update(reason='jaw_axis_projection_depth',optical_depth_mm=float(ray[2]),minimum_mm=30.)
         return None
     k,d=(np.asarray(camera[key],float) for key in ('intrinsics','distortion'))
     axis_px=float(cv2.projectPoints(ray.reshape(1,3),np.zeros(3),np.zeros(3),k,d)[0][0,0,0])
     if not 315.<=axis_px<=347. or abs(axis_px-box['cx'])>24.:
+        if diagnostics is not None:
+            diagnostics.update(reason='projected_jaw_axis_out_of_band' if not 315.<=axis_px<=347.
+                               else 'projected_jaw_axis_not_near_cube',axis_px=axis_px,cube_center_px=box['cx'],
+                               axis_limits_px=[315.,347.],center_difference_limit_px=24.)
         return None
     jaw_box=dict(box,cx=axis_px)
     # A floor-confirmed cube can appear above the normal search band when
@@ -697,25 +1342,63 @@ def floor_jaw_observation(frame, box, camera, tilt, tick, floor_edge, probe=Fals
     if box['bottom']<min_bottom and tilt>618:
         boundary=np.float64([[axis_px,min_bottom]])
         min_bottom=float(projected_tilt_pixels(boundary,camera,618,tilt)[0,1])
-    px=_visible_jaw_pair(frame,jaw_box,tilt,tick,probe,previous,min_bottom=min_bottom)
-    measured=warehouse_jaw_points(px,camera,tilt,tick)
+    allow_linkage=(not probe or previous is not None and open_sample is not None
+                   and open_sample['jaw_tick']==previous[2]
+                   and np.max(np.abs(np.subtract(open_sample['tip_px'],previous[0])))<=1.)
+    live_search={} if diagnostics is not None or allow_linkage else None
+    anchor_search=None
+    px=_visible_jaw_pair(frame,jaw_box,tilt,tick,probe,previous,min_bottom=min_bottom,diagnostics=live_search,
+                         allow_linkage=allow_linkage)
+    if (px is None and search_reference is not None
+            and all(abs(box[k]-search_reference[k])<=d for k,d in
+                    (('cx',7.),('bottom',5.),('y',5.),('width',10.),('height',10.)))):
+        # Shadow and a reflective finger can change the cube silhouette by
+        # a couple of pixels. Reuse only the search window from the
+        # floor-verified cube. The screws and offsets still come from now.
+        anchor_search={} if diagnostics is not None or allow_linkage else None
+        px=_visible_jaw_pair(frame,dict(search_reference,cx=axis_px),tilt,tick,
+                             probe,previous,min_bottom=min_bottom,diagnostics=anchor_search,allow_linkage=allow_linkage)
+    if px is None:
+        if diagnostics is not None:
+            diagnostics.update(reason=(anchor_search or live_search).get('reason','no_visible_jaw_pair'),
+                               axis_px=axis_px,live_search=live_search,anchor_search=anchor_search)
+        return None
+    linkage=(anchor_search or live_search or {}).get('jaw_linkage')
+    if diagnostics is not None:
+        diagnostics.update(tip_pixels=px,axis_px=axis_px)
+        if linkage:
+            diagnostics['jaw_linkage']=linkage
+        overlap_tip=(anchor_search or live_search).get('overlap_tip')
+        if overlap_tip:
+            diagnostics['overlap_tip']=overlap_tip
+        tracker_fallback=(anchor_search or live_search).get('tracker_fallback')
+        if tracker_fallback:
+            diagnostics['tracker_fallback']=tracker_fallback
+    measured=warehouse_jaw_points(px,camera,tilt,tick,diagnostics=diagnostics)
     if measured is None:
         return None
     raw_ends,raw_gap=measured
     if open_sample is not None:
         if not probe:
+            if diagnostics is not None:
+                diagnostics.update(reason='open_sample_provided_without_probe')
             return None
-        measured=_paired_floor_jaws(px,camera,tilt,tick,open_sample,measured)
+        measured=_paired_floor_jaws(px,camera,tilt,tick,open_sample,measured,diagnostics=diagnostics)
         if measured is None:
             return None
     ends,gap=measured
     fit=dict(body_center_mm=center,rotation=rotation,yaw_deg=yaw,tilt_deg=0.)
     result=contact_offsets(fit,ends,gap)
     if result is None:
+        if diagnostics is not None:
+            diagnostics.update(reason='jaw_contacts_not_on_opposite_halves',cube_center_mm=center.tolist(),jaw_ends_mm=ends.tolist())
         return None
     local=(ends-center)@rotation
     direction=local[1]-local[0]
     if direction[0]<30. or not (local[0,0]<-15. and local[1,0]>15.):
+        if diagnostics is not None:
+            diagnostics.update(reason='jaw_contacts_do_not_bracket_side_planes',jaw_lateral_mm=local[:,0].tolist(),
+                               lateral_span_mm=float(direction[0]),cube_sides_mm=[-15.,15.])
         return None
     # The screws are outside the cube. Their depth is not the depth at
     # which the closing jaw line meets each cube side when it is rotated.
@@ -724,18 +1407,71 @@ def floor_jaw_observation(frame, box, camera, tilt, tick, floor_edge, probe=Fals
     if open_sample is not None:
         raw_contact=contact_offsets(fit,raw_ends,raw_gap)
         if raw_contact is None:
+            if diagnostics is not None:
+                diagnostics.update(reason='uncorrected_probe_contacts_not_on_opposite_halves',
+                                   raw_jaw_ends_mm=raw_ends.tolist(),cube_center_mm=center.tolist())
             return None
         result['open_clearance_mm']=min(result['open_clearance_mm'],raw_contact['open_clearance_mm'])
         result['paired_aperture']=True
         result['raw_depth_shift_mm']=float(((raw_ends-ends)@rotation)[:,1].mean())
+    if diagnostics is not None and diagnostics.get('tracker_fallback',{}).get('reason')=='jaw_tip_on_cube_color':
+        result['tip_reacquired_after_cube_edge']=diagnostics['tracker_fallback']
+    if diagnostics is not None and diagnostics.get('overlap_tip'):
+        result['overlap_tip']=diagnostics['overlap_tip']
+    if linkage:
+        result['jaw_linkage']=linkage
     return dict(result,depth_mm=contacts[:,1].tolist(),height_mm=contacts[:,2].tolist(),
                 tip_px=px,cx=float(contacts[:,1].mean()),bottom=float(contacts[:,2].mean()),
-                floor_relative=True,jaw_tick=tick,jaw_ends_mm=ends.tolist())
+                floor_relative=True,jaw_tick=tick,jaw_ends_mm=ends.tolist(),
+                floor_center_mm=center.tolist(),floor_center_x_mm=float(center[0]),
+                measured_jaw_axis_x_mm=float(ends[:,0].mean()))
 
 
-def anchored_floor_reference(frame,box,camera,tilt):
+def angled_jaw_room(top_deg, floor_deg, tick, offset_mm, *, minimum_mm, measured_gap=None):
+    """Envelope of a 30 mm square along the closing axis, including both corners."""
+    if (not np.all(np.isfinite([top_deg,floor_deg,tick,offset_mm,minimum_mm])) or
+            not 465<=tick<=WAREHOUSE_MAX_OPEN_TICK or abs(top_deg-floor_deg)>4. or
+            max(abs(top_deg),abs(floor_deg))>43. or minimum_mm<.5):
+        return None
+    angle=np.deg2rad(max(abs(top_deg),abs(floor_deg)))
+    span=float(30.*(np.cos(angle)+np.sin(angle)))
+    gap=39.+(tick-474)*WAREHOUSE_JAW_MM_PER_TICK
+    if measured_gap is not None:
+        if not np.isfinite(measured_gap) or measured_gap<=0.:
+            return None
+        gap=min(gap,float(measured_gap))
+    left=(gap-span)/2.+offset_mm
+    right=(gap-span)/2.-offset_mm
+    return dict(top_deg=float(top_deg),floor_deg=float(floor_deg),jaw_tick=tick,
+                gap_mm=gap,cube_span_mm=span,offset_mm=float(offset_mm),
+                left_mm=float(left),right_mm=float(right),minimum_mm=minimum_mm,
+                fits=bool(min(left,right)>=minimum_mm))
+
+
+def angled_contact_room(reference,observation,minimum_mm):
+    """Check the live screw pair in the arm frame, not the rotated cube frame."""
+    if not observation.get('floor_relative'):
+        return None
+    ends=np.asarray(observation.get('jaw_ends_mm'),float)
+    if ends.shape!=(2,3) or not np.all(np.isfinite(ends)):
+        return None
+    offset=observation['floor_center_x_mm']-ends[:,0].mean()
+    return angled_jaw_room(reference.fit['yaw_deg'],observation['yaw_deg'],observation['jaw_tick'],
+                           offset,minimum_mm=minimum_mm,measured_gap=ends[1,0]-ends[0,0]-8.)
+
+
+def angled_contact_ready(o):
+    # Opposite offsets of +/-15*tan(yaw) are expected for a centered grip.
+    # Both contact points must still be well inside their own side faces.
+    depth,height=np.asarray(o['depth_mm']),np.asarray(o['height_mm'])
+    return bool(depth.shape==height.shape==(2,) and np.all(np.isfinite([depth,height]))
+                and abs(depth.mean())<=2.5 and max(abs(height))<=4. and np.ptp(height)<=2.8
+                and max(np.hypot(depth,height))<=10. and o['open_clearance_mm']>=.5)
+
+
+def anchored_floor_reference(frame,box,camera,tilt,*,angled=False):
     """Validate an isolated floor cube when the full six-point pose is unstable."""
-    if (not 611<=tilt<=646 or not 315<=box['cx']<=347 or not 245<=box['bottom']<=325
+    if (not 611<=tilt<=646 or not 315<=box['cx']<=347 or not (208 if angled else 245)<=box['bottom']<=(352 if angled else 340)
             or box['clipped'] or box.get('partitioned') or box.get('occluded') or box.get('unresolved')):
         return None
     top=top_face(frame,box)
@@ -747,7 +1483,7 @@ def anchored_floor_reference(frame,box,camera,tilt):
         except (ValueError,IndexError):
             return None
     yaw=warehouse_yaw(frame,box,camera,tilt)
-    if yaw is None or abs(yaw)>13.:
+    if yaw is None or not (15.<abs(yaw)<=43. if angled else abs(yaw)<=13.):
         return None
     try:
         top_xy=warehouse_planar_points(top['top_corners_px'],camera,tilt,30.)
@@ -760,7 +1496,7 @@ def anchored_floor_reference(frame,box,camera,tilt):
             or np.linalg.norm(top_xy[np.argsort(top_xy[:,1])[-2:]].mean(axis=0)-edge[0])>11.):
         return None
     try:
-        return FloorReference(frame,box,None,dict(yaw_deg=yaw,floor_only=True),tilt,camera=camera)
+        return FloorReference(frame,box,None,dict(yaw_deg=yaw,floor_only=True,angled=angled),tilt,camera=camera)
     except ValueError:
         return None
 
@@ -788,18 +1524,21 @@ class FloorReference:
         if self.points is None or len(self.points)<12:
             raise ValueError('큐브 앞면에서 정지 여부를 확인할 특징점이 부족합니다.')
 
-    def _floor_edge(self, frame, box, reference_yaw=None):
+    def _floor_edge(self, frame, box, reference_yaw=None, *, diagnostics=None):
         if self.floor_camera is None:
             return None
         yaw=self.fit['yaw_deg'] if reference_yaw is None else reference_yaw
         try:
-            match=warehouse_floor_front(frame,box,self.floor_camera,self.tilt,
-                                       yaw,wide_yaw=True)
+            options={} if diagnostics is None else dict(diagnostics=diagnostics)
+            match=warehouse_floor_front(frame,box,self.floor_camera,self.tilt,yaw,wide_yaw=True,**options)
         except ValueError:
+            if diagnostics is not None:
+                diagnostics.update(reason='floor_edge_projection_failed',tilt_tick=self.tilt)
             return None
         if match is not None:
             measured=float(np.degrees(match[1]))
-            if abs(measured)<=15.5 and abs(measured-yaw)<=4.:
+            absolute_limit=43. if self.fit.get('angled') else 15.5
+            if abs(measured)<=absolute_limit and abs(measured-yaw)<=4.:
                 return match
             if reference_yaw is None and abs(measured)<=12. and abs(measured-yaw)<=7.5:
                 # The separate top and floor rays can agree even when the
@@ -807,53 +1546,105 @@ class FloorReference:
                 top=warehouse_yaw(frame,box,self.floor_camera,self.tilt)
                 if top is not None and abs(top-measured)<=4.:
                     return match
+            if diagnostics is not None:
+                diagnostics.update(reason='floor_edge_yaw_outside_limit',actual_yaw_deg=measured,
+                                   reference_yaw_deg=yaw,delta_deg=abs(measured-yaw),limit_deg=4.,
+                                   excess_deg=max(0.,abs(measured-yaw)-4.),absolute_limit_deg=absolute_limit,
+                                   absolute_excess_deg=max(0.,abs(measured)-absolute_limit))
         return None
 
-    def _nearby_floor_box(self,frame,*,reacquire=False):
+    def _nearby_floor_box(self,frame,*,reacquire=False,diagnostics=None):
         from cube_instances import warehouse_instances
         old=self.box
         # An open metal finger can join the color mask at one side. Only
         # tolerate that wider silhouette when top and floor geometry are
         # independently checked by floor_reacquire.
         width_tolerance=max(10.,min(18.,.20*old['width'])) if reacquire else 10.
-        boxes=[b for b in warehouse_instances(frame)
+        center_tolerance=11. if reacquire else 7.
+        visible=warehouse_instances(frame)
+        boxes=[b for b in visible
                if not (b['clipped'] or b.get('partitioned') or b.get('unresolved') or b.get('occluded'))
-               and abs(b['cx']-old['cx'])<=7. and abs(b['y']-old['y'])<=5.
+               and abs(b['cx']-old['cx'])<=center_tolerance and abs(b['y']-old['y'])<=5.
                and abs(b['bottom']-old['bottom'])<=5.
                and (abs(b['width']-self.initial_width)<=10. or
                     -10.<=b['width']-old['width']<=width_tolerance)]
-        return boxes[0] if len(boxes)==1 else None
+        if len(boxes)==1:
+            return boxes[0]
+        if diagnostics is not None:
+            candidates=[]
+            for b in sorted(visible,key=lambda b:abs(b['cx']-old['cx'])+abs(b['bottom']-old['bottom']))[:3]:
+                candidates.append(dict(
+                    center=pick_reference_measurement(b['cx'],old['cx'],center_tolerance),
+                    top=pick_reference_measurement(b['y'],old['y'],5.),
+                    bottom=pick_reference_measurement(b['bottom'],old['bottom'],5.),
+                    width_from_initial=pick_reference_measurement(b['width'],self.initial_width,10.),
+                    width_from_reference=pick_reference_measurement(b['width'],old['width'],
+                                                                     width_tolerance if b['width']>=old['width'] else 10.),
+                    excluded_flags=[key for key in ('clipped','partitioned','unresolved','occluded') if b.get(key)]))
+            diagnostics.update(reason=('cube_candidates_missing' if not visible else
+                                       'cube_candidates_ambiguous' if boxes else 'cube_candidate_outside_window'),
+                               actual_matching_candidates=len(boxes),required_candidates=1,
+                               candidate_count_difference=len(boxes)-1,
+                               actual_detected_candidates=len(visible),
+                               closest_candidate_px=candidates[0] if candidates else None,candidates_px=candidates)
+        return None
 
-    def floor_match(self, frame):
+    def floor_match(self, frame, *, position_tolerance_mm=2.0, diagnostics=None):
         """Use the stationary lower outline, which stays visible under jaw shadows."""
         if self.floor_edge is None:
             return None
-        box=self._nearby_floor_box(frame)
+        options={} if diagnostics is None else dict(diagnostics=diagnostics)
+        box=self._nearby_floor_box(frame,**options)
         if box is None:
             return None
         # The original floor edge was already cross-checked against the 3D
         # fit. Track that same measured line during shadows and small changes
         # in edge sampling, rather than reapplying the 3D estimate every time.
-        edge=self._floor_edge(frame,box,np.degrees(self.floor_edge[1]))
-        if (edge is None or np.linalg.norm(edge[0]-self.floor_edge[0])>1.45
-                or abs(np.degrees(edge[1]-self.floor_edge[1]))>3.5):
+        edge=self._floor_edge(frame,box,np.degrees(self.floor_edge[1]),**options)
+        if edge is None:
+            return None
+        if not self._check_floor_reference_delta(edge,position_tolerance_mm,3.5,diagnostics=diagnostics):
             return None
         return box,edge
 
-    def floor_reacquire(self,frame):
+    def _check_floor_reference_delta(self,edge,position_limit,yaw_limit,*,depth_limit=None,top_yaw=None,diagnostics=None):
+        xy,angle=self.floor_edge
+        delta=edge[0]-xy
+        position=float(np.linalg.norm(delta))
+        yaw=float(np.degrees(edge[1]))
+        measurements=dict(position=pick_reference_measurement(position,0.,position_limit),
+                          yaw=pick_reference_measurement(yaw,np.degrees(angle),yaw_limit))
+        if depth_limit is not None:
+            measurements['depth']=pick_reference_measurement(edge[0][1],xy[1],depth_limit)
+        if top_yaw is not None:
+            measurements['floor_top_yaw']=pick_reference_measurement(yaw,top_yaw,3.)
+        exceeded={key:value for key,value in measurements.items() if value['excess']>0.}
+        if exceeded and diagnostics is not None:
+            diagnostics.update(reason='cube_floor_measurement_outside_limit',reference_xy_mm=xy.tolist(),
+                               actual_xy_mm=edge[0].tolist(),delta_xy_mm=delta.tolist(),exceeded=exceeded)
+        return not exceeded
+
+    def floor_reacquire(self,frame,*,diagnostics=None):
         """Re-measure one nearby cube without assuming its yaw stayed fixed."""
         if self.floor_edge is None:
             return None
-        box=self._nearby_floor_box(frame,reacquire=True)
+        options={} if diagnostics is None else dict(diagnostics=diagnostics)
+        box=self._nearby_floor_box(frame,reacquire=True,**options)
         if box is None:
             return None
         top_yaw=warehouse_yaw(frame,box,self.floor_camera,self.tilt)
-        if top_yaw is None or abs(top_yaw)>12.:
+        top_limit=43. if self.fit.get('angled') else 12.
+        if top_yaw is None or abs(top_yaw)>top_limit:
+            if diagnostics is not None:
+                diagnostics.update(reason='cube_top_yaw_unavailable' if top_yaw is None else 'cube_top_yaw_outside_limit',
+                                   yaw=dict(actual=None,limit=top_limit) if top_yaw is None else
+                                   pick_reference_measurement(top_yaw,0.,top_limit))
             return None
-        edge=self._floor_edge(frame,box,top_yaw)
-        if (edge is None or np.linalg.norm(edge[0]-self.floor_edge[0])>2.2 or
-                abs(np.degrees(edge[1]-self.floor_edge[1]))>8. or
-                abs(np.degrees(edge[1])-top_yaw)>3.):
+        edge=self._floor_edge(frame,box,top_yaw,**options)
+        # Allow a small sideways image shift, while keeping the measured
+        # depth bound and independent top/floor agreement.
+        if edge is None or not self._check_floor_reference_delta(edge,2.8,8.,depth_limit=2.2,top_yaw=top_yaw,
+                                                                 diagnostics=diagnostics):
             return None
         return box,edge
 
@@ -862,21 +1653,42 @@ class FloorReference:
         updated.box,updated.floor_edge=box,edge
         return updated
 
-    def unchanged(self, frame):
+    def unchanged(self, frame, *, diagnostics=None):
         if self.floor_edge is not None:
-            return self.floor_match(frame) is not None
+            options={} if diagnostics is None else dict(diagnostics=diagnostics)
+            return self.floor_match(frame,**options) is not None
         gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
         opts=dict(winSize=(17,17),maxLevel=1)
         follow,ok,err=cv2.calcOpticalFlowPyrLK(self.old,gray,self.points,None,**opts)
         if follow is None:
+            if diagnostics is not None:
+                diagnostics.update(reason='cube_features_forward_tracking_failed',actual_matches=0,minimum_matches=12)
             return False
         back,okb,_=cv2.calcOpticalFlowPyrLK(gray,self.old,follow,None,**opts)
         if back is None:
+            if diagnostics is not None:
+                diagnostics.update(reason='cube_features_reverse_tracking_failed',actual_matches=0,minimum_matches=12)
             return False
         good=(ok.ravel()!=0)&(okb.ravel()!=0)&(err.ravel()<25.)&(
             np.linalg.norm((back-self.points)[:,0],axis=1)<=1.05)
-        if int(np.sum(good))<12:
+        count=int(np.sum(good))
+        if count<12:
+            if diagnostics is not None:
+                diagnostics.update(reason='cube_feature_matches_insufficient',actual_matches=count,minimum_matches=12,
+                                   missing_matches=12-count)
             return False
         delta=(follow-self.points)[good,0]
         motion=np.median(delta,axis=0)
-        return bool(np.max(np.abs(motion))<=2.4 and np.median(np.linalg.norm(delta-motion,axis=1))<=1.5)
+        drift=float(np.max(np.abs(motion)))
+        scatter=float(np.median(np.linalg.norm(delta-motion,axis=1)))
+        unchanged=drift<=2.4 and scatter<=1.5
+        if not unchanged and diagnostics is not None:
+            diagnostics.update(reason='cube_feature_motion_outside_limit',
+                               drift_px=pick_reference_measurement(drift,0.,2.4),
+                               scatter_px=pick_reference_measurement(scatter,0.,1.5))
+        return unchanged
+
+
+def pick_reference_measurement(actual,reference,limit):
+    delta=abs(float(actual)-float(reference))
+    return dict(actual=float(actual),reference=float(reference),delta=delta,limit=limit,excess=max(0.,delta-limit))

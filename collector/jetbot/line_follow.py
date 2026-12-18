@@ -231,10 +231,12 @@ class LineFollower:
     STRAIGHT_MAX_TURN = 0.03
     STRAIGHT_NEAR_LIMIT = 0.24
     STRAIGHT_FAR_LIMIT = 0.22
+    JOG_SECONDS = 0.25
+    JOG_SPEED = 0.22
     REQUEST_LIMIT = 2048
 
     def __init__(self, snapshot, robot_factory=None, clock=None,
-                 start_thread=True, ownership_factory=None):
+                 start_thread=True, ownership_factory=None, jog_guard=None):
         self._snapshot = snapshot
         self._factory = robot_factory or load_robot
         self._clock = clock or time.monotonic
@@ -242,6 +244,8 @@ class LineFollower:
                                    else joystick_ownership if robot_factory is None
                                    else None)
         self._ownership = None
+        self._jog_guard = jog_guard
+        self._jog_until = None
         self._robot = None
         self._lock = threading.RLock()
         self._closed = threading.Event()
@@ -537,6 +541,7 @@ class LineFollower:
         self._resume_confirmation = None
         self._request_id = None
         self._run_timeout = self.RUN_TIMEOUT
+        self._jog_until = None
         self._direction = 'follow'
         self._straight_start_frame = None
         self._straight_arm_deadline = None
@@ -567,7 +572,7 @@ class LineFollower:
         if self._latched_error:
             self._state['error'] = self._latched_error
 
-    def _prepare_robot(self):
+    def _prepare_robot(self, *, prioritize_frames=True):
         if self._ownership_factory is not None:
             ownership = self._ownership_factory()
             try:
@@ -575,7 +580,8 @@ class LineFollower:
             except RuntimeError as exc:
                 raise ObservationError('motor_busy', str(exc)) from exc
             self._ownership = ownership
-        self._capture_priority.set()
+        if prioritize_frames:
+            self._capture_priority.set()
         try:
             self._robot = self._factory()
             self._robot.stop()
@@ -805,12 +811,59 @@ class LineFollower:
             self._hold_for_camera(now)
         return self._status(session=True)
 
+    def _start_jog(self, payload):
+        if not set(payload) <= {'request_id', 'direction', 'expected_stop_generation'}:
+            raise ValueError('수동 전후진에는 방향과 요청 ID만 지정할 수 있습니다.')
+        request = self._request(payload.get('request_id'))
+        direction = payload.get('direction')
+        if direction not in ('forward', 'reverse'):
+            raise ValueError('수동 전후진 방향은 forward 또는 reverse여야 합니다.')
+        if request in self._requests:
+            return self._status()
+        generation = payload.get('expected_stop_generation', self._stop_generation)
+        if type(generation) is not int or generation < 0:
+            raise ValueError('expected_stop_generation은 0 이상의 정수여야 합니다.')
+        if (generation != self._stop_generation or self._closed.is_set()
+                or self._state['running'] or not self._state['stop_confirmed'] or self._latched_error):
+            raise RuntimeError('차체 정지 상태를 다시 확인한 뒤 수동 전후진을 눌러 주세요.')
+        if len(self._requests) >= self.REQUEST_LIMIT:
+            raise RuntimeError('이동 요청 한도에 도달했습니다. 서버를 재시작하세요.')
+        self._requests.add(request)
+        self._prepare_robot(prioritize_frames=False)
+        try:
+            if self._jog_guard is not None:
+                self._jog_guard()
+        except Exception as exc:
+            self._halt(str(exc), cause='jog_pose')
+            raise
+        self._request_id = request
+        self._direction = 'jog_' + direction
+        self._run_timeout = self.JOG_SECONDS
+        self._frame_id, self._observed_line = None, None
+        self._started = self._straight_command_at = self._clock()
+        self._jog_until = self._started + self.JOG_SECONDS
+        value = self.JOG_SPEED if direction == 'forward' else -self.JOG_SPEED
+        self._last_command = (value, value)
+        self._state.update(running=True, armed=False, reason='적재 수동 ' + ('전진 중' if value>0 else '후진 중'),
+                           error=None, stop_confirmed=False, line=None, line_frame_id=None,
+                           left_speed=value, right_speed=value)
+        try:
+            self._robot.set_motors(value, value)
+        except Exception as exc:
+            self._latched_error = '모터 제어 실패: ' + str(exc)
+            self._halt('모터 오류로 이동을 중단했습니다.', self._latched_error, cause='motor_error')
+            raise RuntimeError(self._state['error'])
+        self._tick_locked(self._clock())
+        return self._status()
+
     def submit(self, action, payload):
         if not isinstance(payload, dict):
             raise ValueError('JSON 객체가 필요합니다.')
         with self._lock:
             if action == 'start':
                 return self._start(payload)
+            if action == 'jog':
+                return self._start_jog(payload)
             if action == 'stop':
                 # A stop always takes effect, even when the cancellation nonce
                 # is malformed. A full nonce store already rejects new starts.
@@ -936,6 +989,10 @@ class LineFollower:
         return False
 
     def _tick_locked(self, now):
+        if self._jog_until is not None:
+            if now >= self._jog_until:
+                self._halt('적재 수동 이동 완료 · 바퀴 정지', cause='jog_complete')
+            return
         if not self._state['running'] or self._expired(now):
             return
         previous_fork = self._fork_side, self._fork_trace
