@@ -1364,6 +1364,25 @@ def unique_adjacent_wall_guide(zone,linked,lanes):
     return matches[0] if matches and all(choice==matches[0] for choice in matches) else None
 
 
+def triangle_guide_from_circle(raw, lanes, target_x, tolerance):
+    """A measured circle and its unique right neighbor can request a tag check."""
+    if 2 not in raw or 3 in raw:
+        return None
+    circle=raw[2]
+    if 1 in raw and wall_neighbor_route(3,raw) is None:
+        return None
+    guides=[g for g in lanes if not g.get('shape_only') and g['w']>0.]
+    origins=[g for g in guides if abs(g['x']-circle['x'])<=27.
+             and 22.<=g['y']-circle['y']<=61.]
+    if len(origins)!=1:
+        return None
+    anchor=origins[0]
+    right=unique_adjacent_wall_guide(3,{2:anchor},guides)
+    if right is None or abs(right['x']-target_x)>tolerance:
+        return None
+    return right,anchor
+
+
 def warehouse_occluded_cargo(a):
     """Track the upper part of a held cube against a lower red background cube."""
     h,s,v=cv2.split(cv2.cvtColor(a,cv2.COLOR_BGR2HSV))

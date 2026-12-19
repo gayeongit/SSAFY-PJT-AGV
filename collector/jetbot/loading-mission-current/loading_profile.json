@@ -5,7 +5,7 @@
     598,
     344
   ],
-  "warehouse_pan": 970,
+  "warehouse_pan": 940,
   "warehouse_pick_pan": 940,
   "warehouse_pick_frame": {
     "pan_tick": 940, "pan_tolerance": 5, "tilt_ticks": [617, 635],
@@ -21,6 +21,7 @@
   "warehouse_midface_forward_bias_mm": 1.5,
   "warehouse_midface_lower_bias_mm": 1.0,
   "warehouse_grip_offset_mm": {"forward": 5.0, "down": 5.0},
+  "warehouse_pick_contact_extra_mm": {"forward": 3.0, "down": 3.0},
   "warehouse_right_jaw_height_calibration": {
     "id": "right-jaw-ruler-630-2026-12-09-v2",
     "pan_tick": 935,
@@ -43,7 +44,8 @@
       {"raw_screw_mm": 17.14, "ruler_screw_mm": 28, "ruler_contact_mm": 27}
     ]
   },
-  "warehouse_side_grip_attempt": {"clearance_mm": 0.5, "lateral_mm": 3.0},
+  "warehouse_side_grip_attempt": {"clearance_mm": 0.1, "lateral_mm": 4.0},
+  "warehouse_alignment_lateral_mm": 3.0,
   "warehouse_open_approach_lateral_max_mm": 25.0,
   "warehouse_stationary_lateral_trim_max_mm": 3.0,
   "warehouse_open_realign_floor_tolerance_mm": 2.5,

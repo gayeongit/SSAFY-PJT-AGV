@@ -32,6 +32,26 @@ def collect_control_rejections():
         _observer.rejections=previous
 
 
+def record_floor_tag_rejection(reason,measurement):
+    """Let stable() count rejects and retain the last reading per cause."""
+    records=getattr(_observer,'rejections',None)
+    if records is None:
+        return False
+    records[reason]=dict(floor_tags=measurement)
+    return True
+
+
+def _floor_tag_summary(reason,record):
+    data=record['floor_tags']
+    label={'floor_tag_displacement':'마커 이동량','floor_tag_pair_disagreement':'두 마커 이동량 차이',
+           'guides_and_tags_disagree':'유도선과 마커 이동량 차이'}[reason]
+    shifts=', '.join('{id}번 Δx {dx_px:+g}px Δy {dy_px:+g}px'.format(**item) for item in data['markers'])
+    violations=['{} {:g}px > 상한 {:g}px ({:g}px 초과)'.format(axis,value,limit,excess)
+                for axis,value,limit,excess in zip(('좌우','상하'),data['actual_abs_xy_px'],
+                                                   data['limit_xy_px'],data['excess_xy_px']) if excess>0]
+    return '{} 탈락 {}회, 마지막 측정 {} | {}'.format(label,record['count'],shifts,', '.join(violations))
+
+
 def _value(value):
     kind = type(value)
     if kind in (int, bool, type(None)):
@@ -164,6 +184,9 @@ def stop_diagnostic(details, guards, readings, origin):
         summary.append(condition)
     if type(vision) is dict and 'longest_valid_streak' in values and 'required_frames' in values:
         summary.append('연속 유효 영상 {}장 / 필요 {}장'.format(values['longest_valid_streak'],values['required_frames']))
+    marker_failures=[(name,r) for name,r in rejections.items() if 'floor_tags' in r]
+    if marker_failures:
+        summary.append(_floor_tag_summary(*max(marker_failures,key=lambda item:item[1]['count'])))
     if repeated is not None:
         summary.append('가장 잦은 영상 탈락 {}회, {}'.format(repeated['count'],_comparison_summary(repeated['decision'])))
     if checks:

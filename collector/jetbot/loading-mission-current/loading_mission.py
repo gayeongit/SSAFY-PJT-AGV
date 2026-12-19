@@ -96,6 +96,8 @@ def pick_from_source(robot, source, dest, emit, selected=None):
             # This also opens a supported cube on the final failure. It must
             # never open a cube whose support cannot be confirmed.
             robot.leave_failed_pick(plan)
+            if source=='warehouse':
+                raise
             if attempt == 2:
                 raise Stop('PICK_RETRY_EXHAUSTED', str(err)) from err
             target = robot.find(source, same=target)

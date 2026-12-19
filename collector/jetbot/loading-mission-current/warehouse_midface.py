@@ -17,6 +17,17 @@ from loading_vision import (projected_tilt_pixels, top_face, warehouse_basis, wa
 
 # Measured closed-axis reference in the local warehouse floor calibration.
 WAREHOUSE_PROBE_CENTER_X_MM = 16.25
+# Shared per-axis tolerance for warehouse grip targets and visual rechecks.
+# Frame jitter, opposing jaw tilt and physical edge clearance are independent.
+GRIP_POSITION_LIMIT_MM = 6.0
+NEAR_PAIRED_LATERAL_MM = 4.0
+OPEN_SIDE_CLEARANCE_MM = 0.1
+CONTACT_TRIM_CLEARANCE_MM = 0.1
+# Choosing a stationary near-cube width probe over chassis realignment
+# requires spare room after narrowing. This is separate from open entry.
+NEAR_PROBE_CLEARANCE_MM = 0.3
+LINKAGE_MIN_FEATURES = 4
+LINKAGE_MIN_INLIER_RATIO = .60
 
 
 def right_jaw_ruler_report(calibration, observation, pose):
@@ -474,16 +485,17 @@ def isolated_face_landmarks(frame,box,camera,tilt):
     return best
 
 
-def centered(observation,isolated_faces=False):
+def centered(observation,isolated_faces=False,*,limit_mm=3.5):
+    """Aim precisely on approach. A stopped trim uses the grip recheck limit."""
     if observation is None:
         return False
     o=observation
-    stable_height=(o['tilt_deg']<=8. and max(abs(v) for v in o['height_mm'])<=3.5 and
+    stable_height=(o['tilt_deg']<=8. and max(abs(v) for v in o['height_mm'])<=limit_mm and
                    np.ptp(o['height_mm'])<=2.8)
     if not stable_height:
         return False
     offsets=o['depth_mm']
-    if abs(o['lateral_mm'])<=2.8 and abs(o['yaw_deg'])<=9. and max(map(abs,offsets))<=3.5:
+    if abs(o['lateral_mm'])<=2.8 and abs(o['yaw_deg'])<=9. and max(map(abs,offsets))<=limit_mm:
         return True
     # Across a 30 mm cube, a 15 degree yaw shifts the two contacts in
     # opposite directions by about 4 mm. Verify both measured contacts,
@@ -541,14 +553,19 @@ def floor_reach_extension(o,available_mm):
     return None
 
 
-def floor_visual_feedback_step(o, minimum_mm, maximum_mm, *, keep_height=False):
+def floor_visual_feedback_step(o, minimum_mm, maximum_mm, *, keep_height=False, remaining_mm=None):
     """Convert the two measured contact errors into one checked arm step."""
     yaw=np.deg2rad(o['yaw_deg'])
     # Move in the calibrated arm plane. A length along the cube's face is
     # not exactly a length along the arm when the faces are slightly turned.
-    advance=float(np.mean(o['depth_mm'])*np.cos(yaw))
+    if remaining_mm is None:
+        advance,down=float(np.mean(o['depth_mm'])*np.cos(yaw)),-float(np.mean(o['height_mm']))
+    else:
+        # Already projected in the arm plane. Keep the raw jaw measurements
+        # for clearance and do not project the calibrated target a second time.
+        advance,down=remaining_mm
     dx=float(np.clip(advance,min(0.,minimum_mm),max(0.,maximum_mm)))
-    dz=0. if keep_height else float(np.clip(.8*np.mean(o['height_mm']),-5.,4.5))
+    dz=0. if keep_height else float(np.clip(-.8*down,-5.,4.5))
     for _ in range(5):
         sideways=o['lateral_mm']-dx*np.sin(yaw)
         clearance=o['open_clearance_mm']+abs(o['lateral_mm'])-abs(sideways)
@@ -634,10 +651,13 @@ def floor_probe_trim(o):
     return dx if abs(dx)<=2.8 and centered(predicted,True) else None
 
 
-MAX_PROBE_TIP_DEPTH_MM = 3.15
-MAX_PROBE_MEAN_DEPTH_MM = 2.0
-MAX_PROBE_TIP_HEIGHT_MM = 2.5
-PAIRED_PROBE_TIP_TOLERANCE_MM = 4.0
+# Keep precise planning independent of the measured grip tolerance.
+PROBE_AIM_DEPTH_MM = 3.15
+PROBE_AIM_HEIGHT_MM = 2.5
+MAX_PROBE_TIP_DEPTH_MM = GRIP_POSITION_LIMIT_MM
+MAX_PROBE_MEAN_DEPTH_MM = GRIP_POSITION_LIMIT_MM
+MAX_PROBE_TIP_HEIGHT_MM = GRIP_POSITION_LIMIT_MM
+PAIRED_PROBE_TIP_TOLERANCE_MM = GRIP_POSITION_LIMIT_MM
 
 
 def in_place_midface_probe_ready(opened,probe_tick):
@@ -661,7 +681,7 @@ def in_place_midface_probe_ready(opened,probe_tick):
                  (mean_depth<=2.1 and max(map(abs,d))<=3. and max(map(abs,h))<=2.1))
     return (remaining>=1.5 and abs(opened['lateral_mm'])<=1.5 and abs(opened['yaw_deg'])<=8.5
             and abs(opened['tilt_deg'])<=6. and max(map(abs,d))<=3.5 and depth_ready
-            and max(map(abs,h))<=MAX_PROBE_TIP_HEIGHT_MM and np.ptp(h)<=1.8)
+            and max(map(abs,h))<=PROBE_AIM_HEIGHT_MM and np.ptp(h)<=1.8)
 
 
 def probe_position_error_ratio(o, *, depth_limit_mm=MAX_PROBE_TIP_DEPTH_MM,
@@ -673,16 +693,16 @@ def probe_position_error_ratio(o, *, depth_limit_mm=MAX_PROBE_TIP_DEPTH_MM,
 
 
 def centered_for_lift(o, *, depth_limit_mm=MAX_PROBE_TIP_DEPTH_MM,
-                      height_limit_mm=MAX_PROBE_TIP_HEIGHT_MM):
+                      height_limit_mm=MAX_PROBE_TIP_HEIGHT_MM, clearance_mm=1.05):
     """Check actual contacts at the probe aperture, not just a reachable pose."""
     return (abs(o['lateral_mm'])<=1.5 and o['tilt_deg']<=8.
-            and abs(o['yaw_deg'])<=10.5 and o['open_clearance_mm']>=1.05
+            and abs(o['yaw_deg'])<=10.5 and o['open_clearance_mm']>=clearance_mm
             and probe_position_error_ratio(o,depth_limit_mm=depth_limit_mm,height_limit_mm=height_limit_mm)<=1.
             and np.ptp(o['height_mm'])<=1.8)
 
 
 def central_in_both_views(opened,probe):
-    """Two measured apertures must place each contact in the central 6 mm."""
+    """Check both pads at both apertures against the shared position limit."""
     if not opened or not probe.get('paired_aperture') or not opened.get('floor_relative'):
         return False
     # A jaw line through the center of a 30 mm cube meets each face
@@ -694,7 +714,7 @@ def central_in_both_views(opened,probe):
                 min(opened['open_clearance_mm'],probe['open_clearance_mm'])<1.5):
             return False
     for obs in (opened,probe):
-        if (max(map(abs,obs['depth_mm']))>3. or max(map(abs,obs['height_mm']))>2.1 or
+        if (max(map(abs,(*obs['depth_mm'],*obs['height_mm'])))>GRIP_POSITION_LIMIT_MM or
                 abs(obs['lateral_mm'])>1.5 or obs['open_clearance_mm']<1.05 or
                 obs['tilt_deg']>8. or np.ptp(obs['height_mm'])>1.8):
             return False
@@ -703,16 +723,15 @@ def central_in_both_views(opened,probe):
 
 
 def far_midface_contact(opened,probe):
-    """Two views of a 30 mm cube, with both probe contacts in its central 6 mm."""
+    """Check both far-cube contacts at two apertures."""
     if not opened or not opened.get('floor_relative') or not probe.get('paired_aperture'):
         return False
     for o in (opened,probe):
         if (abs(o['yaw_deg'])>9. or o['tilt_deg']>6. or abs(o['lateral_mm'])>1.5
-                or o['open_clearance_mm']<1.3 or max(map(abs,o['depth_mm']))>3.8
-                or max(map(abs,o['height_mm']))>2.6):
+                or o['open_clearance_mm']<1.3 or
+                max(map(abs,(*o['depth_mm'],*o['height_mm'])))>GRIP_POSITION_LIMIT_MM):
             return False
-    return (max(map(abs,probe['depth_mm']))<=3. and max(map(abs,probe['height_mm']))<=2. and
-            abs(opened['yaw_deg']-probe['yaw_deg'])<=2. and
+    return (abs(opened['yaw_deg']-probe['yaw_deg'])<=2. and
             all(np.max(np.abs(np.subtract(opened[k],probe[k])))<=2. for k in ('depth_mm','height_mm')))
 
 
@@ -737,15 +756,18 @@ def confirmed_after_retreat(opened,probe):
 def _measured_side_grip(opened,probe,*,wider):
     if opened is None or (probe is not None and not probe.get('paired_aperture')):
         return False
+    # Free space is required on approach. A narrowed pad can touch the face.
+    if not opened.get('open_clearance_mm',0.)>=OPEN_SIDE_CLEARANCE_MM:
+        return False
     samples=(opened,) if probe is None else (opened,probe)
-    lateral_limit_mm=3.0 if wider else 1.85
+    lateral_limit_mm=NEAR_PAIRED_LATERAL_MM if wider else 1.85
     for o in samples:
         if (not o.get('floor_relative') or 'jaw_ends_mm' not in o or
                 len(o['depth_mm'])!=2 or len(o['height_mm'])!=2 or
                 not np.all(np.isfinite([*o['depth_mm'],*o['height_mm'],o['lateral_mm'],
                                         o['yaw_deg'],o['tilt_deg'],o['open_clearance_mm']])) or
                 np.ptp(o['height_mm'])>2.3 or abs(o['lateral_mm'])>lateral_limit_mm or
-                abs(o['yaw_deg'])>10.5 or abs(o['tilt_deg'])>7.5 or o['open_clearance_mm']<1.3):
+                abs(o['yaw_deg'])>10.5 or abs(o['tilt_deg'])>7.5):
             return False
         if wider:
             # Measure each tip from the center of the face it contacts.
@@ -782,12 +804,10 @@ def confirmed_paired_probe_close(opened,probe):
 
 
 def confirmed_middle_after_trim(opened,probe):
-    # The nominal target stays unchanged. After a trim, two verified
-    # apertures can independently place all four samples in the central
-    # quarter of a 30 mm side, without asking for another sub-mm correction.
+    # Both apertures must independently satisfy the grip position limit.
     if not reachable_side_grip(opened,probe):
         return False
-    return (all(max(map(abs,o['depth_mm']))<=3.5 and max(map(abs,o['height_mm']))<=3.75
+    return (all(max(map(abs,(*o['depth_mm'],*o['height_mm'])))<=GRIP_POSITION_LIMIT_MM
                 and np.ptp(o['height_mm'])<=1.45 and abs(o['lateral_mm'])<=1.05
                 and abs(o['yaw_deg'])<=8.5 and o['open_clearance_mm']>=1.6
                 for o in (opened,probe))
@@ -816,6 +836,8 @@ def confirmed_side_grip_attempt(opened,probe,*,clearance_mm,lateral_mm,lateral_a
     """Allow a grip attempt with consistent, measured offsets on both faces."""
     if opened is None or not probe.get('paired_aperture'):
         return False
+    if opened.get('open_clearance_mm',0.)<clearance_mm:
+        return False
     for o in (opened,probe):
         if (not o.get('floor_relative') or 'jaw_ends_mm' not in o or
                 not np.all(np.isfinite([*o['depth_mm'],*o['height_mm'],o['lateral_mm'],
@@ -823,15 +845,12 @@ def confirmed_side_grip_attempt(opened,probe,*,clearance_mm,lateral_mm,lateral_a
                 len(o['depth_mm'])!=2 or len(o['height_mm'])!=2 or
                 max(map(abs,o['depth_mm']))>4.2 or max(map(abs,o['height_mm']))>4.0 or
                 np.ptp(o['height_mm'])>1.8 or abs(o['lateral_mm'])>lateral_mm or
-                abs(o['yaw_deg'])>9. or abs(o['tilt_deg'])>6. or o['open_clearance_mm']<clearance_mm):
+                abs(o['yaw_deg'])>9. or abs(o['tilt_deg'])>6.):
             return False
     return (abs(opened['yaw_deg']-probe['yaw_deg'])<=2. and
             abs(opened['lateral_mm']-probe['lateral_mm'])<=lateral_agreement_mm and
             all(np.max(np.abs(np.subtract(opened[k],probe[k])))<=1.5
                 for k in ('depth_mm','height_mm')))
-
-
-NEAR_PAIRED_LATERAL_MM = 3.0
 
 
 def near_side_probe_window(opened,probe_tick,*,lateral_mm=NEAR_PAIRED_LATERAL_MM):
@@ -846,7 +865,7 @@ def near_side_probe_window(opened,probe_tick,*,lateral_mm=NEAR_PAIRED_LATERAL_MM
         return None
     tick=opened['jaw_tick']
     # Account for the worst observed width, not just the commanded width.
-    minimum=int(np.ceil(tick-2.*(opened['open_clearance_mm']-.5)/WAREHOUSE_JAW_MM_PER_TICK))
+    minimum=int(np.ceil(tick-2.*(opened['open_clearance_mm']-NEAR_PROBE_CLEARANCE_MM)/WAREHOUSE_JAW_MM_PER_TICK))
     if not 466<=tick<=478 or not minimum<=probe_tick<=tick-8:
         return None
     return minimum
@@ -856,7 +875,7 @@ def confirmed_near_side_probe(opened,probe,*,lateral_mm=NEAR_PAIRED_LATERAL_MM):
     # Slight aperture asymmetry shifts the inferred center, even when the
     # two actual side contacts barely change. Require independent depth and
     # height agreement before permitting the larger center-estimate spread.
-    return (confirmed_side_grip_attempt(opened,probe,clearance_mm=.5,lateral_mm=lateral_mm,lateral_agreement_mm=1.2)
+    return (confirmed_side_grip_attempt(opened,probe,clearance_mm=OPEN_SIDE_CLEARANCE_MM,lateral_mm=lateral_mm,lateral_agreement_mm=1.2)
             and abs(opened['yaw_deg']-probe['yaw_deg'])<=1.2
             and all(max(np.hypot(o['depth_mm'],o['height_mm']))<=5. for o in (opened,probe))
             and all(np.max(np.abs(np.subtract(opened[key],probe[key])))<=1.
@@ -865,7 +884,8 @@ def confirmed_near_side_probe(opened,probe,*,lateral_mm=NEAR_PAIRED_LATERAL_MM):
 
 def floor_contact_trim_for_lift(o):
     """Propose an open-jaw trim that would put both contacts inside lift limits."""
-    if not o.get('floor_relative') or o['open_clearance_mm']<1.05 or abs(o['yaw_deg'])>10.5:
+    if (not o.get('floor_relative') or not o['open_clearance_mm']>=CONTACT_TRIM_CLEARANCE_MM
+            or abs(o['yaw_deg'])>10.5):
         return None
     preferred=floor_probe_trim(o)
     height=float(np.mean(o['height_mm']))
@@ -882,6 +902,7 @@ def floor_contact_trim_for_lift(o):
         # correction at the tolerance boundary can disappear in joint play.
         choices=((0.,nominal,np.sign(nominal)*1.1,np.sign(nominal)*.65) if nominal<0. else
                  (0.,np.sign(nominal)*.65,np.sign(nominal)*1.1,nominal))
+    fallback=None
     for dx in choices:
         # If both measured tips overshot in depth, a short retreat is clear
         # of the cube. Keep the smaller bound for any movement toward it.
@@ -891,17 +912,23 @@ def floor_contact_trim_for_lift(o):
         lateral=float(o['lateral_mm']-dx*np.sin(theta))
         predicted=dict(o,depth_mm=(np.asarray(o['depth_mm'])-dx/np.cos(theta)).tolist(),
                        height_mm=(np.asarray(o['height_mm'])-dz).tolist(),lateral_mm=lateral,
-                       open_clearance_mm=o['open_clearance_mm']+abs(o['lateral_mm'])-abs(lateral))
-        if centered_for_lift(predicted):
+                       open_clearance_mm=o['open_clearance_mm']+(abs(o['lateral_mm'])-abs(lateral)))
+        if centered_for_lift(predicted,depth_limit_mm=PROBE_AIM_DEPTH_MM,height_limit_mm=PROBE_AIM_HEIGHT_MM,
+                             clearance_mm=CONTACT_TRIM_CLEARANCE_MM):
             return dx,dz
-    return None
+        # Retain a bounded correction when it brings an out-of-band tip
+        # inside the accepted range but cannot reach the precision aim.
+        if (fallback is None and probe_position_error_ratio(o)>1.
+                and centered_for_lift(predicted,clearance_mm=CONTACT_TRIM_CLEARANCE_MM)):
+            fallback=(dx,dz)
+    return fallback
 
 
 def floor_lateral_trim_for_lift(o,opened=None):
     """A small sideways miss with depth and height already recoverable."""
     clear=(o['open_clearance_mm']>=.65 or
            o.get('paired_aperture') and opened is not None and opened.get('floor_relative') and
-           opened['open_clearance_mm']>=1.35 and o['open_clearance_mm']>=.20)
+           opened['open_clearance_mm']>=OPEN_SIDE_CLEARANCE_MM and o['open_clearance_mm']>=CONTACT_TRIM_CLEARANCE_MM)
     if (o.get('floor_relative') and 1.5<abs(o['lateral_mm'])<=3.2 and
             abs(o['yaw_deg'])<=8. and clear and
             max(map(abs,o['depth_mm']))<=3.8 and max(map(abs,o['height_mm']))<=3.):
@@ -937,7 +964,7 @@ def jaw_tip_reference(frame, points, aperture, *, predicted_sides=()):
         mask=((up>=uplow)&(up<=uphigh)&(abs(out-.64*up)<=width)&
               (hsv[y0:y1,x0:x1,1]<=102)&(gray>=73)).astype('uint8')
         features=cv2.goodFeaturesToTrack(gray,18,.018,4.,mask=mask,blockSize=5)
-        if features is None or len(features)<5:
+        if features is None or len(features)<LINKAGE_MIN_FEATURES:
             return points,patches,aperture,None
         links.append(features+np.float32([x0,y0]))
     return points,patches,aperture,(mono,links)
@@ -1071,7 +1098,7 @@ def _linkage_tip_pair(frame,box,tick,previous,visible_pair=None,*,open_recheck=F
         s=slice(offset,offset+len(features))
         offset=s.stop
         valid=consistent[s]
-        if np.count_nonzero(valid)<5:
+        if np.count_nonzero(valid)<LINKAGE_MIN_FEATURES:
             return None
         a,b=source[s][valid],moved[s][valid]
         model,inliers=cv2.estimateAffinePartial2D(a,b,method=cv2.RANSAC,ransacReprojThreshold=1.15)
@@ -1081,7 +1108,7 @@ def _linkage_tip_pair(frame,box,tick,previous,visible_pair=None,*,open_recheck=F
         count=int(chosen.sum())
         scale=float(np.hypot(*model[:,0]))
         turn=float(np.degrees(np.arctan2(model[1,0],model[0,0])))
-        if (count<5 or count/len(a)<.70 or np.ptp(a[chosen,:,1])<15.
+        if (count<LINKAGE_MIN_FEATURES or count/len(a)<LINKAGE_MIN_INLIER_RATIO or np.ptp(a[chosen,:,1])<15.
                 or not .92<=scale<=1.08 or abs(turn)>9.):
             return None
         guess=model@np.r_[p,1.]
@@ -1105,7 +1132,7 @@ def _linkage_tip_pair(frame,box,tick,previous,visible_pair=None,*,open_recheck=F
                 direct=None
         keep.append(direct is not None)
         tip_guesses.append(direct if direct is not None else tuple(float(v) for v in guess))
-        reports.append(dict(side=('left','right')[i],features=count,turn_deg=round(turn,2),
+        reports.append(dict(side=('left','right')[i],features=count,tracked=len(a),inlier_ratio=count/len(a),turn_deg=round(turn,2),
                             scale=round(scale,3),inward_px=round(float(inward),2),shift_px=shift.round(2).tolist(),
                             predicted_tip_px=guess.round(2).tolist(),screw_visible=direct is not None))
     # Excluding the measured opening change, both shafts should move
@@ -1431,7 +1458,7 @@ def angled_jaw_room(top_deg, floor_deg, tick, offset_mm, *, minimum_mm, measured
     """Envelope of a 30 mm square along the closing axis, including both corners."""
     if (not np.all(np.isfinite([top_deg,floor_deg,tick,offset_mm,minimum_mm])) or
             not 465<=tick<=WAREHOUSE_MAX_OPEN_TICK or abs(top_deg-floor_deg)>4. or
-            max(abs(top_deg),abs(floor_deg))>43. or minimum_mm<.5):
+            max(abs(top_deg),abs(floor_deg))>43. or minimum_mm<OPEN_SIDE_CLEARANCE_MM):
         return None
     angle=np.deg2rad(max(abs(top_deg),abs(floor_deg)))
     span=float(30.*(np.cos(angle)+np.sin(angle)))
@@ -1465,8 +1492,9 @@ def angled_contact_ready(o):
     # Both contact points must still be well inside their own side faces.
     depth,height=np.asarray(o['depth_mm']),np.asarray(o['height_mm'])
     return bool(depth.shape==height.shape==(2,) and np.all(np.isfinite([depth,height]))
-                and abs(depth.mean())<=2.5 and max(abs(height))<=4. and np.ptp(height)<=2.8
-                and max(np.hypot(depth,height))<=10. and o['open_clearance_mm']>=.5)
+                and abs(depth.mean())<=GRIP_POSITION_LIMIT_MM and max(abs(height))<=GRIP_POSITION_LIMIT_MM
+                and np.ptp(height)<=2.8
+                and max(np.hypot(depth,height))<=10. and o['open_clearance_mm']>=OPEN_SIDE_CLEARANCE_MM)
 
 
 def anchored_floor_reference(frame,box,camera,tilt,*,angled=False):
