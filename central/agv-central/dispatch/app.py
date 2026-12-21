@@ -9,6 +9,7 @@ from fastapi import Body, Depends, FastAPI, Header, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import chat
 from . import records as rec
 from .domain import Conflict, Store, require
 
@@ -188,6 +189,24 @@ def create_app(data_dir='data', max_age=15, tokens=None, clock=None):
     @app.get('/api/v1/records/runs')
     def records_runs(since: Optional[float] = Since, until: Optional[float] = Until, limit: int = Limit, _=Depends(reader)):
         return rec.runs(store, since, until, limit)
+
+    app.state.llm_post = chat._post      # tests swap in a fake model
+
+    @app.post('/api/v1/chat')
+    def records_chat(body: dict = Body(...), _=Depends(reader)):
+        # 12/21: operation-records chatbot. Read-only tools only; numbers come from records.py, not the model.
+        history = body.get('messages')
+        require(isinstance(history, list) and 0 < len(history) <= 20, '대화 형식 오류', status=422)
+        for m in history:
+            require(isinstance(m, dict) and m.get('role') in ('user', 'assistant') and isinstance(m.get('content'), str)
+                    and 0 < len(m['content']) <= 1000, '대화 형식 오류', status=422)
+        require(history[-1]['role'] == 'user', '마지막은 질문이어야 합니다.', status=422)
+        return chat.answer(store, data_dir, history, clock=store.clock, post=app.state.llm_post)
+
+    @app.get('/api/v1/chat/model')
+    def records_chat_model(_=Depends(reader)):
+        cfg = chat.settings(data_dir)
+        return dict(provider=cfg['provider'], model=cfg['model'], url=cfg['url'])
 
     @app.get('/api/v1/records/photos')
     def records_photos(since: Optional[float] = Since, until: Optional[float] = Until,
