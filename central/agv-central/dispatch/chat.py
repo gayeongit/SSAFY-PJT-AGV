@@ -41,7 +41,9 @@ GUIDE = {
     '실패 이유 뜻': '블록 못 찾음: 칸에서 요청한 색 블록을 카메라로 찾지 못함. 팔이 안 닿음: 블록이 팔 최대 거리(약 200mm)보다 멂. '
                '못 집음: 블록은 보였지만 집지 못함. 집었는데 빈손: 집게를 닫았는데 블록이 없음. 조준 실패: 팔을 맞추다 블록을 놓침. '
                '한 바퀴 실패: 한 바퀴를 도는 동안 요청한 블록을 하나도 집지 못함.',
-    'QA 지표 뜻': '집기 성공률 = 집기 성공 ÷ 집기 시도(정지로 중단된 시도 제외). 작업 완료율 = 완료 ÷ 끝난 작업. '
+    'QA 지표 뜻': '집기 성공률은 블록 하나를 집으려고 한 횟수 중 집은 비율이다(집기 성공 ÷ 집기 시도, 정지로 중단된 시도 제외). '
+               '전체 성공률(작업 완료율)은 등록한 작업이 끝까지 완료된 비율이다(완료 ÷ 끝난 작업). '
+               '그래서 집기에 몇 번 실패해도 다시 집어 작업을 끝내면 작업은 완료로 센다. '
                '사람 개입 없이 완료 = 멈춤 없이 완료한 작업 비율. 평균 작업 시간 = 완료한 작업의 시작부터 끝까지 평균.',
 }
 
@@ -181,7 +183,7 @@ class Tools:
         sm = rec.summary(self.store, since)['jobs']
         recent = rec.jobs(self.store, since, limit=5)['jobs']
         return {'기간': label, '작업 수': sm['total'], '완료': sm['completed'], '중단': sm['ended'], '진행 중': sm['open'],
-                '작업 완료율': _pct(sm['completion_rate']), '사람 개입 없이 완료': '%d개 (%s)' % (sm['unattended'], _pct(sm['unattended_rate'])),
+                '작업 완료율(전체 성공률)': _pct(sm['completion_rate']), '사람 개입 없이 완료': '%d개 (%s)' % (sm['unattended'], _pct(sm['unattended_rate'])),
                 '평균 작업 시간': _dur(sm['avg_duration_s']), '블록당 평균 시간': _dur(sm['avg_block_s']),
                 '최근 작업': ['%s 시작 · %s · %s · 블록 %d/%d · 멈춤 %d회' % (
                     _hm(j['started']), STATUS.get(j['status'], j['status']), _dur(j['duration_s']), j['placed'],
@@ -232,7 +234,7 @@ KO_COLORS = {'빨강': 'red', '빨간': 'red', '파랑': 'blue', '파란': 'blue
              '주황': 'orange', '노랑': 'yellow', '노란': 'yellow'}
 CONTROL_ANSWER = '장비 제어(작업 등록·시작·정지·재개)는 할 수 없어요. 운영 화면이나 LCD에서 해 주세요.'
 CONTROL = re.compile(r'(시작|정지|멈춰|멈추|중지|재개|취소|이어서|등록|출발|가져와|옮겨|움직여)\S*\s*(해|해줘|해 줘|시켜|하자|해라|해주세요|부탁|좀)')
-HOW = ('어떻게', '방법', '뜻', '의미', '뭐야', '무슨', '순서', '알려줘 방법')
+HOW = ('어떻게', '방법', '뜻', '의미', '뭐야', '무슨', '순서', '알려줘 방법', '달라', '다른', '다르', '차이', '뭐가')
 
 
 def _has(q, *words):
@@ -242,7 +244,9 @@ def _has(q, *words):
 def route(question):
     """Sort a question with keywords. Returns ('control', []), ('tools', [(name, args)]) or ('model', [])."""
     q = question.replace(' ', '')
-    period = 'hour' if _has(q, '1시간', '한시간', '방금') else 'all' if _has(q, '전체', '지금까지', '누적', '모든') else 'today'
+    # '전체 성공률' means all stations, not all time: only these words widen the period
+    period = ('hour' if _has(q, '1시간', '한시간', '방금') else 'today' if '오늘' in q
+              else 'all' if _has(q, '전체기간', '전체기록', '지금까지', '누적', '모든기록', '처음부터') else 'today')
     station = next((v for k, v in KO_COLORS.items() if k + '칸' in q or k + '색칸' in q), None)
     how = _has(q, *[h.replace(' ', '') for h in HOW])
     if CONTROL.search(question) and not how and '?' not in question:
@@ -252,7 +256,7 @@ def route(question):
             return 'tools', [('get_guide', {'topic': '실행 순서'})]
         if _has(q, '재개', '다시', '이어', '멈췄', '멈추면', '정지되'):
             return 'tools', [('get_guide', {'topic': '멈춤 후 재개'})]
-        if _has(q, '지표', '성공률', '완료율', '계산'):
+        if _has(q, '지표', '성공률', '완료율', '계산', '개입'):
             return 'tools', [('get_guide', {'topic': 'QA 지표 뜻'})]
         if _has(q, '실패', '이유', '못찾', '안닿', '빈손', '조준'):
             return 'tools', [('get_guide', {'topic': '실패 이유 뜻'})]
@@ -261,13 +265,17 @@ def route(question):
         return 'tools', [('get_jobs', {'period': period}), ('get_pick_stats', {'period': period}), ('get_pauses', {'period': period})]
     if '사진' in q:
         calls.append(('get_photos', {'period': period, 'count': 3 if _has(q, '사진들', '전부', '모두', '최근사진') else 1}))
-    if _has(q, '집기', '집은', '집었', '성공률', '실패', '못집', '못찾', '안닿', '거리', '빈손') and '완료율' not in q:
+    # 12/21: '성공률' alone is ambiguous (pick success vs. whole jobs): give both, each named
+    # '전체 성공률' = whole jobs (작업 완료율), as the team uses it
+    vague_rate = '성공률' in q and not _has(q, '집기', '집은', '작업', '전체')
+    if (_has(q, '집기', '집은', '집었', '실패', '못집', '못찾', '안닿', '거리', '빈손') or vague_rate) and '완료율' not in q:
         if not calls:
             args = {'period': period}
             if station:
                 args['station'] = station
             calls.append(('get_pick_stats', args))
-    if _has(q, '완료율', '작업시간', '평균시간', '걸린시간', '작업수', '몇개', '작업몇', '사람개입', '작업기록', '오늘작업', '작업은'):
+    if vague_rate or _has(q, '완료율', '작업성공', '전체성공', '작업시간', '평균시간', '걸린시간', '작업수', '몇개', '작업몇', '사람개입', '작업기록',
+                          '오늘작업', '작업은'):
         calls.append(('get_jobs', {'period': period}))
     if _has(q, '멈춘', '멈춤', '멈췄', '정지횟수', '재개까지', '끊김', '끊겼'):
         calls.append(('get_pauses', {'period': period}))
@@ -308,7 +316,9 @@ def _post(url, body, key, timeout):
 
 
 def _strip_think(text):
-    return re.sub(r'<think>.*?</think>', '', text or '', flags=re.S).strip()
+    text = re.sub(r'<think>.*?</think>', '', text or '', flags=re.S).strip()
+    # the model sometimes echoes the prompt's label: "[조회 결과]에 따르면, ..." -> "..."
+    return re.sub(r'^\[?조회 결과\]?(에 따르면|에 의하면|를 보면|에서)?[,:]?\s*', '', text).strip()
 
 
 def _text_calls(text):

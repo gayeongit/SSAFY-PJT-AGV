@@ -84,6 +84,12 @@ def test_routing_table():
     for q, calls in cases.items():
         assert chat.route(q) == ('tools', calls), q
     assert chat.route('전체 기록 요약해줘')[1][0] == ('get_jobs', {'period': 'all'})
+    # '성공률' alone: both numbers, each named; '집기'/'작업' picks one; '뭐가 달라' explains
+    assert chat.route('오늘 전체 성공률') == ('tools', [('get_jobs', {'period': 'today'})])      # whole jobs
+    assert chat.route('성공률 어때?') == ('tools', [('get_pick_stats', {'period': 'today'}), ('get_jobs', {'period': 'today'})])
+    assert chat.route('작업 성공률은?') == ('tools', [('get_jobs', {'period': 'today'})])
+    assert chat.route('집기 성공률이랑 전체 성공률이랑 뭐가 달라') == ('tools', [('get_guide', {'topic': 'QA 지표 뜻'})])
+    assert chat._strip_think('[조회 결과]에 따르면 오늘 집기 성공률은 68.2%입니다.') == '오늘 집기 성공률은 68.2%입니다.'
     assert chat.route('안녕') == ('model', [])
 
 
