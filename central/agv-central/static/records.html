@@ -10,9 +10,30 @@ table{margin:8px 0 0;font-size:13px}td,th{padding:7px 4px;white-space:nowrap}td.
 .fails{display:grid;gap:10px;margin-top:8px}
 .fail{display:flex;gap:14px;align-items:center;border-top:1px solid #e3e7ee;padding-top:10px;font-size:13px}
 .fail .what{min-width:190px}.fail img{height:84px;border-radius:6px;cursor:zoom-in;background:#eef1f5;min-width:60px}
-#viewer{position:fixed;inset:0;background:rgba(0,0,0,.8);display:none;align-items:center;justify-content:center;cursor:zoom-out}
+#viewer{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.8);display:none;align-items:center;justify-content:center;cursor:zoom-out}
 #viewer img{max-width:94vw;max-height:94vh;min-width:min(640px,94vw)}
 @media(max-width:760px){.cards{grid-template-columns:1fr 1fr}}
+#chat-open{position:fixed;right:24px;bottom:24px;width:58px;height:58px;border-radius:50%;border:0;background:#24408e;color:#fff;
+  font-size:15px;font-weight:600;box-shadow:0 6px 18px rgba(20,40,90,.28);cursor:pointer;z-index:20}
+#chat{position:fixed;right:24px;bottom:94px;width:min(380px,calc(100vw - 32px));height:min(560px,calc(100vh - 120px));display:none;
+  flex-direction:column;background:#fff;border-radius:14px;box-shadow:0 12px 36px rgba(20,40,90,.22);overflow:hidden;z-index:20;font-size:14px}
+#chat.open{display:flex}
+#chat .head{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;background:#24408e;color:#fff}
+#chat .head small{opacity:.75;font-size:12px}#chat .head button{background:none;border:0;color:#fff;font-size:20px;cursor:pointer;padding:0 4px}
+#chat-log{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:10px;background:#f6f8fb}
+.msg{max-width:86%;padding:9px 12px;border-radius:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
+.msg.me{align-self:flex-end;background:#24408e;color:#fff;border-bottom-right-radius:4px}
+.msg.ai{align-self:flex-start;background:#fff;border:1px solid #e3e7ee;border-bottom-left-radius:4px}
+.msg.err{border-color:#f0c4cb;color:#b1283c}
+.msg .meta{display:block;margin-top:6px;font-size:11.5px;color:#7a8494}
+.msg .pics{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.msg .pics img{height:64px;border-radius:6px;cursor:zoom-in;background:#eef1f5;min-width:48px}
+.msg .pic-cap{font-size:12px;color:#5b6575;margin-top:6px}
+#chat-chips{display:flex;flex-wrap:wrap;gap:6px}#chat-chips button{border:1px solid #c9d3e6;background:#fff;color:#24408e;border-radius:16px;
+  padding:5px 10px;font-size:12.5px;cursor:pointer}
+#chat form{display:flex;gap:6px;padding:10px;border-top:1px solid #e3e7ee}
+#chat input{flex:1;padding:9px 10px;border:1px solid #c9d3e6;border-radius:8px;font-size:14px}
+#chat form button{background:#24408e;color:#fff;border:0;border-radius:8px;padding:0 14px;cursor:pointer;white-space:nowrap}
+#chat form button:disabled{opacity:.5;cursor:default}
 </style></head>
 <body><header><div class="between"><h1>운영 기록 확인</h1><a class="link-button" href="/">← 운영 화면</a></div><p>개발용 · 라즈베리파이 기록 DB를 그대로 보여 줍니다 · 5초마다 새로고침</p>
 <form id="connect-form"><label>연결 키 (운영자 또는 조회용) <input id="key" type="password" autocomplete="off" required></label><button>연결</button>
@@ -37,7 +58,15 @@ table{margin:8px 0 0;font-size:13px}td,th{padding:7px 4px;white-space:nowrap}td.
 <section><h2>연결 끊김</h2><table><thead><tr><th>로봇</th><th>끊김</th><th>다시 연결</th><th>시간</th></tr></thead><tbody id="links"></tbody></table></section>
 <section><h2>실행 (주행 폴더)</h2><table><thead><tr><th>시작</th><th>끝난 이유</th><th>시간</th><th>집기</th><th>주행 폴더</th></tr></thead><tbody id="runs"></tbody></table></section>
 </div>
-</main><div id="viewer"><img alt="실패 사진 크게 보기"></div>
+</main>
+<button id="chat-open" title="운영 기록 도우미" aria-label="운영 기록 도우미 열기">AI</button>
+<div id="chat" role="dialog" aria-label="운영 기록 도우미">
+  <div class="head"><div><strong>운영 기록 도우미</strong><br><small id="chat-model">로컬 LLM</small></div><button id="chat-close" aria-label="닫기">×</button></div>
+  <div id="chat-log"><div class="msg ai">운영 기록을 물어보세요. 기록에 있는 숫자로만 답합니다. 장비 제어는 운영 화면에서 하세요.
+<div id="chat-chips"><button>오늘 집기 성공률은?</button><button>최근 실패 원인 알려줘</button><button>마지막 실패 사진 보여줘</button><button>지금 상태는?</button></div></div></div>
+  <form id="chat-form"><input id="chat-input" maxlength="300" placeholder="예: 오늘 몇 번 멈췄어?" autocomplete="off"><button>보내기</button></form>
+</div>
+<div id="viewer"><img alt="실패 사진 크게 보기"></div>
 <footer>API: /api/v1/records/summary · jobs · picks · pauses · links · runs · photos (since, until = 초 단위 시각)</footer>
 <script>
 const $=id=>document.getElementById(id);
@@ -100,6 +129,39 @@ async function refresh(){
     rows('runs',r.rows,x=>`<tr><td>${clock(x.started)}</td><td>${x.end_reason?END[x.end_reason]||esc(x.end_reason):'진행 중'}${x.resumed?' (재개)':''}</td><td>${dur(x.duration_s)}</td><td>${x.picks}</td><td class="muted">${esc(x.drive_dirs.join(', '))}</td></tr>`,'실행 기록 없음');
   }catch(e){$('connection').textContent='연결 실패: '+e.message;$('connection').className='error';}
 }
+// 12/21: operation-records chatbot (read-only tools on the server, local LLM)
+const chatHistory=[];let chatBusy=false;
+function chatAdd(cls,html){const d=document.createElement('div');d.className='msg '+cls;d.innerHTML=html;$('chat-log').appendChild(d);
+  $('chat-log').scrollTop=$('chat-log').scrollHeight;return d;}
+async function chatModel(){if(!key)return;try{const r=await fetch('/api/v1/chat/model',{headers:{Authorization:'Bearer '+key}});
+  if(r.ok){const m=await r.json();$('chat-model').textContent=m.model+(m.provider==='ollama'?' · 로컬 LLM':' · 외부 API');}}catch{}}
+async function chatAsk(text){
+  text=text.trim();if(!text||chatBusy)return;
+  if(!key){chatAdd('ai err','위쪽 연결 키를 먼저 넣어 주세요.');return;}
+  chatBusy=true;$('chat-form').querySelector('button').disabled=true;$('chat-input').value='';
+  chatAdd('me',esc(text));chatHistory.push({role:'user',content:text});
+  const wait=chatAdd('ai','답을 만드는 중… 0초');const t0=Date.now();
+  const tick=setInterval(()=>{wait.textContent='답을 만드는 중… '+Math.round((Date.now()-t0)/1000)+'초';},1000);
+  try{
+    const r=await fetch('/api/v1/chat',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
+      body:JSON.stringify({messages:chatHistory.slice(-8)})});
+    const body=await r.json();if(!r.ok)throw new Error(body.message||('오류 '+r.status));
+    chatHistory.push({role:'assistant',content:body.answer});
+    let html=esc(body.answer);
+    for(const g of body.photos||[]){
+      html+=`<div class="pic-cap">${clock(g.ts)} · ${COLORS[g.station]||esc(g.station||'-')} 칸 · ${g.kind==='lap_fail'?'한 바퀴 실패':esc(pick(g.reason_code))}</div>
+        <div class="pics">${g.photos.map(x=>`<img data-photo="${x.id}" alt="실패 사진">`).join('')}</div>`;}
+    html+=`<span class="meta">${body.tools.length?'조회: '+body.tools.map(esc).join(' · ')+' · ':''}${body.seconds}초</span>`;
+    wait.innerHTML=html;
+    wait.querySelectorAll('img[data-photo]').forEach(async img=>{img.src=await photo(img.dataset.photo);});
+  }catch(e){wait.classList.add('err');wait.textContent=e.message;chatHistory.pop();}
+  finally{clearInterval(tick);chatBusy=false;$('chat-form').querySelector('button').disabled=false;$('chat-log').scrollTop=$('chat-log').scrollHeight;}
+}
+$('chat-open').onclick=()=>{$('chat').classList.toggle('open');if($('chat').classList.contains('open')){chatModel();$('chat-input').focus();}};
+$('chat-close').onclick=()=>$('chat').classList.remove('open');
+$('chat-form').onsubmit=e=>{e.preventDefault();chatAsk($('chat-input').value);};
+$('chat-chips').onclick=e=>{if(e.target.tagName==='BUTTON')chatAsk(e.target.textContent);};
+$('chat-log').onclick=e=>{if(e.target.tagName==='IMG'&&e.target.src){$('viewer').querySelector('img').src=e.target.src;$('viewer').style.display='flex';}};
 $('connect-form').onsubmit=e=>{e.preventDefault();key=$('key').value.trim();try{localStorage.setItem('agv-records-key',key);}catch{}refresh();};
 $('period').onchange=refresh;
 refresh();setInterval(refresh,5000);

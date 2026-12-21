@@ -102,6 +102,16 @@ slot+attempt가 과거인 결과는 거절한다.
 
 멈춤 `reason_code`: `user_stop`, `link_lost`, `server_restart`, `reconnect`, `lap_fail`, `carrying`, `stock_shortage`, `stock_unknown`, `not_ready`, `robot_error`, `other`.
 
+## 운영 기록 챗봇 (12/21)
+
+| 요청 | 역할 | 하는 일 |
+|---|---|---|
+| POST /api/v1/chat | operator, viewer | `{"messages": [{"role": "user", "content": "오늘 집기 성공률은?"}]}` (최근 대화 포함 최대 20개, 1개 1000자). 답: `answer`, `tools`(조회한 것), `photos`(실패 사진 묶음), `model`, `seconds`, `routed`(`code`·`model`·`control`) |
+| GET /api/v1/chat/model | operator, viewer | 연결된 LLM (`provider`, `model`, `url`) |
+
+조회 함수(읽기 전용): `get_status`, `get_jobs`, `get_pick_stats`, `get_pauses`, `get_photos`, `get_guide`. 제어 함수는 없습니다.
+LLM 서버에 못 붙으면 503 `llm_unavailable`, 다른 질문에 답하는 중이면 429 `busy`. 설정: `data/live/llm.json` 또는 환경 변수 `AGV_LLM_PROVIDER`·`AGV_LLM_URL`·`AGV_LLM_MODEL`·`AGV_LLM_KEY`.
+
 ## 상태와 장애
 
 작업: running → completed. 실패·정지는 paused, 종료는 ended. 12/02부터 '시작 대기(queued)' 상태와 `start` 명령은 없음. `/state` 의 `job` 이 지금 작업(없으면 직전 작업), `start_blockers` 가 새 작업 시작·재개를 막는 이유.
