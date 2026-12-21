@@ -29,7 +29,7 @@ table{margin:8px 0 0;font-size:13px}td,th{padding:7px 4px;white-space:nowrap}td.
 <div>연결 끊김<strong id="m-link">-</strong><span class="muted" id="m-link-n"></span></div>
 <div>집기 실패 이유<strong id="m-reason" style="font-size:15px">-</strong></div>
 </div></section>
-<section><h2>작업</h2><table><thead><tr><th>시작</th><th>상태</th><th>걸린 시간</th><th>블록</th><th>멈춤</th><th>마지막 사유</th></tr></thead><tbody id="jobs"></tbody></table></section>
+<section><h2>작업</h2><table><thead><tr><th>시작</th><th>상태</th><th>걸린 시간</th><th>블록</th><th>멈춤</th><th>멈춤·중단 사유</th></tr></thead><tbody id="jobs"></tbody></table></section>
 <section><h2>집기 시도</h2><p class="muted" id="by-station"></p><table><thead><tr><th>시각</th><th>칸</th><th>찾던 색</th><th>결과</th><th>이유</th><th>과정</th><th>걸린 시간</th></tr></thead><tbody id="picks"></tbody></table></section>
 <section><h2>실패 사진</h2><div class="fails" id="fails"></div></section>
 <section><h2>멈춤</h2><table><thead><tr><th>멈춘 시각</th><th>원인</th><th>이유</th><th>재개</th><th>멈춰 있던 시간</th><th>내용</th></tr></thead><tbody id="pauses"></tbody></table></section>
@@ -91,7 +91,7 @@ async function refresh(){
     $('m-resume').textContent=dur(s.pauses.avg_resume_s);
     $('m-link').textContent=s.links.count+'회';$('m-link-n').textContent=s.links.count?'합계 '+dur(s.links.total_s):'';
     $('m-reason').textContent=Object.entries(s.picks.by_reason).map(([k,v])=>pick(k)+' '+v).join(' · ')||'없음';
-    rows('jobs',j.jobs,x=>`<tr><td>${clock(x.started)}</td><td>${STATUS[x.status]||esc(x.status)}</td><td>${dur(x.duration_s)}</td><td>${x.placed} / ${x.blocks}</td><td>${x.pauses}</td><td class="wrap muted">${esc((x.reason||'').split('\n')[0].slice(0,80))}</td></tr>`,'작업 없음');
+    rows('jobs',j.jobs,x=>`<tr><td>${clock(x.started)}</td><td>${STATUS[x.status]||esc(x.status)}</td><td>${dur(x.duration_s)}</td><td>${x.placed} / ${x.blocks}</td><td>${x.pauses}</td><td class="wrap muted">${x.status==='completed'?'-':esc((x.reason||'').split('\n')[0].slice(0,80))}</td></tr>`,'작업 없음');
     $('by-station').textContent=Object.entries(p.by_station).map(([k,v])=>(COLORS[k]||k)+' 칸 '+v.picked+'/'+v.attempts).join(' · ');
     rows('picks',p.rows,x=>`<tr><td>${clock(x.ts)}</td><td>${COLORS[x.station]||esc(x.station)}</td><td>${esc(colors(x.wanted))}</td><td class="${x.result==='picked'?'ok':'bad'}">${esc(pick(x.result))}</td><td>${esc(pick(x.reason_code))}</td><td class="muted">${esc(x.detail)}</td><td>${dur(x.duration_s)}</td></tr>`,'집기 기록 없음');
     fails(ph.failures);
