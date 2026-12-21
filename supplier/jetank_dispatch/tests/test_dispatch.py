@@ -87,3 +87,43 @@ class ExternalSupplierTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+
+class DropGateTests(unittest.TestCase):
+    """12/08: at the drop station the JetBot waits (block in hand) until central grants the square."""
+    def setUp(self):
+        import threading
+        self.tmp=tempfile.TemporaryDirectory()
+        self.app=App(Path(self.tmp.name));self.c=self.app.controller
+        self.c.dispatch_deadline=time.monotonic()+60
+        self.app.store.change(lambda s:s.update(mission=dict(id='m1',external=dict(cycle_id='cycle-12345678',
+            job_id='central-12345678',units=[])),phase='placing'))
+        self.placed=threading.Event()
+
+    def tearDown(self):
+        self.c.cancel.set();self.app.store.db.close();self.tmp.cleanup()
+
+    def run_gate(self):
+        import threading
+        mission=self.app.store.snapshot()['mission']
+        def worker():
+            try:self.c._wait_drop_permit(mission);self.placed.set()
+            except InterruptedError:pass
+        t=threading.Thread(target=worker,daemon=True);t.start();return t
+
+    def test_waits_until_permit(self):
+        t=self.run_gate();time.sleep(.5)
+        self.assertFalse(self.placed.is_set())
+        self.assertEqual(self.app.store.snapshot()['phase'],'waiting_handoff')
+        with self.assertRaises(ValueError):self.c.permit_drop('other-cycle-1234')
+        self.c.permit_drop('cycle-12345678');t.join(2)
+        self.assertTrue(self.placed.is_set())
+        self.assertEqual(self.app.store.snapshot()['phase'],'placing')
+
+    def test_stop_while_waiting(self):
+        t=self.run_gate();time.sleep(.3)
+        self.c.cancel.set();t.join(2)
+        self.assertFalse(self.placed.is_set())
+
+    def test_capability_advertised(self):
+        self.assertTrue(self.app.status()['dispatch_capabilities']['drop_gate'])

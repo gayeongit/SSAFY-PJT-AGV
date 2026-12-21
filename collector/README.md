@@ -32,3 +32,5 @@ python3 loading-mission-current/cube_transfer.py --preflight
 ## 통합 서버
 
 [통합 서버 API](../central/agv-central/API.md)가 쌓기팀의 수거·적재 결과 보고 규약입니다. 현재 코드는 독립 관제 앱으로 실행되며 중앙 서버의 작업 수신, 인계 구역 점유, `collect`·`stack` 보고는 연동되어 있지 않습니다.
+
+젯봇 없이 확인할 때는 가짜 쌓기 프로그램(`central/agv-central/simulator.py collector`, `sim/sim_collector.py`)을 씁니다.

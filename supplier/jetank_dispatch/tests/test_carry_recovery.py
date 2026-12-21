@@ -158,13 +158,41 @@ class PhysicalLoadChecks(unittest.TestCase):
         r=self.robot();r.uncertain=True
         r.verify_carried_load({'hold_raw':500})
         self.assertFalse(r.uncertain)
-        for raw in (None,480,520):
+        for raw in (472,528):                     # 12/21: within 28 (about 6°) of the grasp position
+            r.ns['read_raw'].return_value=raw
+            r.verify_carried_load({'hold_raw':500})
+        for raw in (None,471,529):
             r.ns['read_raw'].return_value=raw
             with self.assertRaises(RuntimeError):r.verify_carried_load({'hold_raw':500})
         r.ns['read_raw'].return_value=500
         r.ttl.packetHandler.read1ByteTxRx.return_value=(0,0,0)
         with self.assertRaises(RuntimeError):r.verify_carried_load({'hold_raw':500})
         with self.assertRaises(RuntimeError):r.verify_carried_load({})
+
+    def test_carry_stops_only_when_the_gripper_stays_closed_past_the_tolerance(self):
+        import hardware
+        r=self.robot();r.carry_raw=500
+        clock=[100.0]
+        real=hardware.time.monotonic
+        hardware.time.monotonic=lambda:clock[0]
+        try:
+            r.ns['read_raw'].return_value=480     # settles 20 closer: within tolerance
+            self.assertIsNone(r._check_carry_slip(None))
+            r.ns['read_raw'].return_value=460     # 40 past: starts the clock, no stop yet
+            since=r._check_carry_slip(None)
+            self.assertEqual(since,100.0)
+            clock[0]=100.3
+            self.assertEqual(r._check_carry_slip(since),100.0)
+            r.ns['read_raw'].return_value=490     # back within: clock resets
+            self.assertIsNone(r._check_carry_slip(since))
+            r.ns['read_raw'].return_value=None    # unreadable counts as past
+            since=r._check_carry_slip(None)
+            clock[0]=100.8
+            with self.assertRaises(RuntimeError) as stop:
+                r._check_carry_slip(since)
+            self.assertIn('기준 500',str(stop.exception))
+        finally:
+            hardware.time.monotonic=real
 
     def test_confirmation_precedes_arm_return_even_when_return_fails(self):
         import test_retry_camera

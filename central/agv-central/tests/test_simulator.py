@@ -26,9 +26,10 @@ def test_simulators_use_http_contract_and_finish(tmp_path):
         supplier.api.call('/supplier/stock',dict(session=supplier.state['session'],seq=0,needs_check=False,counts=dict(red=1,blue=1,green=1)),'PUT')
         s=app.state.store
         j=s.create_job(dict(layout=[['red','blue',None],['green',None,None],[None]*3],destination='x'),'http-test-key')
-        s.operator(j['id'],'start',dict(version=j['version']))
         for _ in range(20):
-            for sim in sims.values():sim.tick()
+            for sim in sims.values():
+                try:sim.tick()
+                except APIError:pass      # 12/08: supplier holds the next block until the square is free
             now[0]+=1
         snap=s.snapshot()
         assert snap['jobs'][0]['status']=='completed'
@@ -45,7 +46,7 @@ def test_lost_event_ack_keeps_same_id(tmp_path):
             return {'ok':True,'duplicate':True}
     api=API();sim=Simulator(api,'collector',tmp_path/'sim.json')
     sim.state['session']='session'
-    try:sim.report('loss',job_id='j',slot=0,attempt=1)
+    try:sim.report('stack',job_id='j',slot=0,attempt=1)
     except OSError:pass
     restarted=Simulator(api,'collector',tmp_path/'sim.json');restarted.flush()
     assert api.events[0]==api.events[1]

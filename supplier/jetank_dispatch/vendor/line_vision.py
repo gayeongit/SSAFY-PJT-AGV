@@ -51,6 +51,10 @@ DEFAULT_CONFIG = {
         "band_h": 0.06,
         "min_blob_px": 25,      # 띠 안에서 이보다 작은 덩어리는 노이즈
         "merge_gap_px": 6,      # 좌우 간격이 이 이하인 조각은 같은 선으로 합침
+        # 12/01 어두운 조명 보정: 흰 종이 밝기(무채색 95백분위)가 기준보다 어두우면 화면 명도를 그만큼 올려서
+        # 칸 색·맵 판정을 보정 당시 밝기로 맞춤. 평소(실물 사진 452장 종이 밝기 201~227, 중앙 218)에는 거의 1배.
+        "paper_v_ref": 205,     # 칸 색을 잰 조명에서의 흰 종이 밝기
+        "gain_max": 1.8,        # 최대 몇 배까지 밝게 볼지 (맵이 안 보일 때 과하게 올리지 않게)
     },
     # 정차 구역 색 (sample_color 로 채움). red 처럼 H가 0/180을 넘나들면 lower[0] > upper[0]
     "colors": {},
@@ -225,10 +229,28 @@ def band_blobs(mask, y0, y1, min_px, merge_gap=6):
     return blobs
 
 
+def exposure_gain(hsv, v):
+    """12/01: 흰 종이가 기준보다 어두운 만큼의 배율 (1 이상). 종이가 안 보이면 1."""
+    y0 = int(v["roi_top"] * hsv.shape[0])
+    roi = hsv[y0:]
+    low_s = roi[..., 1] <= v["map_s_max"]
+    vals = roi[..., 2][low_s]
+    if vals.size < 50:
+        return 1.0
+    paper = float(np.percentile(vals, 95))
+    if paper <= 0:
+        return 1.0
+    return float(min(v.get("gain_max", 1.8), max(1.0, v.get("paper_v_ref", 0) / paper)))
+
+
 def analyze(frame_bgr, v):
     """프레임 하나 분석. 주행 단계에서도 이 결과를 그대로 씀."""
     h, w = frame_bgr.shape[:2]
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    gain = exposure_gain(hsv, v)
+    if gain > 1.01:
+        # 명도만 올림 (색상·채도는 그대로). 칸 색 하한(V)·맵 흰색 하한이 보정 당시 밝기 기준이라서
+        hsv[..., 2] = np.clip(hsv[..., 2].astype(np.float32) * gain, 0, 255).astype(np.uint8)
     region, ry0, ry1 = map_region(hsv, v, h, w)
     black = line_mask(hsv, v, region, (ry0, ry1))
 
@@ -258,6 +280,7 @@ def analyze(frame_bgr, v):
         "leak": leak,
         "line_found": [len(b["blobs"]) > 0 for b in bands],
         "max_blobs": max([len(b["blobs"]) for b in bands] + [0]),
+        "gain": gain,
     }
 
 

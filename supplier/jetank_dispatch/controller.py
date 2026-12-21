@@ -1,6 +1,9 @@
 import threading
 import uuid
 import copy
+import csv
+import hashlib
+import os
 import time
 
 from store import COLORS, OBJECT_COLORS, Store, validate_stations
@@ -17,10 +20,197 @@ class MissionController:
         self.border_profiles = {}
         self.dispatch_deadline=0
         self.dispatch_completed_here=set()
+        self.drop_permit=None   # 12/08: central cycle allowed to drop into the handoff square
+        self._run_info=None     # 12/11: the current run (one start/resume until it stops) for operation records
         old = store.snapshot()
         if old["phase"] not in ("idle", "completed", "stopped", "error"):
             self._status("error", "서버 재시작으로 작업이 중단됐습니다. 실제 물건 상태를 확인하세요")
         robot.bind(self.cancel, self._note)
+
+    # ---------- 12/11: operation records (central dashboard / chatbot / QA) ----------
+    # Records only. They never change the mission, stock or carrying state, and never raise into the mission.
+    def _record(self, kind, job_id=None, **data):
+        try:
+            add=getattr(self.store,"add_record",None)
+            if add is None:
+                return
+            run=self._run_info or {}
+            event_id=uuid.uuid4().hex
+            add(dict(event_id=event_id,kind=kind,run_id=run.get("id"),
+                     job_id=job_id if job_id is not None else run.get("job_id"),ts=time.time(),data=data))
+            return event_id
+        except Exception:
+            return None
+
+    def _run_begin(self, mission, resumed):
+        external=mission.get("external") or {}
+        # robot.drive_dir still names the previous run's folder until the driving code opens a new one
+        before=getattr(self.robot,"drive_dir",None)
+        self._run_info=dict(id=uuid.uuid4().hex,job_id=external.get("job_id"),dirs=[],
+                            before=(getattr(before,"name",None) or os.path.basename(str(before))) if before else None)
+        self._record("run_started",resumed=bool(resumed),cycle_id=external.get("cycle_id"))
+
+    def _run_end(self):
+        info=self._run_info
+        if not info:
+            return
+        self._track_drive()
+        dirs=list(info["dirs"])
+        if len(dirs)>1 and dirs[0]==info["before"]:
+            dirs.pop(0)          # a new folder was opened: the old one belongs to the previous run
+        self._record("run_ended",end_reason=self.store.snapshot().get("phase") or "unknown",drive_dirs=dirs)
+        self._run_info=None
+
+    def _track_drive(self):
+        # The driving code names its log folder itself (robot.drive_dir); only read it here.
+        info=self._run_info
+        folder=getattr(self.robot,"drive_dir",None) if info else None
+        if folder:
+            name=getattr(folder,"name",None) or os.path.basename(str(folder))
+            if name not in info["dirs"]:
+                info["dirs"].append(name)
+
+    def _pick_log_path(self):
+        root=getattr(self.robot,"root",None)
+        return None if root is None else os.path.join(str(root),"data","pick_log.csv")
+
+    def _pick_log_size(self):
+        path=self._pick_log_path()
+        if path is None:
+            return None
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+
+    def _pick_log_rows(self, offset):
+        # Rows the vision/grasp code appended to data/pick_log.csv during this attempt.
+        path=self._pick_log_path()
+        if path is None or offset is None:
+            return []
+        try:
+            with open(path,"rb") as f:
+                f.seek(offset)
+                text=f.read().decode("utf-8","replace")
+        except OSError:
+            return []
+        return [r for r in csv.reader(text.splitlines()) if len(r)>=4 and r[0]!="time"]
+
+    def _record_pick(self, station, colors, outcome, started, log_at):
+        rows=self._pick_log_rows(log_at)
+        result=outcome["result"]
+        failures=[r[3] for r in rows if r[3]!="picked"]
+        if result=="picked":
+            reason="picked"
+        elif failures:
+            reason=failures[-1]
+        else:
+            reason=result
+        data=dict(station=station,wanted=list(colors),color=outcome["color"] if result=="picked" else None,
+                  result=result,reason_code=reason,detail=" > ".join(r[3] for r in rows)[:300],
+                  duration_s=round(time.time()-started,2))
+        if rows and rows[-1][4:5] and rows[-1][4]:
+            data["reach_mm"]=rows[-1][4]
+        event_id=self._record("pick_attempt",**data)
+        if event_id and result not in ("picked","interrupted"):
+            self._save_photos(event_id,self._scan_photos(started))
+
+    # ---------- 12/11: failure photos (copies of what the vision code already saved) ----------
+    PHOTO_MAX=4          # per failure
+    PHOTO_WIDTH=640      # larger frames are scaled down before sending
+
+    def _data_dir(self):
+        root=getattr(self.robot,"root",None)
+        return None if root is None else os.path.join(str(root),"data")
+
+    def _scan_photos(self, started):
+        """The scan folder this attempt opened (data/scans/<ms>): per-side candidate overlays + the last aim view."""
+        data=self._data_dir()
+        if data is None:
+            return []
+        try:
+            scans=os.path.join(data,"scans")
+            names=[n for n in os.listdir(scans) if n.isdigit() and int(n)>=int(started*1000)-1000]
+            if not names:
+                return []
+            folder=os.path.join(scans,max(names,key=int))
+            def by_time(paths):
+                return sorted(paths,key=os.path.getmtime)
+            sides=[]
+            diag=os.path.join(folder,"diagnostics")
+            if os.path.isdir(diag):
+                for sub in os.listdir(diag):
+                    path=os.path.join(diag,sub)
+                    if os.path.isdir(path):
+                        sides+=[os.path.join(path,n) for n in os.listdir(path) if n.endswith("_00_debug.png")]
+            if not sides:
+                sides=[os.path.join(folder,n) for n in os.listdir(folder) if n.endswith("_0.jpg")]
+            aims=[os.path.join(folder,n) for n in os.listdir(folder) if n.startswith("target_aim") and n.endswith(".png")]
+            picked=by_time(sides)[:self.PHOTO_MAX-(1 if aims else 0)]
+            if aims:
+                picked.append(by_time(aims)[-1])
+            return picked
+        except OSError:
+            return []
+
+    def _camera_photo(self):
+        """Current camera view (lap failure: the station the robot stopped at)."""
+        try:
+            image=self.robot.camera_jpeg() if hasattr(self.robot,"camera_jpeg") else None
+            if image:
+                return [bytes(image)]
+        except Exception:
+            pass
+        folder=getattr(self.robot,"drive_dir",None)
+        try:
+            if folder:
+                frames=[os.path.join(str(folder),n) for n in os.listdir(str(folder)) if n.endswith(".jpg")]
+                if frames:
+                    return [max(frames,key=os.path.getmtime)]
+        except OSError:
+            pass
+        return []
+
+    def _save_photos(self, event_id, sources):
+        # Never raises: a photo problem must not change the mission.
+        data=self._data_dir()
+        add=getattr(self.store,"add_photo",None)
+        if data is None or add is None or not sources:
+            return
+        try:
+            folder=os.path.join(data,"record_photos")
+            os.makedirs(folder,exist_ok=True)
+            for index,source in enumerate(sources[:self.PHOTO_MAX]):
+                try:
+                    body=self._photo_bytes(source)
+                    if not body:
+                        continue
+                    name="{}.{}".format(index+1,"png" if body[:4]==b"\x89PNG" else "jpg")
+                    path=os.path.join(folder,event_id+"_"+name)
+                    with open(path,"wb") as f:
+                        f.write(body)
+                    add(event_id,name,path,len(body),hashlib.sha256(body).hexdigest())
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    def _photo_bytes(self, source):
+        """JPEG bytes, scaled to PHOTO_WIDTH. Without OpenCV the file is sent as it is."""
+        raw=source if isinstance(source,bytes) else open(source,"rb").read()
+        try:
+            import cv2
+            import numpy as np
+        except Exception:
+            return raw
+        image=cv2.imdecode(np.frombuffer(raw,np.uint8),cv2.IMREAD_COLOR)
+        if image is None:
+            return raw
+        if image.shape[1]>self.PHOTO_WIDTH:
+            scale=self.PHOTO_WIDTH/float(image.shape[1])
+            image=cv2.resize(image,(self.PHOTO_WIDTH,int(image.shape[0]*scale)),interpolation=cv2.INTER_AREA)
+        ok,encoded=cv2.imencode(".jpg",image,[int(cv2.IMWRITE_JPEG_QUALITY),80])
+        return bytes(encoded) if ok else raw
 
     def _note(self, text):
         self.store.change(lambda s: Store.event(s, text))
@@ -58,6 +248,37 @@ class MissionController:
             self._idle()
             clean = validate_stations(stations)
             self.store.change(lambda s: s.update(stations=clean))
+
+    def clear_check(self, station):
+        # 12/10: 현장에서 그 칸의 블록·재고를 확인했다는 표시. 재고 숫자는 그대로 두고 '확인 필요'만 지운다.
+        # 들고 있는 물건이 있어도 할 수 있다(초기 설정 저장은 운반 중에 막혀 있음).
+        with self.lock:
+            if self.worker and self.worker.is_alive():
+                raise ValueError("진행 중에는 확인 완료를 누를 수 없습니다. 정지 후 확인하세요")
+            if station not in COLORS:
+                raise ValueError("칸 이름 오류")
+            def update(s):
+                if not s["stations"][station]["needs_check"]:
+                    return
+                s["stations"][station].update(needs_check=False, note="")
+                Store.event(s, "{} 재고 확인 완료".format(station))
+            self.store.change(update)
+
+    def _unchecked_sources(self, state, mission):
+        # 12/10: 중앙과 같은 기준(수거 칸 중 재고가 있는데 '확인 필요'인 칸). 중앙 연동 작업에서만 이어서 시작을 막는다.
+        if not mission.get("external"):
+            return []
+        return [name for name, row in state["stations"].items()
+                if row["role"] == "pickup" and name != mission["destination"] and row.get("needs_check")
+                and any(row["inventory"].values())]
+
+    def _require_checked(self, state, mission):
+        names = dict(red="빨강", blue="파랑", green="초록", purple="보라", orange="주황", yellow="노랑")
+        left = self._unchecked_sources(state, mission)
+        if left:
+            raise ValueError("재고 확인이 남은 칸이 있어 이어서 시작할 수 없습니다: {}. "
+                             "칸의 블록·재고를 확인하고 '확인 완료'를 누른 뒤 다시 시작하세요"
+                             .format(", ".join(names.get(n, n) + " 칸" for n in left)))
 
     def register_border(self,save_marker):
         with self.lock:
@@ -265,6 +486,28 @@ class MissionController:
                 raise ValueError("중앙 실행 주기가 일치하지 않습니다")
             self.dispatch_deadline=time.monotonic()+10
 
+    def permit_drop(self,cycle_id):
+        """12/08: the bridge got the handoff square for this cycle; the waiting worker may place."""
+        with self.lock:
+            mission=self.store.snapshot().get("mission") or {}
+            if not cycle_id or (mission.get("external") or {}).get("cycle_id")!=cycle_id:
+                raise ValueError("중앙 실행 주기가 일치하지 않습니다")
+            self.drop_permit=cycle_id
+
+    def _wait_drop_permit(self,mission):
+        # 12/08: fetch the next block right after a drop; wait here (block in hand) only if the
+        # handoff square is still taken. The bridge keeps the dispatch lease alive meanwhile.
+        external=mission.get("external")
+        if not external or self.drop_permit==external["cycle_id"]:
+            return
+        self._status("waiting_handoff")
+        self._note("인계 칸이 비기를 기다리는 중 · 블록을 든 채 대기")
+        while self.drop_permit!=external["cycle_id"]:
+            self._check()
+            time.sleep(.2)
+        self._note("인계 칸 사용 허가 · 내려놓기 시작")
+        self._status("placing")
+
     def _watch_dispatch(self,worker):
         # Development lease: bridge refreshes every second. A bridge/network failure
         # must stop the local hardware too, rather than only changing the central UI.
@@ -392,19 +635,26 @@ class MissionController:
                 raise RuntimeError("실제 집기 색·수거 칸과 작업 기록이 다릅니다")
             self._commit_pick(mission,station,color,stage,pick_id,raw)
         self.robot.on_pick_confirmed=confirmed
+        started,log_at=time.time(),self._pick_log_size()
+        outcome=dict(result="error",color=None)
         try:
             if not single and hasattr(self.robot,"pick_any"):
                 result,color=self.robot.pick_any(colors,station)
             else:
                 color=colors[0]
                 result=self.robot.pick(color,station)
+            outcome.update(result=result,color=color)
             if result=="picked":
                 confirmed(color,station,getattr(self.robot,"carry_raw",None))
             elif (self.store.snapshot().get("carrying") or {}).get("pick_id")==pick_id:
                 raise RuntimeError("잡힘 기록과 집기 결과가 다릅니다. 물건을 보유한 채 정지합니다")
             return result,color
+        except InterruptedError:
+            outcome["result"]="interrupted"
+            raise
         finally:
             self.robot.on_pick_confirmed=previous
+            self._record_pick(station,colors,outcome,started,log_at)
 
     def resume_carrying(self):
         with self.lock:
@@ -419,6 +669,7 @@ class MissionController:
                 raise ValueError("현재 작업에서 잡힘이 확인된 운반 물건이 없습니다")
             if state["stations"][mission["destination"]]["role"]!="dropoff":
                 raise ValueError("목적지 설정을 확인하세요")
+            self._require_checked(state, mission)
             self.cancel.clear()
             self._status("recovering_transport")
             self._note("주행선·잡힘 확인 후 기존 목적지 운반 재개 요청")
@@ -449,6 +700,7 @@ class MissionController:
         self._check()
 
     def _place_with_commit(self, mission):
+        self._wait_drop_permit(mission)
         delivery_id=uuid.uuid4().hex
         previous=getattr(self.robot,"on_place_confirmed",None)
         def confirmed():
@@ -568,6 +820,7 @@ class MissionController:
                     short.append("{}: 남은 요청 {}개, 등록 재고 {}개".format(korean.get(color,color),need,stock))
             if short:
                 raise ValueError("등록 재고가 부족해 이어서 시작할 수 없습니다. 칸별 재고를 확인하세요 · "+" / ".join(short))
+            self._require_checked(state, mission)
             self.robot.preflight(self.settings,mission["destination"],mission["direction"])
             resumed=copy.deepcopy(mission)
             def update(s):
@@ -576,7 +829,8 @@ class MissionController:
                 Store.event(s,"멈춘 작업 이어서 시작 · 완료 {}/{}개".format(mission["delivered"],mission["quantity"]))
             self.cancel.clear()
             self.store.change(update)
-            self.worker=threading.Thread(target=self._run,args=(resumed, resumed.get("preparation_verified") is False),daemon=True)
+            self.worker=threading.Thread(target=self._run,args=(resumed, resumed.get("preparation_verified") is False),
+                                         kwargs=dict(resumed=True),daemon=True)
             self._start_dispatch_worker(resumed)
             return resumed
 
@@ -612,6 +866,8 @@ class MissionController:
             self._note("작업 완료 후 자세 초기화 실패: " + str(error))
 
     def _check(self):
+        if self._run_info:
+            self._track_drive()
         if self.cancel.is_set():
             raise InterruptedError("관리자 정지")
 
@@ -632,9 +888,10 @@ class MissionController:
         return ("현재 단계의 물건을 한 바퀴 동안 수거하지 못해 작업을 정지했습니다.\n"
                 "{}\n남은 요청: {}순위 · {}\n"
                 "다음 순위로 넘어가지 않으며, 완료 수량과 재고는 유지됩니다.\n"
-                "수거 칸의 재고와 블록 위치를 확인한 뒤 ‘멈춘 작업 이어서 시작’을 눌러주세요.").format(position,stage+1,remaining)
+                "수거 칸의 재고와 블록 위치를 확인하고, 확인 필요 칸은 ‘확인 완료’를 누른 뒤 ‘멈춘 작업 이어서 시작’을 눌러주세요.").format(position,stage+1,remaining)
 
-    def _run(self, mission, verify_preparation=False, resume_load=False):
+    def _run(self, mission, verify_preparation=False, resume_load=False, resumed=False):
+        self._run_begin(mission,resumed or resume_load)
         try:
             if resume_load:
                 state=self.store.snapshot()
@@ -677,6 +934,9 @@ class MissionController:
                     self.store.change(lambda s: s.update(current_station=station,location_source="detected"))
                     if station in seen:
                         self.robot.stop_at_station()
+                        event_id=self._record("lap_fail",station=station,wanted=list(wanted),stage=stage)
+                        if event_id:
+                            self._save_photos(event_id,self._camera_photo())
                         raise RuntimeError(self._collection_lap_message(mission,stage,station))
                     seen.add(station)
                     row = self.store.snapshot()["stations"][station]
@@ -726,4 +986,7 @@ class MissionController:
             else:
                 self._status("error", str(error))
         finally:
-            self.robot.emergency_stop()
+            try:
+                self.robot.emergency_stop()
+            finally:
+                self._run_end()

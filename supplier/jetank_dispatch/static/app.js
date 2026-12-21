@@ -6,6 +6,7 @@ const positions = {red:[68,84],blue:[32,84],purple:[14,66],green:[14,31],orange:
 const phases = {registering_marker:"놓을 테두리 탐색",idle:"대기",initializing:"장비 초기화 중",preparing:"준비",searching:"수거 칸 탐색",picking:"집기",transporting:"목적지 이동",placing:"내려놓기",completed:"완료",stopped:"정지",error:"확인 필요"};
 phases.carrying_recovery="물건 보유 · 주행선 확인 필요";
 phases.recovering_transport="주행선·잡힘 재확인 중";
+phases.waiting_handoff="인계 칸 비기 대기 (블록 든 채)";
 let key = sessionStorage.getItem("jetank-key") || "";
 let state = null, editing = false, lastAlert = "", frameUrl = "", connected = false;
 let mapMotion = null, mapUpdatedAt = 0, stationDistances = null, routeLength = 0;
@@ -119,6 +120,8 @@ function render() {
   $("save-config").disabled=blocked;
   if(document.activeElement!==$("place-slots")&&state.place_slots)$("place-slots").value=String(state.place_slots);
   $("place-slots").disabled=busy; $("reset-config").disabled=blocked;
+  if(document.activeElement!==$("place-align")&&typeof state.place_align==="boolean")$("place-align").checked=state.place_align;
+  $("place-align").disabled=busy;
   $("set-start-station").disabled=blocked; $("start-station").disabled=blocked;
   if(!startPositionEditing)$("start-station").value=state.current_station||"";
   $("start-position-note").textContent=state.current_station?((state.location_source==="manual"?"운영자 설정 위치 · ":"마지막 인식 위치 · ")+names[state.current_station]):"현재 위치 미설정";
@@ -135,9 +138,12 @@ function render() {
   // 11/18: resume a stopped/failed mission with its progress
   const resumable=!!(m&&!m.ended_by_operator&&m.delivered<m.quantity&&["stopped","error","idle"].includes(state.phase));
   $("resume").hidden=!resumable;
-  $("resume").disabled=busy||!!state.carrying||state.needs_robot_review;
-  $("resume-note").hidden=!(resumable&&state.carrying);
-  $("resume-note").textContent=state.carrying?"들고 있는 물건이 있습니다. 놓기 재시도 또는 운반 상태 정리 후 이어서 시작할 수 있습니다.":"";
+  // 12/10: 중앙 연동 작업은 재고 '확인 필요' 칸이 남아 있으면 이어서 시작 불가 (중앙도 재개를 막기 때문)
+  const unchecked=m&&m.external?Object.entries(state.stations||{}).filter(([n,r])=>r.role==="pickup"&&n!==m.destination&&r.needs_check&&Object.values(r.inventory).some(v=>v>0)).map(([n])=>names[n]||n):[];
+  $("resume").disabled=busy||!!state.carrying||state.needs_robot_review||unchecked.length>0;
+  $("resume-note").hidden=!(resumable&&(state.carrying||unchecked.length));
+  $("resume-note").textContent=state.carrying?"들고 있는 물건이 있습니다. 놓기 재시도 또는 운반 상태 정리 후 이어서 시작할 수 있습니다."
+    :unchecked.length?"재고 확인이 남은 칸: "+unchecked.join(", ")+" · 아래 칸별 재고에서 블록을 확인하고 ‘확인 완료’를 누르세요.":"";
   const prep=state.preparation||{};
   const borderSides=prep.border_sides||{};
   for(const [side,label] of [["left","좌측"],["right","우측"]]){
@@ -198,7 +204,12 @@ function renderStations(){
       input.addEventListener("input",()=>editing=true);label.append(input);inventory.append(label);
     }
     el.append(name,role,inventory);
-    if(row.needs_check)el.append(text("div",row.note,"station-warning"));
+    if(row.needs_check){
+      // 12/10: 그 칸의 블록·재고를 확인했으면 '확인 완료' (재고 숫자는 그대로, 확인 필요 표시만 지움)
+      const warn=text("div",row.note,"station-warning"), ok=text("button","확인 완료","subtle");
+      ok.type="button";ok.disabled=!!state.busy;ok.onclick=()=>command("/api/station-check",{station:color});
+      warn.append(" ",ok);el.append(warn);
+    }
     $("stations").append(el);
   }
 }
@@ -243,6 +254,7 @@ $("reset-config").onclick=async()=>{
   if(await command("/api/configure",{stations})){editing=false;renderStations();render();}
 };
 $("place-slots").onchange=()=>command("/api/place-slots",{slots:Number($("place-slots").value)});
+$("place-align").onchange=()=>command("/api/place-align",{enabled:$("place-align").checked});
 $("resolve").onclick=()=>{
   if(confirm("실제 물건을 내려놓았으며 칸별 재고를 다시 확인하겠습니다."))command("/api/resolve-carrying",{});
 };
