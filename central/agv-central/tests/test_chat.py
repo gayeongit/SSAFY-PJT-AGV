@@ -174,3 +174,24 @@ def test_errors_roles_and_input(rig):
         assert ask(c, '안녕')[0] == 429
     finally:
         chat._busy.release()
+
+
+def test_no_tool_no_made_up_facts(rig):
+    now, s, collector, jet, bridge, c = rig
+    c.app.state.llm_post = FakeModel(('주황색입니다.', []))
+    code, out = ask(c, '주황색 블록 없는데?')                    # not sorted by code, model looked at nothing
+    assert code == 200 and out['answer'] == chat.NO_DATA_ANSWER
+    c.app.state.llm_post = FakeModel(('안녕하세요! 운영 기록을 물어보세요.', []))
+    assert ask(c, '안녕')[1]['answer'] == '안녕하세요! 운영 기록을 물어보세요.'   # small talk keeps its reply
+
+
+def test_colors_moved_and_in_stock(rig):
+    now, s, collector, jet, bridge, c = rig
+    model = FakeModel(('파랑이 가장 많아요.', []))
+    c.app.state.llm_post = model
+    code, out = ask(c, '오늘 가장 많이 옮긴 블록 색은?')
+    assert code == 200 and out['tools'] == ['작업 기록', '현재 상태']
+    facts = json.loads(model.calls[0]['body']['messages'][-1]['content'].split('[조회 결과]\n')[1].split('\n\n질문: ')[0])
+    assert facts['작업 기록']['색별로 요청한 블록'] == {'파랑': '1개'}
+    assert facts['작업 기록']['색별로 옮긴 블록(많은 순)'] == '없음'
+    assert '파랑' in facts['현재 상태']['쓰는 블록 색']

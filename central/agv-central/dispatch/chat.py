@@ -173,7 +173,8 @@ class Tools:
         stock = s.get('stock') or {}
         counts = stock.get('counts') if isinstance(stock, dict) else None
         if counts:
-            out['남은 재고'] = ', '.join('%s %d개' % (_color(c), n) for c, n in counts.items())
+            out['칸에 남은 블록(색별 재고)'] = ', '.join('%s %d개' % (_color(c), n) for c, n in counts.items())
+            out['쓰는 블록 색'] = ', '.join(_color(c) for c in counts)
         if s.get('start_blockers'):
             out['시작을 막는 이유'] = [b.get('text') for b in s['start_blockers'][:3]]
         return out
@@ -182,9 +183,19 @@ class Tools:
         since, label = self._period(period)
         sm = rec.summary(self.store, since)['jobs']
         recent = rec.jobs(self.store, since, limit=5)['jobs']
+        ids = [j['id'] for j in rec.jobs(self.store, since, limit=500)['jobs']]
+        asked, moved = {}, {}
+        with self.store.tx() as db:
+            for jid in ids:
+                for u in db.execute('SELECT color,state FROM units WHERE job_id=?', (jid,)):
+                    asked[u['color']] = asked.get(u['color'], 0) + 1
+                    if u['state'] == 'placed':
+                        moved[u['color']] = moved.get(u['color'], 0) + 1
+        by_count = lambda d: {_color(c): '%d개' % n for c, n in sorted(d.items(), key=lambda kv: -kv[1])} or '없음'
         return {'기간': label, '작업 수': sm['total'], '완료': sm['completed'], '중단': sm['ended'], '진행 중': sm['open'],
                 '작업 완료율(전체 성공률)': _pct(sm['completion_rate']), '사람 개입 없이 완료': '%d개 (%s)' % (sm['unattended'], _pct(sm['unattended_rate'])),
                 '평균 작업 시간': _dur(sm['avg_duration_s']), '블록당 평균 시간': _dur(sm['avg_block_s']),
+                '색별로 옮긴 블록(많은 순)': by_count(moved), '색별로 요청한 블록': by_count(asked),
                 '최근 작업': ['%s 시작 · %s · %s · 블록 %d/%d · 멈춤 %d회' % (
                     _hm(j['started']), STATUS.get(j['status'], j['status']), _dur(j['duration_s']), j['placed'],
                     j['blocks'], j['pauses']) for j in recent]}
@@ -241,6 +252,16 @@ def _has(q, *words):
     return any(w in q for w in words)
 
 
+NO_DATA_ANSWER = ('기록에서 그 답을 찾지 못했어요. 이렇게 물어보세요: 오늘 집기 성공률, 전체 성공률(작업 완료율), '
+                  '실패 원인, 마지막 실패 사진, 몇 번 멈췄는지, 색별로 옮긴 블록, 지금 상태, 멈췄을 때 다시 시작하는 방법.')
+SMALL_TALK = ('안녕', '고마', '감사', '반가', '누구', '뭐할수', '뭘할수', '할수있', '도와', '잘가', 'ㅎㅇ', 'hi', 'hello')
+
+
+def _small_talk(question):
+    q = question.replace(' ', '').lower()
+    return len(q) <= 20 and _has(q, *SMALL_TALK)
+
+
 def route(question):
     """Sort a question with keywords. Returns ('control', []), ('tools', [(name, args)]) or ('model', [])."""
     q = question.replace(' ', '')
@@ -274,12 +295,12 @@ def route(question):
             if station:
                 args['station'] = station
             calls.append(('get_pick_stats', args))
-    if vague_rate or _has(q, '완료율', '작업성공', '전체성공', '작업시간', '평균시간', '걸린시간', '작업수', '몇개', '작업몇', '사람개입', '작업기록',
+    if vague_rate or _has(q, '옮긴', '운반한', '날랐', '나른', '가져간', '많이옮', '완료율', '작업성공', '전체성공', '작업시간', '평균시간', '걸린시간', '작업수', '몇개', '작업몇', '사람개입', '작업기록',
                           '오늘작업', '작업은'):
         calls.append(('get_jobs', {'period': period}))
     if _has(q, '멈춘', '멈춤', '멈췄', '정지횟수', '재개까지', '끊김', '끊겼'):
         calls.append(('get_pauses', {'period': period}))
-    if _has(q, '지금', '현재', '상태', '어디', '재고', '연결', '준비'):
+    if _has(q, '지금', '현재', '상태', '어디', '재고', '연결', '준비', '가진', '보유', '남은', '남아', '블록색', '무슨색', '어떤색'):
         calls.append(('get_status', {}))
     return ('tools', calls[:3]) if calls else ('model', [])
 
@@ -419,10 +440,14 @@ def answer(store, data_dir, history, clock=time.time, post=_post):
                 text = '답을 만들지 못했습니다. 질문을 조금 바꿔서 다시 물어보세요.'
             return dict(answer=text, tools=used, photos=tools.photos[:3], model=cfg['model'],
                         seconds=round(time.monotonic() - started, 1), routed='code')
+        small_talk = _small_talk(history[-1]['content'])
         for round_ in range(MAX_ROUNDS + 1):
             last = round_ == MAX_ROUNDS
             text, calls, msg = client.chat(messages, [] if last else TOOLS)
             if not calls:
+                if round_ == 0 and not small_talk:
+                    # no tool was looked at: anything specific in the text would be made up
+                    text = NO_DATA_ANSWER
                 break
             messages.append(client.assistant_message(msg))
             for call in calls[:3]:
