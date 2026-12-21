@@ -12,6 +12,13 @@ from pathlib import Path
 import threading
 import time
 
+# 12/21: how far the gripper may close past its grasp position while carrying (servo raw, 850 = 180°).
+# Was 14 (about 3°): a cube held by its edges settles in the fingers while driving and stopped carries
+# that still held the cube. 28 is about 6°; a cube that falls out closes the gripper much further.
+CARRY_SLIP_RAW = 28
+# Driving only: the gripper must stay past that point this long (s) before the carry is stopped.
+CARRY_SLIP_S = 0.5
+
 
 class JetankRobot:
     mode = "hardware"
@@ -335,8 +342,8 @@ class JetankRobot:
             raise RuntimeError("기존 잡힘 기준값이 없어 자동 운반을 재개할 수 없습니다")
         enabled,comm,error=self.ttl.packetHandler.read1ByteTxRx(self.ttl.portHandler,4,self.ttl.ADDR_SCS_TORQUE_ENABLE)
         raw=self.ns["read_raw"](4)
-        if (comm!=self.ttl.COMM_SUCCESS or error or enabled!=1 or raw is None or not 0<=raw<=1023 or abs(raw-baseline)>14):
-            raise RuntimeError("집게의 잡힘 유지 상태를 확인하지 못했습니다. 물건 상태를 확인하세요")
+        if (comm!=self.ttl.COMM_SUCCESS or error or enabled!=1 or raw is None or not 0<=raw<=1023 or abs(raw-baseline)>CARRY_SLIP_RAW):
+            raise RuntimeError("집게의 잡힘 유지 상태를 확인하지 못했습니다. 물건 상태를 확인하세요 (기준 {} · 현재 {})".format(baseline,raw))
         self.carry_raw=baseline
         self.uncertain=False
 
@@ -355,19 +362,31 @@ class JetankRobot:
         self.verify_carried_load(carrying)
         self.check()
 
+    def _check_carry_slip(self, slip_since):
+        """12/21: stop a carry only when the gripper stays CARRY_SLIP_RAW past its grasp position
+        for CARRY_SLIP_S. Returns when the gripper went past that point (None while it is within)."""
+        raw = self.ns["read_raw"](4)
+        if raw is not None and raw >= self.carry_raw - CARRY_SLIP_RAW:
+            return None
+        now = time.monotonic()
+        if slip_since is None:
+            return now
+        if now - slip_since >= CARRY_SLIP_S:
+            raise RuntimeError("운반 중 집게 위치 변화: 물건 상태 확인 필요 (기준 {} · 현재 {})".format(self.carry_raw, raw))
+        return slip_since
+
     def next_station(self):
         self.last_steer = 0.0
         self.steer_time = time.monotonic()
         if not self.drive_ready:
             self.home()
         deadline = time.monotonic() + 180
+        slip_since = None
         while time.monotonic() < deadline:
             tick_started=time.monotonic()
             self.check()
             if self.carry_raw is not None:
-                raw = self.ns["read_raw"](4)
-                if raw is None or raw < self.carry_raw - 14:
-                    raise RuntimeError("운반 중 집게 위치 변화: 물건 상태 확인 필요")
+                slip_since = self._check_carry_slip(slip_since)
             with self.frame_lock:
                 if time.monotonic()-self.frame_time>2:
                     raise RuntimeError("주행 카메라 프레임 수신이 중단됐습니다")
@@ -586,7 +605,7 @@ class JetankRobot:
                 self.check()
                 if self.carry_raw is not None:
                     raw=self.ns["read_raw"](4)
-                    if raw is None or raw<self.carry_raw-14:
+                    if raw is None or raw<self.carry_raw-CARRY_SLIP_RAW:
                         self.uncertain=True
                         raise RuntimeError("거리 보정 복귀 중 물건 잡힘 확인 실패")
                 self.wait(min(.02,max(0,duration-(time.monotonic()-started))))
@@ -769,8 +788,8 @@ class JetankRobot:
         self.go(x,y+60)
         self.wait(1.8)
         raw=n["read_raw"](4)
-        if raw is None or raw<self.carry_raw-14:
-            raise RuntimeError("들기 후 잡힘 확인 실패")
+        if raw is None or raw<self.carry_raw-CARRY_SLIP_RAW:
+            raise RuntimeError("들기 후 잡힘 확인 실패 (기준 {} · 현재 {})".format(self.carry_raw,raw))
         self.uncertain=False
         notify=getattr(self,"on_pick_confirmed",None)
         if notify is not None:
