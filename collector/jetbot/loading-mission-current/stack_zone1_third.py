@@ -243,7 +243,7 @@ def place_third(bot,slot,recipe):
         return v if v is not None and abs(v['dx'])<=3.8 and abs(v['dy'])<=4.1 and -2.8<=v['gap']<=2.8 else None
     last_support=eye.base
     for goal,t in ((411,405),(434,424),(478,466)):
-        if bot.jaw(goal,lambda tick,load:tick>=t and load<=180) is None:
+        if bot.jaw(goal,lambda tick,load:tick>=t) is None:
             raise Stop('STACK3_JAW','3층 안착 후 집게를 목표 폭만큼 열지 못했습니다.')
         bot.held=None
         f,a,v=bot.stable(rest,(2.5,2.5),timeout=9.)

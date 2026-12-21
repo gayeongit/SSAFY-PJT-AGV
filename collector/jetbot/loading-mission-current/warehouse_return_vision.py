@@ -79,7 +79,7 @@ def partially_covered_tape(a):
            float(np.mean(dark[205:308,266:398]))<=.065)
     return dict(left=float(np.polyval(ls,260.)),clear=bool(clear),occluded_left=True)
 
-def fit_cube_bottom(img, camera, expected_x, tilt, minbottom=160):
+def fit_cube_bottom(img, camera, expected_x, tilt, minbottom=160, *, min_valid_columns=55):
  K=np.asarray(camera['intrinsics']);D=np.asarray(camera['distortion'])
  xlo=max(0,round(expected_x-95));xhi=min(640,round(expected_x+95))
  h,s,v=cv2.split(cv2.cvtColor(img[:,xlo:xhi],cv2.COLOR_BGR2HSV))
@@ -91,7 +91,7 @@ def fit_cube_bottom(img, camera, expected_x, tilt, minbottom=160):
   if not (55<w<170 and h>55 and minbottom<=y+h<352 and abs(xlo+x+w/2-expected_x)<34): continue
   region=mask[y+h-22:y+h-9,x:x+w]
   good=np.flatnonzero(region.mean(axis=0)>.6)
-  if len(good)<55: continue
+  if len(good)<min_valid_columns: continue
   a,b=int(good[0]+x),int(good[-1]+x)
   xx=np.arange(a+int((b-a)*.2),b-int((b-a)*.2))
   xy=[(t,np.flatnonzero(mask[y+h-17:y+h+4,t])[-1]+y+h-17) for t in xx if mask[y+h-17:y+h+4,t].any()]

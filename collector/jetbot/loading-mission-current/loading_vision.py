@@ -5,6 +5,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import jaw_contour
 
 from carry_return import WAREHOUSE_RAYS
 from cube_top import visible_top
@@ -13,12 +14,33 @@ from stacking_alignment import _recognize, detect_guides, detect_stacking_marks
 from stack_zone3_pad_geometry import calibrate_pad
 from warehouse_edge import _corners, _stripe, detect_warehouse_edge
 
+# The observation window includes the left margin used to recenter the base.
+WAREHOUSE_PICK_CENTER_PX=331.
+WAREHOUSE_PICK_TOLERANCE_PX=25.
+WAREHOUSE_CUBE_MIN_X_PX=300.
+WAREHOUSE_CUBE_MAX_X_PX=WAREHOUSE_PICK_CENTER_PX+WAREHOUSE_PICK_TOLERANCE_PX
+
+
+def warehouse_cube_in_view(cx):
+    return WAREHOUSE_CUBE_MIN_X_PX<=cx<=WAREHOUSE_CUBE_MAX_X_PX
+
+
+def warehouse_pick_centered(cx):
+    return warehouse_cube_in_view(cx) and abs(cx-WAREHOUSE_PICK_CENTER_PX)<=WAREHOUSE_PICK_TOLERANCE_PX
+
+
 WAREHOUSE_WIDE_OPEN_TICK=498
 WAREHOUSE_MAX_OPEN_TICK=503
 # Empty-arm preparation only. Do not use this as proof of pick clearance.
 WAREHOUSE_PREP_OPEN_MIN_TICK=460
 WAREHOUSE_JAW_MM_PER_TICK=7./39.
+WAREHOUSE_JAW_SPAN_RESIDUAL_MM=6.
+WAREHOUSE_JAW_CENTER_LIMIT_PX=30.
+WAREHOUSE_LEFT_TIP_MIN_SCORE=0.30
+WAREHOUSE_TIP_MIN_LEAD=0.010
 WAREHOUSE_PROBE_NARROWING_TICKS=(4,29)
+NEAR_CUBE_DEPTH_ERROR_MAX_MM=10.
+NEAR_CUBE_OUTLINE_RMS_MAX_PX=230.
 
 
 def red_boxes(a):
@@ -1145,6 +1167,55 @@ def cargo(a, high=False):
     return min(valid,key=lambda b:b['y']) if valid else None
 
 
+def carried_face_box(frame,boxes,reference):
+    """Separate a side-connected background cube using this grasp's last clear view."""
+    if not reference:
+        return None
+    center=reference.get('cx')
+    width=reference.get('large_cargo_width_px') or reference.get('face_width_px')
+    if center is None or width is None or not (284<=center<=385 and 55<width<=260):
+        return None
+    axis=int(round(center))
+    # A merged contour can be outside the normal center and width windows.
+    # Only its central face, measured afresh, may enter the edge detector.
+    joined=[b for b in boxes if b['x']<axis<b['x']+b['width'] and
+            b['y']<=min(110,width*.65) and b['width']>width*1.10]
+    if len(joined)!=1:
+        return None
+    blob=joined[0]
+    y,end=blob['y'],blob['bottom']
+    mask=_red_mask(frame)[y:end]
+    # Find the contiguous run through the grasp axis on every row. The
+    # rear cube lengthens some runs on one side but leaves the others intact.
+    left=axis-np.argmax(mask[:,:axis+1][:,::-1]==0,axis=1)+1
+    right=axis+np.argmax(mask[:,axis:]==0,axis=1)
+    span=right-left
+    rows=(mask[:,axis]!=0)&(span>=.75*width)&(span<=1.15*width)&(np.abs((left+right)/2.-center)<=20.)
+    if np.count_nonzero(rows)<max(24,.22*width):
+        return None
+    lo,hi=np.median(left[rows]),np.median(right[rows])
+    support=rows&(np.abs(left-lo)<=.09*width)&(np.abs(right-hi)<=.09*width)
+    if np.count_nonzero(support)<max(24,.22*width):
+        return None
+    x=int(round(np.median(left[support])))
+    stop=int(round(np.median(right[support])))
+    w=stop-x
+    if max(x-blob['x'],blob['x']+blob['width']-stop)<.12*width:
+        return None
+    # Measure the full vertical extent in the central columns. Never use
+    # the expected bottom to cut a flat edge into an occluded or tilted face.
+    core=mask[:,x+w//5:stop-w//5]
+    seen=np.flatnonzero(core.any(axis=1))
+    if not len(seen) or seen[-1]+y>=frame.shape[0]-2:
+        return None
+    top,bottom=int(seen[0]),int(seen[-1])+1
+    if (bottom-top<.28*w or bottom-top>1.45*w or
+            np.mean(core[top:bottom])<.72 or np.any(~core[top:bottom].any(axis=1))):
+        return None
+    return dict(_red_box(x,y+top,w,bottom-top,frame.shape[:2]),
+                merged_width_px=blob['width'],support_rows=int(support.sum()))
+
+
 def transport_cube_edge(frame,box=None,*,max_width=170,diagnostics=None):
     """Fit the visible bottom of the held cube, including when its top is clipped."""
     def reject(reason,**measurements):
@@ -1192,6 +1263,205 @@ def transport_cube_edge(frame,box=None,*,max_width=170,diagnostics=None):
         return reject('cargo_edge_fit_bottom_disagrees',bottom_delta_px=box['bottom']-center_bottom,
                       limit_px=12.)
     return dict(cx=box['cx'],bottom=center_bottom,tilt=angle)
+
+
+def held_patch(frame, face, shift):
+    """The middle of the carried cube's face, not a lower cube or the fingers."""
+    dx, dy = shift['cx'], shift['bottom']
+    x0, y0, x1, y1 = np.rint(np.asarray(face) + np.tile([dx, dy], 2)).astype(int)
+    if not (2 < x0 < x1 < 638 and 2 < y0 < y1 < 359):
+        return None
+    cut = frame[y0:y1, x0:x1]
+    h, s, v = cv2.split(cv2.cvtColor(cut, cv2.COLOR_BGR2HSV))
+    color = ((h < 11) | (h >= 171)) & (s >= 100) & (v >= 55)
+    if np.mean(color) < .64:
+        return None
+    # Stay off the seams so the result is independent of layer occupancy.
+    return tuple(map(int, (x0+6, y0+8, x1-6, y1-8)))
+
+
+def _stack_seam_sides(frame,left,right,ys,slopes,width,cx):
+    """Measure the contour change and the seam at both ends of each fitted line."""
+    jumps=[]
+    rims=[]
+    valid=np.ones(len(ys),bool)
+    for side,inward in ((left,1),(right,-1)):
+        # Compare short runs above/below the projected end, not a single
+        # pixel that might be a reflection, a print hole or a jaw tip.
+        end=ys-np.rint(inward*.45*width*slopes).astype(int)
+        valid &= (end>=10)&(end<len(side)-10)
+        end=np.clip(end,10,len(side)-11)[:,None]
+        above=np.median(side[end-np.arange(4,10)],axis=1)
+        below=np.median(side[end+np.arange(4,10)],axis=1)
+        for outline in (above,below):
+            distance=inward*(cx-outline)
+            valid &= (distance>.18*width)&(distance<.81*width)
+        jumps.append(below-above)
+        # Flush faces need not have a step. Measure contrast just inside
+        # their common silhouette, clear of the background on either side.
+        inside=inward*np.maximum(inward*above,inward*below)
+        cols=inside.astype(int)[:,None]+inward*np.arange(2,10)
+        cols=np.clip(cols,0,frame.shape[1]-1)
+        line=ys[:,None]+np.rint(slopes[:,None]*(cols-cx)).astype(int)
+        line=np.clip(line,2,len(side)-3)
+        diff=frame[line+2,cols].astype(np.int16)-frame[line-2,cols]
+        rims.append(np.median(np.max(np.abs(diff),axis=2),axis=1))
+    return valid,np.stack(jumps,axis=1),np.stack(rims,axis=1)
+
+
+def stacked_cargo_edge(frame,target,previous,pose,*,max_width=201):
+    """Track the upper face in the grasp lane, never the foot of a joined stack."""
+    last=(previous or {}).get('edge',{})
+    center=last.get('cx',target['guide_x'])
+    boxes=[b for b in red_boxes(frame) if 55<b['width']<max_width
+           and abs(b['cx']-center)<=36 and 284<=b['cx']<=385]
+    if not boxes:
+        return None
+    box=min(boxes,key=lambda b:b['y'])
+    bottom=box['bottom']
+    # The taught face includes neither its outer rim nor the lower tiers.
+    # Use it only to reject lower objects, never as a measured edge.
+    _,y0,_,y1=target['face']
+    if box['y']>y0+30:
+        return None
+    mask=_red_mask(frame)
+    axis=int(round(box['cx']))
+    band=mask[box['y']:bottom,axis-12:axis+13]
+    rows=np.flatnonzero(band.mean(axis=1)>.8)
+    if not len(rows):
+        return None
+    top=box['y']+int(rows[0])
+    left=axis-np.argmax(mask[:,axis::-1]==0,axis=1)+1
+    right=axis+np.argmax(mask[:,axis:]==0,axis=1)
+    span=right-left
+    upper=slice(top+5,min(top+65,bottom))
+    valid=(span[upper]>55)&(span[upper]<max_width)
+    if valid.sum()<18:
+        return None
+    width=float(np.median(span[upper][valid]))
+    cx=float(np.median((left[upper]+right[upper])[valid])*.5)
+    if abs(cx-center)>36:
+        return None
+    # When the upper cube is separate, preserve its measured silhouette.
+    # A clipped top can hide most of one tier, so also check the last view.
+    same_pitch=previous and abs(pose[4]-previous['pose'][4])<=3
+    prior=last.get('bottom') if same_pitch else None
+    ceiling=y1+55
+    joined=(bottom>ceiling or bottom-top>1.43*width or
+            (top<=3 and prior is not None and bottom>prior+50.))
+    if not joined:
+        return transport_cube_edge(frame,box,max_width=max_width)
+    # Measure an internal boundary across the central face. A single dark
+    # hole in the printed grid or a gripper at either side cannot define it.
+    low=top+int(.75*width) if top>3 else 12
+    high=min(bottom-12,ceiling,top+int(1.35*width))
+    if low>high:
+        return None
+    xs=np.rint(np.linspace(cx-.32*width,cx+.32*width,41)).astype(int)
+    strip=cv2.blur(frame,(3,1))[:,xs].astype(np.float32)
+    contrast=np.max(np.abs(strip[4:]-strip[:-4]),axis=2)
+    ys=np.arange(low,high+1)
+    # Search sloped lines using the weaker quartile of the contrast along
+    # each line. No cropping at a predicted Y to manufacture a bottom.
+    slopes=np.tan(np.deg2rad(np.arange(-12.,13.,1.)))
+    offsets=np.rint(slopes[:,None]*(xs-cx)).astype(int)
+    iy=ys[:,None,None]+offsets[None,:,:]-2
+    scores=contrast[np.clip(iy,0,len(contrast)-1),np.arange(len(xs))]
+    support=np.partition(scores,10,axis=2)[:,:,10]
+    strongest=support.max(axis=1)
+    # Fit both ends before ranking. A grid row across the middle is not
+    # evidence of a seam, even when it is the first high-contrast line.
+    tied=support==strongest[:,None]
+    best=(np.cumsum(tied,axis=1)>tied.sum(axis=1)[:,None]//2).argmax(axis=1)
+    valid,jumps,rims=_stack_seam_sides(frame,left,right,ys,slopes[best],width,cx)
+    step=np.abs(jumps)
+    contour=(step.max(axis=1)>=4.)&((step.min(axis=1)>=2.5)|(rims.max(axis=1)>=9.))
+    flush=rims.min(axis=1)>=9.
+    lines=iy[np.arange(len(ys)),best]+2
+    valid &= (lines.min(axis=1)>=5)&(lines.max(axis=1)<bottom-5)
+    samples=np.clip(lines,5,len(mask)-6)
+    valid &= (mask[samples-5,xs].mean(axis=1)>=.85)&(mask[samples+5,xs].mean(axis=1)>=.75)
+    ok=valid&(((strongest>=6.)&contour)|((strongest>=10.)&flush))
+    if top<=3:
+        # Without a visible top we cannot check cube height. A jaw can
+        # perturb one outline beside a grid row. Require a seam at both
+        # rims or a contour break corroborated by contrast at that rim.
+        corner=((step>=6.)&(rims>=12.)).any(axis=1)
+        ok &= flush|corner
+    if not ok.any():
+        return None
+    # A cropped third layer may expose two boundaries. Use the previous
+    # measurement only at the same camera pitch, never as a substitute edge.
+    merit=np.minimum(strongest,30.)+np.minimum(step,8.).sum(axis=1)*.6
+    if prior is not None:
+        stationary=all(abs(pose[j]-previous['pose'][j])<=2 for j in (0,1,2))
+        merit-=(.35 if stationary else .15)*np.abs(ys-prior)
+    if top<=3 and (prior is None or not stationary):
+        # Do not let a brighter lower tier win over a supported upper seam.
+        first=ys[np.argmax(ok)]
+        ok &= ys<=first+.45*width
+    i=int(np.argmax(np.where(ok,merit,-np.inf)))
+    j=best[i]
+    return dict(cx=cx,bottom=float(ys[i]),tilt=float(np.rad2deg(np.arctan(slopes[j]))),
+                previous_bottom_px=prior,side_shift_px=jumps[i].tolist(),rim_contrast=rims[i].tolist(),
+                detector='held_stack_seam',combined_bottom_px=int(bottom),seam_contrast=float(strongest[i]))
+
+
+def zone1_cube_on_board(frame,shift,reference_box):
+    """Measure the cube relative to the registered board, not to the jaws."""
+    dx,dy=shift['cx'],shift['bottom']
+    rows=[b for b in red_boxes(frame) if not b['clipped']
+          and abs(b['cx']-dx-reference_box['cx'])<=26.
+          and abs(b['bottom']-dy-reference_box['bottom'])<=24.
+          and .72<=b['width']/reference_box['width']<=1.60
+          and .72<=b['height']/reference_box['height']<=1.32]
+    if len(rows)!=1:
+        return None
+    b=rows[0]
+    edge=transport_cube_edge(frame,b)
+    if edge is None:
+        return None
+    # The red inner pads can join the contour above the front face.
+    # Use the sides near the cube's lower edge where the pads cannot reach.
+    sample=frame[max(0,b['bottom']-23):b['bottom']-8,b['x']:b['x']+b['width']]
+    h,s,v=cv2.split(cv2.cvtColor(sample,cv2.COLOR_BGR2HSV))
+    valid=((h<11)|(h>=171))&(s>=95)&(v>=45)
+    cols=np.flatnonzero(np.mean(valid,axis=0)>.6)
+    if len(cols)<.66*reference_box['width'] or cols[-1]-cols[0]>.1*reference_box['width']+reference_box['width']:
+        return None
+    cx=b['x']+.5*(cols[0]+cols[-1])-dx
+    y=b['bottom']-dy
+    return dict(cx=cx,bottom=y,tilt=edge['tilt'],stability_coordinates=[cx,y,edge['tilt']])
+
+
+def placed_cube_shift(before,after):
+    horizontal,depth,yaw=(float(after[key]-before[key]) for key in ('cx','bottom','tilt'))
+    return dict(horizontal_px=round(horizontal,2),floor_edge_px=round(depth,2),tilt_change_deg=round(yaw,2),
+                upright=abs(after['tilt'])<=5.,
+                unmoved=abs(horizontal)<=3. and abs(depth)<=3.5 and abs(yaw)<=3.)
+
+
+def placed_edge_view(frame,reference,upper_target,pose,previous=None):
+    if upper_target is not None:
+        if reference is not None:
+            previous=dict(edge=reference,pose=pose)
+        edge=stacked_cargo_edge(frame,upper_target,previous,pose)
+        if edge is None:
+            return None
+        b=dict(cx=edge['cx'],bottom=edge['bottom'])
+    else:
+        options=[b for b in red_boxes(frame) if not b['clipped'] and
+                 300<=b['cx']<=380 and 245<=b['bottom']<=355 and b['height']>=80]
+        if len(options)!=1:
+            return None
+        b=options[0]
+        edge=transport_cube_edge(frame,b)
+    if reference is not None and (abs(b['cx']-reference['cx'])>18. or
+            abs(b['bottom']-reference['bottom'])>18.):
+        return None
+    if edge is None or abs(edge['tilt'])>5.:
+        return None
+    return dict(edge,box=b,stability_coordinates=[edge['cx'],edge['bottom'],edge['tilt']])
 
 
 def raised_cargo_edge(frame,tilt):
@@ -1362,6 +1632,32 @@ def unique_adjacent_wall_guide(zone,linked,lanes):
             return None
         matches.append(choices[0])
     return matches[0] if matches and all(choice==matches[0] for choice in matches) else None
+
+
+def middle_bay_from_flanks(raw, lanes, target_x, tolerance):
+    """Use both real outer symbols to find the hidden circle's bay."""
+    if 2 in raw or 1 not in raw or 3 not in raw:
+        return None
+    left,right=raw[1],raw[3]
+    # Two adjacent bay pitches, in the installed left-to-right order.
+    if not (350.<=right['x']-left['x']<=570. and abs(right['y']-left['y'])<=56.):
+        return None
+    x=(left['x']+right['x'])/2.
+    y=(left['y']+right['y'])/2.
+    middle=[g for g in lanes if not g.get('shape_only') and g['w']>0.
+            and left['x']+125.<g['x']<right['x']-125.]
+    if not middle:
+        # A midpoint alone may request a floor check, never a wheel pulse.
+        if abs(x-target_x)<=tolerance:
+            return dict(x=x,y=y,w=0.,shape_only=True)
+        return None
+    if len(middle)!=1:
+        return None
+    guide=middle[0]
+    if (abs(guide['x']-x)<=27. and 22.<=guide['y']-y<=61.
+            and 175.<=guide['x']-left['x']<=285. and 175.<=right['x']-guide['x']<=285.):
+        return guide
+    return None
 
 
 def triangle_guide_from_circle(raw, lanes, target_x, tolerance):
@@ -1626,9 +1922,9 @@ def warehouse_floor_front(a,b,camera,tilt,yaw,wide_yaw=False,*,diagnostics=None)
 def warehouse_jaw_pixels(a,b,tilt,jaw_tick,probe=False,mid_near=False,*,min_bottom=205,diagnostics=None):
     """Locate both independently visible jaw fasteners in the current view."""
     if not ((436 if probe else 465)<=jaw_tick<=WAREHOUSE_MAX_OPEN_TICK and 611<=tilt<=(646 if mid_near else 627) and
-            not b['clipped'] and 315<=b['cx']<=347 and min_bottom<=b['bottom']<=(352 if mid_near else 282)):
+            not b['clipped'] and warehouse_cube_in_view(b['cx']) and min_bottom<=b['bottom']<=(352 if mid_near else 282)):
         if diagnostics is not None:
-            diagnostics.update(reason='search_window_out_of_range',jaw_tick=jaw_tick,tilt=tilt,
+            diagnostics.update(reason='search_window_out_of_range',center_limits_px=[WAREHOUSE_CUBE_MIN_X_PX,WAREHOUSE_CUBE_MAX_X_PX],jaw_tick=jaw_tick,tilt=tilt,
                                clipped=b['clipped'],center_px=b['cx'],bottom_px=b['bottom'],
                                bottom_limits_px=[float(min_bottom),352 if mid_near else 282])
         return None
@@ -1654,26 +1950,35 @@ def warehouse_jaw_pixels(a,b,tilt,jaw_tick,probe=False,mid_near=False,*,min_bott
             scores=cv2.matchTemplate(gray[top:bot,left:right],template,cv2.TM_CCOEFF_NORMED)
             _,score,_,(x,y)=cv2.minMaxLoc(scores)
             scores[max(0,y-6):y+7,max(0,x-7):x+8]=-1.
-            minimum=.74 if alternate=='high_tilt' else (.72 if alternate is True else .66)
+            minimum=WAREHOUSE_LEFT_TIP_MIN_SCORE if side==0 else (
+                .74 if alternate=='high_tilt' else (.72 if alternate is True else .66))
             margin=score-cv2.minMaxLoc(scores)[1] if score>=minimum else None
-            if score<minimum or margin<.065:
+            if score<minimum or margin<WAREHOUSE_TIP_MIN_LEAD:
                 if diagnostics is not None:
                     rejected[str(alternate)]=dict(reason='template_score_low' if margin is None else 'template_match_ambiguous',
                                                    side=('left','right')[side],score=round(score,3),minimum=minimum,
-                                                   lead=None if margin is None else round(margin,3),minimum_lead=.065)
+                                                   lead=None if margin is None else round(margin,3),minimum_lead=WAREHOUSE_TIP_MIN_LEAD)
                 break
-            pair.append((left+x+9,top+y+9))
+            px,py=left+x+9,top+y+9
+            # A mask edge can match the template while its center is blank.
+            if side==0 and np.ptp(gray[py-2:py+3,px-2:px+3])==0:
+                if diagnostics is not None:
+                    rejected[str(alternate)]=dict(reason='blank_tip_center',side='left',pixel=(px,py),
+                                                  center_contrast=0,score=round(score,3),minimum=minimum)
+                break
+            pair.append((px,py))
         if len(pair)==2:
             (lx,ly),(rx,ry)=pair
             limit=(191 if mid_near else 175)+max(0.,jaw_tick-481)*.88
             if ((96 if probe else 113)<=rx-lx<=limit and abs(ly-ry)<=7. and
-                    abs((lx+rx)*.5-cx)<=14.):
+                    abs((lx+rx)*.5-cx)<=WAREHOUSE_JAW_CENTER_LIMIT_PX):
                 matches=pair
                 break
             if diagnostics is not None:
                 rejected[str(alternate)]=dict(reason='template_pair_geometry',tips=pair,span_px=rx-lx,
                                                height_difference_px=abs(ly-ry),center_error_px=abs((lx+rx)*.5-cx),
-                                               span_limits_px=[96 if probe else 113,limit])
+                                               span_limits_px=[96 if probe else 113,limit],
+                                               center_limit_px=WAREHOUSE_JAW_CENTER_LIMIT_PX)
     if matches is None and diagnostics is not None:
         diagnostics.update(reason='no_template_pair',templates=rejected)
     return matches
@@ -1682,9 +1987,9 @@ def warehouse_jaw_pixels(a,b,tilt,jaw_tick,probe=False,mid_near=False,*,min_bott
 def warehouse_paired_fasteners(frame, box, tilt, tick, probe=False,*,min_bottom=205,diagnostics=None):
     """Resolve comparable matches by testing both ends as one physical pair."""
     if (not (436 if probe else 465)<=tick<=WAREHOUSE_MAX_OPEN_TICK or not 611<=tilt<=646 or
-            box['clipped'] or not 315<=box['cx']<=347 or not min_bottom<=box['bottom']<=352):
+            box['clipped'] or not warehouse_cube_in_view(box['cx']) or not min_bottom<=box['bottom']<=352):
         if diagnostics is not None:
-            diagnostics.update(reason='search_window_out_of_range',jaw_tick=tick,tilt=tilt,
+            diagnostics.update(reason='search_window_out_of_range',center_limits_px=[WAREHOUSE_CUBE_MIN_X_PX,WAREHOUSE_CUBE_MAX_X_PX],jaw_tick=tick,tilt=tilt,
                                clipped=box['clipped'],center_px=box['cx'],bottom_px=box['bottom'],
                                bottom_limits_px=[float(min_bottom),352])
         return None
@@ -1720,14 +2025,16 @@ def warehouse_paired_fasteners(frame, box, tilt, tick, probe=False,*,min_bottom=
         for rs,right in sides[1]:
             dx,dy=right[0]-left[0],abs(right[1]-left[1])
             off=abs((right[0]+left[0])*.5-mid)
-            if ((99 if probe else 114)<=dx<=187+max(0.,tick-481)*.86 and dy<=5 and off<=12 and max(ls,rs)>=.79):
+            if ((99 if probe else 114)<=dx<=187+max(0.,tick-481)*.86 and dy<=5
+                    and off<=WAREHOUSE_JAW_CENTER_LIMIT_PX and max(ls,rs)>=.79):
                 candidates.append((.55*min(ls,rs)+.45*max(ls,rs)-.013*dy-.003*off,left,right))
     candidates.sort(reverse=True)
     if not candidates:
         if diagnostics is not None:
             diagnostics.update(reason='no_pair_matches_geometry' if all(sides) else 'tip_candidates_missing',
                                candidates_per_side=[len(s) for s in sides],span_limits_px=[99 if probe else 114,
-                               187+max(0.,tick-481)*.86],height_difference_limit_px=5,center_limit_px=12)
+                               187+max(0.,tick-481)*.86],height_difference_limit_px=5,
+                               center_limit_px=WAREHOUSE_JAW_CENTER_LIMIT_PX)
         return None
     score,left,right=candidates[0]
     if any(score-s<.045 and any(max(abs(u-v) for u,v in zip(p,q))>6.
@@ -1737,6 +2044,18 @@ def warehouse_paired_fasteners(frame, box, tilt, tick, probe=False,*,min_bottom=
                                top_pairs=[[round(s,3),a,b] for s,a,b in candidates[:3]],minimum_lead=.045)
         return None
     return [left,right]
+
+
+def jaw_spacing_mm(jaw_tick):
+    return 47.+(jaw_tick-474)*WAREHOUSE_JAW_MM_PER_TICK
+
+
+def warehouse_jaw_contour(frame,box,tilt,tick,probe,minimum,detail,camera=None):
+    row=None
+    if camera is not None:
+        row=float(projected_tilt_pixels(np.float64([[330.,228.]]),camera,625,tilt)[0,1])
+    return jaw_contour.estimate_pair(frame,box,tilt,tick,jaw_spacing_mm(tick),probe=probe,
+                                     min_bottom=minimum,diagnostics=detail,projected_row=row)
 
 
 def warehouse_jaw_points(matches,camera,tilt,jaw_tick,*,diagnostics=None):
@@ -1753,7 +2072,7 @@ def warehouse_jaw_points(matches,camera,tilt,jaw_tick,*,diagnostics=None):
     # 47 mm between screws at tick 474, with measured empty openings
     # at 436 and 475. The wide approach uses a short extrapolation;
     # final contact is always remeasured in the original aperture band.
-    spacing=47.+(jaw_tick-474)*WAREHOUSE_JAW_MM_PER_TICK
+    spacing=jaw_spacing_mm(jaw_tick)
     system=np.column_stack((-rays[0],rays[1]))
     scale=np.linalg.lstsq(system,[spacing,0.,0.],rcond=-1.)[0]
     if np.min(scale)<=0.:
@@ -1761,10 +2080,10 @@ def warehouse_jaw_points(matches,camera,tilt,jaw_tick,*,diagnostics=None):
             diagnostics.update(reason='jaw_rays_behind_camera',ray_distances_mm=scale.tolist())
         return None
     residual=float(np.linalg.norm(system@scale-[spacing,0.,0.]))
-    if residual>3.:
+    if residual>WAREHOUSE_JAW_SPAN_RESIDUAL_MM:
         if diagnostics is not None:
             diagnostics.update(reason='jaw_span_fit_residual',span_mm=float(spacing),
-                               residual_mm=round(residual,3),limit_mm=3.)
+                               residual_mm=round(residual,3),limit_mm=WAREHOUSE_JAW_SPAN_RESIDUAL_MM)
         return None
     return rays*scale[:,None],spacing-8.
 
@@ -1774,7 +2093,14 @@ def warehouse_open_midface(a,b,camera,tilt,jaw_tick,yaw,wide_yaw=False,probe=Fal
     """Legacy floor-relative measurement, also used for deliberate squaring."""
     if not (611<=tilt<=627 and (wide_yaw or (yaw is not None and abs(yaw)<=15.))):
         return None
-    matches=warehouse_jaw_pixels(a,b,tilt,jaw_tick,probe,mid_near)
+    if not mid_near and b['bottom']>282:
+        return None
+    detail={}
+    outline=warehouse_jaw_contour(a,b,tilt,jaw_tick,probe,205,detail,camera)
+    if outline is None:
+        return None
+    matches=(outline if detail.get('method')=='yellow_cover' else
+             jaw_contour.refine(outline,warehouse_jaw_pixels(a,b,tilt,jaw_tick,probe,mid_near),detail))
     geometry=warehouse_jaw_points(matches,camera,tilt,jaw_tick)
     if geometry is None:
         return None
@@ -1791,7 +2117,22 @@ def warehouse_open_midface(a,b,camera,tilt,jaw_tick,yaw,wide_yaw=False,probe=Fal
                 floor_yaw_deg=math.degrees(bearing),inner_gap_mm=inner_gap,
                 jaw_depths_mm=ends[:,1].tolist(),
                 jaw_heights_mm=(86.81-ends[:,2]).tolist(),
-                fasteners_px=matches,cx=float(b['cx']),bottom=float(b['bottom']))
+                fasteners_px=matches,jaw_contour=detail,cx=float(b['cx']),bottom=float(b['bottom']))
+
+
+def _check_near_cube_depth(depth_error):
+    if depth_error>NEAR_CUBE_DEPTH_ERROR_MAX_MM:
+        raise ValueError('Near cube depth residual {:.3f}mm exceeds {:.1f}mm'.format(
+            depth_error,NEAR_CUBE_DEPTH_ERROR_MAX_MM))
+
+
+def _check_near_cube_fit(rms,bottom_px,apparent_error,depth_error,yaw):
+    if rms>NEAR_CUBE_OUTLINE_RMS_MAX_PX or apparent_error>6.0 or abs(yaw)>15.:
+        raise ValueError('Cube outline RMS {:.3f}px (max {:.1f}px), bottom residual {:.1f}px, '
+                         'apparent error {:.3f}mm (max 6mm), depth residual {:.3f}mm, '
+                         'yaw {:.2f}deg (max +/-15deg)'.format(
+                             rms,NEAR_CUBE_OUTLINE_RMS_MAX_PX,bottom_px,apparent_error,depth_error,yaw))
+    _check_near_cube_depth(depth_error)
 
 
 def near_cube_silhouette(a,b,camera,tilt,ground):
@@ -1847,15 +2188,13 @@ def near_cube_silhouette(a,b,camera,tilt,ground):
     check=warehouse_planar_points([[b['cx'],b['bottom']-.5+bottom[idx]]],camera,tilt)[0]
     apparent_error=abs(float(check[1]-ground[1]))
     yaw=float(narrow[idx,2])
-    if score[idx]>4.4 or apparent_error>4.2 or depth_error>5. or abs(yaw)>15.:
-        raise ValueError('Cube outline RMS {:.1f}px, bottom residual {:.1f}px, depth residual {:.1f}mm, yaw {:.1f}deg'.format(
-            score[idx],bottom[idx],depth_error,yaw))
+    _check_near_cube_fit(score[idx],bottom[idx],apparent_error,depth_error,yaw)
     return yaw,max(depth_error,apparent_error)
 
 
 def near_cube_floor(a,b,camera,tilt):
     """Check complete lower silhouette against the metric 30 mm top face."""
-    if b['clipped'] or b['bottom']>352 or abs(b['cx']-331.)>16.:
+    if b['clipped'] or b['bottom']>352 or not warehouse_pick_centered(b['cx']):
         raise ValueError('Near cube is not fully framed')
     ground=warehouse_planar_points([[b['cx'],b['bottom']-.5]],camera,tilt)[0]
     yaw,depth_error=near_cube_silhouette(a,b,camera,tilt,ground)

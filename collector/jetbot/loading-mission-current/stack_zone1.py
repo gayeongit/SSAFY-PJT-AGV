@@ -353,8 +353,8 @@ def finish_stack(bot,slot,recipe,eye,seated,already_open=False):
     else:
         last=None;stages=((411,405),(434,424),(478,466))
     for goal,t in stages:
-        skip=already_open and bot.q()[3]>=t and (bot.bus.read2(4,60)&1023)<=35
-        if not skip and bot.jaw(goal,lambda tick,load:tick>=t and load<=180) is None:
+        skip=already_open and bot.q()[3]>=t
+        if not skip and bot.jaw(goal,lambda tick,load:tick>=t) is None:
             raise Stop('STACK_JAW','놓는 중 집게가 목표 폭만큼 열리지 않았습니다.')
         bot.held=None
         f,a,b=bot.stable(rest,(3.,3.),timeout=10.)

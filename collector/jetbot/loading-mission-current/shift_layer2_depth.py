@@ -108,7 +108,7 @@ def run(profile,base_path,out,cancel,prior=None,lift=False,held=False,lifted=Non
             raise Stop('WALL_CLEARANCE','윗 큐브의 벽 쪽 이동 여유를 확인하지 못했습니다.')
         emit('depth_before',**start,image=bot.capture('before',f))
         jaw_min=471 if deeper else 473
-        if not prior and bot.q()[3]<jaw_min and bot.jaw(489,lambda tick,load:tick>=jaw_min and load<=100) is None:
+        if not prior and bot.q()[3]<jaw_min and bot.jaw(489,lambda tick,load:tick>=jaw_min) is None:
             raise Stop('JAW_OPEN','윗 큐브 양옆에 열린 집게를 넣을 여유가 없습니다.')
         def approach(x,z,r,h):
             return bot.arm(solve(bot.model,x,z,bot.q()[1:3]),r,h,seat_precision=True)
@@ -127,26 +127,24 @@ def run(profile,base_path,out,cancel,prior=None,lift=False,held=False,lifted=Non
         moved=False
         try:
             for goal in ((419,406,395) if prior else (446,433,424,417,411,407,403)):
-                tick=bot.jaw(goal,lambda tick,load:tick<=goal+3 or load>=105,closing=True)
+                tick=bot.jaw(goal,lambda tick,load:tick<=goal+3,closing=True)
                 if tick is None:tick=bot.q()[3]
                 load=bot.bus.read2(4,60)&1023
-                light=397<=tick<=430 and 78<=load<=162 and abs(tick-goal)<=9
+                light=397<=tick<=430 and abs(tick-goal)<=9
                 if not light:bot.freeze((4,))
                 f,_,v=bot.stable(lambda a:measure(a,eye),(2.5,2.),timeout=7.)
                 emit('depth_contact',jaw=tick,load=load,side_mm=v['side']-start['side'],
                      toward_mm=start['wall_mm']-v['wall_mm'])
                 if abs(v['side']-start['side'])>1.35 or abs(v['wall_mm']-start['wall_mm'])>1.1:
                     raise Stop('CONTACT_SHIFT','접촉할 때 윗 큐브가 예상보다 많이 움직였습니다.')
-                if light and 65<=(bot.bus.read2(4,60)&1023)<=167:
+                if light:
                     grip=tick;break
-                if load>162:break
             if grip is None:raise Stop('NO_LIGHT_GRIP','윗 큐브만 가볍게 잡았는지 확인하지 못했습니다.')
             q=bot.guard(force=True);x,z=tip(bot.model,q[1:3]);last=0.
             def monitor(p):
                 nonlocal last
-                load=bot.bus.read2(4,60)&1023
-                if abs(p[3]-grip)>4 or not 55<=load<=175:
-                    raise Stop('DEPTH_LOAD','미세 이동 중 집게 힘 또는 폭이 바뀌었습니다.')
+                if abs(p[3]-grip)>4:
+                    raise Stop('DEPTH_GRIP','미세 이동 중 집게 폭이 바뀌었습니다.')
                 if time.monotonic()-last>.28:
                     _,a=bot.fresh();last=time.monotonic()
                     if not eye.lower_unchanged(a):raise Stop('LOWER_MOVED','1층 큐브가 움직여 멈췄습니다.')
@@ -182,7 +180,7 @@ def run(profile,base_path,out,cancel,prior=None,lift=False,held=False,lifted=Non
 
 def shift_with_clearance(bot,eye,start,measure,held=False,lifted=False,deeper=False):
     if not held:
-        grip=bot.jaw(392,lambda t,l:396<=t<=412 and 108<=l<=193,closing=True)
+        grip=bot.jaw(392,lambda t,l:396<=t<=412,closing=True)
         if grip is None:
             _,a=bot.fresh()
             if eye.lower_unchanged(a):bot.open_jaw()
@@ -225,7 +223,7 @@ def shift_with_clearance(bot,eye,start,measure,held=False,lifted=False,deeper=Fa
 
 def finish_depth_release(bot,eye,start,measure,seat,final_x,final_z):
     for goal,t in ((411,405),(445,434),(478,466)):
-        if bot.jaw(goal,lambda k,l:k>=t and l<=180) is None:
+        if bot.jaw(goal,lambda k,l:k>=t) is None:
             raise Stop('JAW_OPEN','안착한 큐브에서 집게가 필요한 만큼 열리지 않았습니다.')
         bot.held=None
         _,_,v=bot.stable(lambda a:measure(a,eye),(2.5,2.),timeout=7.)

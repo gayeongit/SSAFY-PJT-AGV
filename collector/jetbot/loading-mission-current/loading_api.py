@@ -273,7 +273,7 @@ def place_cube(color, zone, layer, **options):
 
 
 def warehouse_view(**options):
-    """Open the jaws, raise the arm and verify the warehouse view without picking."""
+    """Open, raise, face the warehouse and drive to its center without picking."""
     from cube_transfer import execute
     return execute(None,None,None,warehouse_view_only=True,**options)
 

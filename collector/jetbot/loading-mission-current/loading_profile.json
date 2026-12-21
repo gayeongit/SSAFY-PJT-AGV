@@ -21,7 +21,7 @@
   "warehouse_midface_forward_bias_mm": 1.5,
   "warehouse_midface_lower_bias_mm": 1.0,
   "warehouse_grip_offset_mm": {"forward": 5.0, "down": 5.0},
-  "warehouse_pick_contact_extra_mm": {"forward": 3.0, "down": 3.0},
+  "warehouse_pick_contact_extra_mm": {"forward": 12.0, "down": 10.0, "increment_mm": [5.0, 5.0]},
   "warehouse_right_jaw_height_calibration": {
     "id": "right-jaw-ruler-630-2026-12-09-v2",
     "pan_tick": 935,
@@ -46,6 +46,7 @@
   },
   "warehouse_side_grip_attempt": {"clearance_mm": 0.1, "lateral_mm": 4.0},
   "warehouse_alignment_lateral_mm": 3.0,
+  "warehouse_final_alignment_residual_mm": 8.0,
   "warehouse_open_approach_lateral_max_mm": 25.0,
   "warehouse_stationary_lateral_trim_max_mm": 3.0,
   "warehouse_open_realign_floor_tolerance_mm": 2.5,
@@ -292,6 +293,16 @@
     "rear_wall_clearance_mm_estimate": 18.61, "physical_top_mm": 90.0,
     "lower_layers_motion_px": {"1":[-0.039,0.472],"2":[-0.965,0.319]},
     "lower_layers_verified_unchanged": true
+  },
+  "first_floor_descent": {
+    "reference_zone": 2,
+    "source": "2026-12-20 direct placement after 2e1191135e22",
+    "approach_ticks": [[852,534],[859,540],[866,546],[874,554]],
+    "release_ticks": [882,557],
+    "release_bottom_min_px": 250,
+    "tag_midpoint_y_px": 316,
+    "bottom_before_release_px": 337,
+    "bottom_after_release_px": 341
   },
   "cube_transfer_targets": {
     "1:1": {"image":"fixtures/zone1-lipless-layer1-approved.jpg", "release":[59,892,554,623], "face":[289,245,374,319], "guide_x":347, "source":"new-zone1-withdraw-1796552011377.jsonl"},

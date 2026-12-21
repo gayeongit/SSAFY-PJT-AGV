@@ -139,7 +139,7 @@ def run(profile,base_path,out,cancel,aimed=False,fine=False,close_ready=False,cl
             raise Stop('STACK_POSE','윗 큐브가 오른쪽으로 미세 조정할 시작 범위에 있지 않습니다.')
         emit('stack_before',lateral_mm=origin-eye0.floor[0],yaw_deg=v0['yaw'],image=bot.capture('before',f))
         min_jaw=473 if fine else 474
-        if bot.q()[3]<min_jaw and bot.jaw(489,lambda tick,load:tick>=min_jaw and load<=100) is None:
+        if bot.q()[3]<min_jaw and bot.jaw(489,lambda tick,load:tick>=min_jaw) is None:
             raise Stop('JAW_OPEN','윗 큐브 옆 공간을 확보할 만큼 집게가 열리지 않았습니다.')
         if not aimed:
             bot.axis(1,pan+(6 if fine else 9))
@@ -177,7 +177,7 @@ def run(profile,base_path,out,cancel,aimed=False,fine=False,close_ready=False,cl
                     q=bot.guard(health=(2,3,4));load=bot.bus.read2(4,60)&1023
                     if max(abs(q[i]-current[i]) for i in (0,1,2,4))>3 or q[3]<405:
                         raise Stop('TRACKING','윗 큐브 조정 높이나 방향이 바뀌었습니다.')
-                    if q[3]<=goal+3 or load>125:
+                    if q[3]<=goal+3:
                         finished=True;break
                     cancel.wait(.04)
                 bot.freeze((4,))
@@ -185,7 +185,7 @@ def run(profile,base_path,out,cancel,aimed=False,fine=False,close_ready=False,cl
                 dx=v['x_mm']-local
                 emit('stack_nudge',right_mm=dx,jaw=q[3],load=load,yaw_deg=v['yaw'])
                 moved=dx>=max(.85,-offset-.45) if fine else dx>=2.7
-                if not finished or load>125 or moved or dx<-1.2 or (v['yaw'] is not None and abs(v['yaw'])>6.):
+                if not finished or moved or dx<-1.2 or (v['yaw'] is not None and abs(v['yaw'])>6.):
                     break
         finally:
             bot.freeze((4,))

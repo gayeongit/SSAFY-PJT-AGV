@@ -9,7 +9,7 @@ import tarfile
 from instrument_control_guards import instrument_control_guards
 
 HERE = Path(__file__).resolve().parents[1] / 'jetbot' / 'loading-mission-current'
-FILES=['cube_transfer.py','loading_api.py','loading_mission.py','loading_motion.py','loading_vision.py','loading_markers.py','cube_instances.py','loading_profile.json','stack_zone1.py',
+FILES=['cube_transfer.py','first_floor_descent.py','loading_api.py','loading_mission.py','loading_motion.py','startup_clearance.py','jaw_contour.py','loading_vision.py','loading_markers.py','cube_instances.py','loading_profile.json','stack_zone1.py',
        'fixtures/zone1.jpg','fixtures/zone2.jpg','fixtures/zone1-floor-reference.jpg','fixtures/warehouse-open-jaw-tips.png',
        'fixtures/zone1-lipless-layer1-approved.jpg','fixtures/zone1-lipless-layer2-approved.jpg','fixtures/zone1-lipless-layer3-approved.jpg',
        'fixtures/warehouse-open-jaw-alt-view.png','fixtures/warehouse-open-jaw-near-view.png',

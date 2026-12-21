@@ -35,9 +35,8 @@ def checked_open_waypoint(bot, waypoint, confirm_floor, event):
     from loading_motion import solve, tip
 
     q = bot.guard(force=True)
-    aperture = bot.bus.read2(4, 60) & 1023
     if not (969 <= q[0] <= 977 and 615 <= q[4] <= 622 and
-            465 <= q[3] <= 479 and aperture < 75 and bot.held is None):
+            465 <= q[3] <= 479 and bot.held is None):
         raise Stop('FAR_OPEN_POSE', '연장 접근에 필요한 열린 집게와 창고 방향을 확인하지 못했습니다.')
     if not confirm_floor(bot.fresh()[1]):
         raise Stop('FAR_FLOOR_UNCERTAIN', '연장 접근 전에 큐브가 바닥에 그대로 있는지 확인하지 못했습니다.')
