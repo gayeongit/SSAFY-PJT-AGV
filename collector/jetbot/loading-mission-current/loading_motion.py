@@ -5041,16 +5041,19 @@ class Live:
             isolated=(not near and not far and target.get('metric_view_reference') is not None
                       and target['metric_view_reference'].fit.get('isolated_faces'))
             if angled:
-                # Centering may still correct a lateral offset. Test the best
-                # available opening here and the actual two gaps before descent.
+                # Compare total opening to cube width before descent. Estimated
+                # left/right margins are diagnostics, not contact measurements.
                 from warehouse_midface import angled_jaw_room
                 yaw=ref.fit['yaw_deg']
                 room=angled_jaw_room(yaw,math.degrees(ref.floor_edge[1]),vis.WAREHOUSE_MAX_OPEN_TICK,0.,
                                       minimum_mm=self.p['warehouse_side_grip_attempt']['clearance_mm'])
-                if room is None or not room['fits']:
-                    raise Stop('JAW_APERTURE','중앙에 정렬해도 돌아간 큐브의 양쪽 여유가 부족합니다.',
+                if room is None:
+                    raise Stop('CUBE_FACE_UNALIGNED','윗면과 밑변에서 큐브 방향을 확인하지 못했습니다.',
                                details=dict(phase='angled_plan',room=room,top_deg=yaw,
                                             floor_deg=math.degrees(ref.floor_edge[1])))
+                if room['gap_mm']<room['cube_span_mm']:
+                    raise Stop('JAW_APERTURE','최대 집게 폭 %.2fmm보다 큐브 폭 %.2fmm가 큽니다.' %
+                               (room['gap_mm'],room['cube_span_mm']),details=dict(phase='angled_plan',room=room))
             elif yaw is None or abs(yaw)>(15.5 if isolated else 15.):
                 raise Stop('CUBE_FACE_UNALIGNED','창고에서 집게와 평행한 두 면을 확인하지 못했습니다.',
                            details=dict(yaw_deg=yaw,limit_deg=15.5 if isolated else 15.))
@@ -6891,9 +6894,9 @@ class Live:
                             load=load,contact_limit_mm=10.,height_limit_mm=GRIP_POSITION_LIMIT_MM,
                             mean_depth_limit_mm=GRIP_POSITION_LIMIT_MM,height_spread_limit_mm=2.8,reference_tick=o['jaw_tick'])
                 self.emit('warehouse_angled_contact_measured',**detail)
-                if (not self.at_warehouse_pick_pan(q[0]) or abs(q[3]-o['jaw_tick'])>1 or room is None or not room['fits'] or not radial[0]<=x<=radial[1]
+                if (not self.at_warehouse_pick_pan(q[0]) or abs(q[3]-o['jaw_tick'])>1 or room is None or not radial[0]<=x<=radial[1]
                         or not low<=z<=high):
-                    raise Stop('JAW_3D_ALIGNMENT','열린 집게의 양쪽 여유나 정지 자세를 확인하지 못했습니다.',
+                    raise Stop('JAW_3D_ALIGNMENT','회전한 큐브의 접촉점 또는 집게 자세를 확인하지 못했습니다.',
                                details=detail)
                 if angled_contact_ready(o):
                     def confirm(pic):
@@ -6901,7 +6904,7 @@ class Live:
                         if sample is None or not angled_contact_ready(sample):
                             return None
                         current=angled_contact_room(reference,sample,minimum)
-                        if current is None or not current['fits']:
+                        if current is None:
                             return None
                         if (abs(current['offset_mm']-room['offset_mm'])>1. or
                                 max(abs(np.subtract(sample['depth_mm'],o['depth_mm'])))>1.5 or
@@ -6920,8 +6923,8 @@ class Live:
                         _,final=adjusted
                         actual=self.guard(force=True)
                         room=angled_contact_room(reference,final,minimum)
-                        if room is None or not room['fits'] or not angled_contact_ready(final):
-                            raise Stop('JAW_3D_ALIGNMENT','보정 후 회전한 큐브 양쪽 여유를 확인하지 못했습니다.',
+                        if room is None or not angled_contact_ready(final):
+                            raise Stop('JAW_3D_ALIGNMENT','보정 후 회전한 큐브의 접촉점을 확인하지 못했습니다.',
                                        details=dict(pose=actual,room=room,offset_mm=applied_offset))
                     plan['contact_quality']=contact_quality(final)
                     self.emit('warehouse_angled_close_ready',pose=actual,room=angled_contact_room(reference,final,minimum),
@@ -8358,8 +8361,9 @@ class Live:
         self.emit('warehouse_angled_entry',**detail)
         if room is None or abs(top-reference.fit['yaw_deg'])>4.:
             raise Stop('JAW_CUBE_MOVED','집기 직전 윗면과 밑변으로 같은 큐브 방향을 확인하지 못했습니다.',details=detail)
-        if not room['fits']:
-            raise Stop('JAW_APERTURE','현재 집게 폭에서 돌아간 큐브의 한쪽 이상 여유가 부족합니다.',details=detail)
+        if room['gap_mm']<room['cube_span_mm']:
+            raise Stop('JAW_APERTURE','하강 전 집게 폭 %.2fmm가 큐브 폭 %.2fmm보다 좁습니다.' %
+                       (room['gap_mm'],room['cube_span_mm']),details=detail)
         return reference.with_floor_match(box,match[1])
 
     def calibrate_pick_approach(self,plan,reference):
@@ -8591,21 +8595,33 @@ class Live:
         side=self.p['warehouse_side_grip_attempt']
         room=angled_jaw_room(reference.fit['yaw_deg'] if plan.get('angled_grip') else yaw_deg,
                               yaw_deg,q[3],lateral,minimum_mm=side['clearance_mm'])
-        checks=dict(pan_ticks=(abs(q[0]-cfg['pan_tick']),self.p['warehouse_pick_frame']['pan_tolerance']),
-                    pan_drift_ticks=(abs(q[0]-anchor[0]),3),tilt_ticks=(abs(q[4]-reference.tilt),2),
+        pan_limit=self.p['warehouse_pick_frame']['pan_tolerance']
+        checks=dict(pan_ticks=(abs(q[0]-cfg['pan_tick']),pan_limit),
+                    pan_drift_ticks=(abs(q[0]-anchor[0]),pan_limit),tilt_ticks=(abs(q[4]-reference.tilt),2),
                     cube_shift_mm=(shift,cfg['max_cube_shift_mm']),
                     yaw_change_deg=(yaw_delta,cfg['max_yaw_change_deg']))
-        # angled_jaw_room already accounts for lateral offset on both sides.
+        # The pad margins are inferred from the image. Once the jaws are down
+        # use the measured opening and actual contact, never the estimated fits flag.
         failed={key:dict(actual=value,maximum=limit) for key,(value,limit) in checks.items()
                 if not math.isfinite(value) or value>limit}
-        if room is None or not room['fits']:
-            failed['opening']=dict(jaw_tick=q[3],range_ticks=[465,vis.WAREHOUSE_MAX_OPEN_TICK],
-                                   minimum_side_mm=side['clearance_mm'],room=room)
+        labels=dict(pan_ticks='회전축 목표 오차(눈금)',pan_drift_ticks='접근 중 회전축 변화(눈금)',
+                    tilt_ticks='카메라 기울기 오차(눈금)',cube_shift_mm='큐브 이동량(mm)',
+                    yaw_change_deg='큐브 방향 변화(도)')
+        reasons=['%s %.3f, 상한 %.3f' % (labels[key],checks[key][0],checks[key][1])
+                 for key in checks if key in failed]
+        if not 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK:
+            failed['opening']=dict(jaw_tick=q[3],range_ticks=[465,vis.WAREHOUSE_MAX_OPEN_TICK])
+            reasons.append('집게 열림 %s눈금, 허용 465~%s눈금' % (q[3],vis.WAREHOUSE_MAX_OPEN_TICK))
+        elif room is None:
+            top=reference.fit['yaw_deg'] if plan.get('angled_grip') else yaw_deg
+            failed['orientation']=dict(top_deg=top,floor_deg=yaw_deg,max_delta_deg=4.,max_abs_deg=43.)
+            reasons.append('윗면 %.2f도, 밑변 %.2f도, 방향 차이 상한 4도, 각도 절댓값 상한 43도' % (top,yaw_deg))
         detail=dict(phase=phase,frame_id=f.get('frame_id'),pose=q,center_mm=current.tolist(),
-                    cube_shift_mm=shift,yaw_deg=yaw_deg,lateral_mm=lateral,room=room,failed_checks=failed)
+                    cube_shift_mm=shift,yaw_deg=yaw_deg,lateral_mm=lateral,room=room,failed_checks=failed,
+                    anchor_pan_tick=anchor[0],target_pan_tick=cfg['pan_tick'],side_clearance_advisory=True)
         self.emit('warehouse_cube_position_checked',**detail)
         if failed:
-            raise Stop('JAW_3D_ALIGNMENT','큐브 위치 또는 집게 양쪽 여유가 집기 범위를 벗어났습니다.',
+            raise Stop('JAW_3D_ALIGNMENT','집기 전 확인 실패 — '+', '.join(reasons),
                        details=detail)
         # A cube shifted towards the camera needs less reach. Check the
         # remaining error against that cube, without accumulating corrections.
