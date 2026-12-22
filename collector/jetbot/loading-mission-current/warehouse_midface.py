@@ -24,7 +24,9 @@ WAREHOUSE_PROBE_CENTER_X_MM = 16.25
 GRIP_POSITION_LIMIT_MM = 6.0
 # Same cube, previous floor edge vs. current floor edge during grip verification.
 FLOOR_RECHECK_POSITION_LIMIT_MM = 10.0
+FLOOR_BOX_CENTER_LIMIT_PX = 20.0
 FLOOR_RECHECK_YAW_LIMIT_DEG = 10.0
+CUBE_FACE_ABSOLUTE_YAW_LIMIT_DEG = 20.0
 NEAR_PAIRED_LATERAL_MM = 4.0
 OPEN_SIDE_CLEARANCE_MM = 0.1
 STALL_FACE_LIMIT_MM = 20.0
@@ -1393,13 +1395,13 @@ def _visible_jaw_pair(frame, box, tilt, tick, probe=False, previous=None, *, min
                            pair_search=paired or dict(reason='unverified_contour'),had_previous_pair=previous is not None)
     if px is not None:
         if previous is not None:
-            points,_,old_aperture=previous[:3]
-            move=abs(old_aperture-tick)
-            if any(abs(new[0]-old[0])>22+move*.7 or abs(new[1]-old[1])>40
+            points=previous[0]
+            tip_limit_px=40
+            if any(abs(new[0]-old[0])>tip_limit_px or abs(new[1]-old[1])>tip_limit_px
                    for new,old in zip(px,points)):
                 if diagnostics is not None:
                     diagnostics.update(reason='reacquired_tips_disagree_with_previous',tips=px,
-                                       previous=points,limits_px=[22+move*.7,40],tracker=tracked)
+                                       previous=points,limits_px=[tip_limit_px,tip_limit_px],tracker=tracked)
                 if not allow_linkage:
                     return None
                 px=None
@@ -1758,7 +1760,7 @@ class FloorReference:
             return None
         if match is not None:
             measured=float(np.degrees(match[1]))
-            absolute_limit=43. if self.fit.get('angled') else 15.5
+            absolute_limit=43. if self.fit.get('angled') else CUBE_FACE_ABSOLUTE_YAW_LIMIT_DEG
             if abs(measured)<=absolute_limit and abs(measured-yaw)<=yaw_limit_deg:
                 return match
             if reference_yaw is None and abs(measured)<=12. and abs(measured-yaw)<=7.5:
@@ -1781,7 +1783,7 @@ class FloorReference:
         # tolerate that wider silhouette when top and floor geometry are
         # independently checked by floor_reacquire.
         width_tolerance=max(10.,min(18.,.20*old['width'])) if reacquire else 10.
-        center_tolerance=11. if reacquire else 7.
+        center_tolerance=FLOOR_BOX_CENTER_LIMIT_PX
         visible=warehouse_instances(frame)
         boxes=[b for b in visible
                if not (b['clipped'] or b.get('partitioned') or b.get('unresolved') or b.get('occluded'))
@@ -1856,7 +1858,7 @@ class FloorReference:
         if box is None:
             return None
         top_yaw=warehouse_yaw(frame,box,self.floor_camera,self.tilt)
-        top_limit=43. if self.fit.get('angled') else 12.
+        top_limit=43. if self.fit.get('angled') else CUBE_FACE_ABSOLUTE_YAW_LIMIT_DEG
         if top_yaw is None or abs(top_yaw)>top_limit:
             if diagnostics is not None:
                 diagnostics.update(reason='cube_top_yaw_unavailable' if top_yaw is None else 'cube_top_yaw_outside_limit',

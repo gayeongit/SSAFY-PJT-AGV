@@ -32,6 +32,7 @@ from shoulder_control import ShoulderControl
 
 from cube_detector import detect_cubes
 from cube_transfer_jobs import CubeTransferJobs
+from collector_bridge_api import environment, valid_cube, valid_job
 
 
 def detect_blue(frame):
@@ -254,7 +255,36 @@ def require_jog_clearance():
         bus.close()
 
 
-def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, look=None, shoulder=None, cube_jobs=None):
+def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, look=None, shoulder=None, cube_jobs=None,
+                 *, bridge_token='', dashboard_ips=()):
+    dashboard_hosts={'127.0.0.1','::1'}.union(dashboard_ips)
+    ready=threading.Event()
+    def initialized():
+        if cube_jobs is None:
+            return False
+        if not ready.is_set() and (worker is None or worker.snapshot()['camera']['ok']):
+            ready.set()
+        return ready.is_set()
+
+    def wheels_stopped():
+        d=drive.get_status()
+        return d.get('stop_confirmed') is True and not d.get('running') and not d.get('armed')
+
+    if cube_jobs is not None:
+        cube_jobs.stationary=wheels_stopped
+
+    def available():
+        require_stationary(drive,gripper)
+        require_grasp_clear(grasp)
+        if look is not None and look.status()['busy']:
+            raise GraspError('CAMERA_BUSY','카메라가 움직이는 중입니다.')
+        if not wheels_stopped() or (worker is not None and not worker.snapshot()['camera']['ok']):
+            raise RuntimeError('차체 정지와 카메라 준비 상태를 확인하세요.')
+
+    def local_only():
+        if cube_jobs is not None and cube_jobs.local_blocked() is True:
+            raise GraspError('LISTEN_ACTIVE','Listen을 끄고 현장 확인을 마친 뒤 조작하세요.')
+
     # Serialize admission only; stop and heartbeat requests always bypass it.
     admission = threading.Lock()
     class Handler(BaseHTTPRequestHandler):
@@ -275,6 +305,20 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
 
         def do_GET(self):
             path = self.path.split('?', 1)[0]
+            if path=='/api/place-cube/status':
+                if not initialized():
+                    self.send_json(503,{'error':'젯봇 초기화 중입니다.'})
+                elif self.client_address[0] not in dashboard_hosts and not cube_jobs.dashboard_status()['listen']:
+                    self.send_json(403,{'error':'Listen이 꺼져 있습니다.'})
+                else:
+                    self.send_json(200,cube_jobs.bridge_status())
+                return
+            if self.client_address[0] not in dashboard_hosts:
+                self.send_json(403,{'error':'등록된 관제 기기에서만 사용할 수 있습니다.'})
+                return
+            if path=='/api/local/place-cube/status' and cube_jobs is not None:
+                self.send_json(200,dict(cube_jobs.dashboard_status(),configured=bool(bridge_token)))
+                return
             if path == '/api/frame':
                 body = json.dumps(worker.snapshot(), ensure_ascii=False).encode('utf-8')
                 content_type = 'application/json; charset=utf-8'
@@ -290,7 +334,7 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
             elif path in ('/api/look-around/status', '/api/loading-view/status') and look is not None:
                 self.send_json(200, look.status())
                 return
-            elif path in ('/api/place-cube/status','/api/warehouse-view/status',
+            elif path in ('/api/warehouse-view/status',
                           '/api/loading-zone/approach/status') and cube_jobs is not None:
                 self.send_json(200, cube_jobs.status())
                 return
@@ -301,7 +345,65 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                 return
             self.send_body(200, body, content_type)
 
+        def read_json(self):
+            length=int(self.headers.get('Content-Length','0'))
+            if not 0<length<=16384:
+                raise ValueError('요청 크기가 올바르지 않습니다.')
+            self.connection.settimeout(3)
+            payload=json.loads(self.rfile.read(length).decode('utf-8'))
+            if not isinstance(payload,dict):
+                raise ValueError('JSON 객체가 필요합니다.')
+            return payload
+
+        def authenticated(self,token):
+            provided=self.headers.get_all('X-Cube-Control') or []
+            return bool(token and len(provided)==1 and
+                        secrets.compare_digest(provided[0].encode('utf-8'),token.encode('utf-8')))
+
+        def bridge_post(self):
+            if not self.authenticated(bridge_token):
+                return self.send_json(403,{'error':'외부 제어 인증에 실패했습니다.'})
+            if cube_jobs is None:
+                return self.send_json(503,{'error':'젯봇 초기화 중입니다.'})
+            if not cube_jobs.dashboard_status()['listen']:
+                return self.send_json(403,{'error':'Listen이 꺼져 있습니다.'})
+            try:
+                body=self.read_json()
+                if self.path.endswith('/stop'):
+                    if not valid_job(body):
+                        raise ValueError('job_id 문자열이 필요합니다.')
+                    result=cube_jobs.stop_external(body)
+                else:
+                    if not valid_cube(body):
+                        raise ValueError('color는 red, green, blue 중 하나, zone과 layer는 1~3 정수여야 합니다.')
+                    if not initialized():
+                        return self.send_json(503,{'error':'젯봇 초기화 중입니다.'})
+                    if not admission.acquire(blocking=False):
+                        return self.send_json(409,{'error':'다른 제어 요청을 처리하고 있습니다.'})
+                    try:
+                        if not cube_jobs.dashboard_status()['listen']:
+                            return self.send_json(403,{'error':'Listen이 꺼져 있습니다.'})
+                        if cube_jobs.status()['busy']:
+                            raise RuntimeError('작업 중입니다.')
+                        available()
+                        if look is not None:
+                            look.chassis_moved()
+                        result=cube_jobs.start_external(body)
+                    finally:
+                        admission.release()
+                self.send_json(202,dict(job_id=result['job_id'],status='running'))
+            except (ValueError, UnicodeError):
+                self.send_json(422,{'error':'요청 필드나 값이 올바르지 않습니다.'})
+            except (GraspError,RuntimeError) as exc:
+                self.send_json(409,{'error':str(exc)})
+            except Exception:
+                self.send_json(503,{'error':'장비와 작업 상태를 확인하세요.'})
+
         def do_POST(self):
+            if self.path in ('/api/place-cube','/api/place-cube/stop'):
+                return self.bridge_post()
+            if self.client_address[0] not in dashboard_hosts or not self.authenticated(control_token):
+                return self.send_json(403,{'error':'등록된 관제 기기에서 화면을 새로고침하세요.'})
             grasp_actions = {'/api/object-detection':'object_detection',
                              '/api/select-target':'select_target',
                              '/api/move-optimization':'move_optimization',
@@ -318,24 +420,32 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
             look_action = look_actions.get(self.path) if look is not None else None
             shoulder_step = self.path == '/api/arm/step' and shoulder is not None
             shoulder_stop = self.path == '/api/arm/stop' and shoulder is not None
-            cube_actions={'/api/place-cube':'start','/api/place-cube/stop':'stop',
+            cube_actions={'/api/local/place-cube':'start','/api/local/place-cube/stop':'stop',
+                          '/api/local/listen':'listen','/api/local/confirm-exit':'confirm_exit',
                           '/api/loading-zone/approach':'loading_approach','/api/loading-zone/approach/stop':'stop',
                           '/api/warehouse-view':'warehouse_view','/api/warehouse-view/stop':'stop'}
             cube_action=cube_actions.get(self.path) if cube_jobs is not None else None
             if not any((action, grasp_action, drive_action, look_action, shoulder_step, shoulder_stop, cube_action)):
                 self.send_json(404, {'error': '지원하지 않는 API입니다.'})
                 return
-            if not secrets.compare_digest(self.headers.get('X-Cube-Control', ''), control_token):
-                self.send_json(403, {'error': '웹 화면을 새로 고침한 뒤 다시 시도하세요.'})
-                return
             try:
-                length = int(self.headers.get('Content-Length', '0'))
-                if not 0 < length <= 16384:
-                    raise ValueError('요청 크기가 올바르지 않습니다.')
-                self.connection.settimeout(3)
-                payload = json.loads(self.rfile.read(length).decode('utf-8'))
-                if not isinstance(payload, dict):
-                    raise ValueError('JSON 객체가 필요합니다.')
+                payload=self.read_json()
+                if cube_action in ('listen','confirm_exit'):
+                    with admission:
+                        if cube_action=='listen':
+                            if set(payload)!={'listen'} or type(payload['listen']) is not bool:
+                                raise ValueError('listen은 true 또는 false여야 합니다.')
+                            if payload['listen']:
+                                if not bridge_token or not initialized():
+                                    return self.send_json(503,{'error':'외부 토큰과 젯봇 준비 상태를 확인하세요.'})
+                                available()
+                            cube_jobs.set_listen(payload['listen'])
+                        else:
+                            if not valid_job(payload):
+                                raise ValueError('확인할 작업을 지정하세요.')
+                            cube_jobs.confirm_exit(payload)
+                        result=dict(cube_jobs.dashboard_status(),configured=bool(bridge_token))
+                    return self.send_json(200,result)
                 if loading_view:
                     if set(payload) != {'request_id'}:
                         raise ValueError('적재장소 보기에는 요청 ID만 전달해 주세요.')
@@ -345,6 +455,7 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                     return
                 if cube_action in ('start','warehouse_view','loading_approach'):
                     with admission:
+                        local_only()
                         require_stationary(drive, gripper)
                         require_grasp_clear(grasp)
                         if look is not None and look.status()['busy']:
@@ -369,6 +480,7 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                     if not admission.acquire(blocking=False):
                         raise GraspError('CONTROL_BUSY', '다른 제어가 진행 중입니다. 완료된 뒤 다시 누르세요.')
                     try:
+                        local_only()
                         if cube_jobs is not None and cube_jobs.status()['busy']:
                             raise GraspError('CONTROL_BUSY', '큐브를 옮기는 중입니다.')
                         require_stationary(drive, gripper)
@@ -414,6 +526,7 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                                    or grasp_action in ('grab', 'move_optimization', 'select_target', 'object_detection'))
                 if needs_admission:
                     with admission:
+                        local_only()
                         if cube_jobs is not None and cube_jobs.status()['busy']:
                             raise GraspError('CONTROL_BUSY', '큐브를 옮기는 중입니다.')
                         if look is not None and not look_action and look.status()['busy']:
@@ -485,9 +598,11 @@ def main():
     grasp.warehouse_provider = look.status
     grasp.warehouse_reference_provider = previous_warehouse_reference
     grasp.on_base_motion = look.chassis_moved
+    bridge_token,dashboard_ips=environment()
     cube_jobs = CubeTransferJobs(Path(__file__).resolve().parent)
     server = DashboardServer((args.host, args.port),
-                             make_handler(worker, index, gripper, control_token, grasp, drive, look, shoulder, cube_jobs))
+                             make_handler(worker, index, gripper, control_token, grasp, drive, look, shoulder, cube_jobs,
+                                          bridge_token=bridge_token,dashboard_ips=dashboard_ips))
     worker.thread.start()
     def stop_server(signum, frame):
         raise KeyboardInterrupt

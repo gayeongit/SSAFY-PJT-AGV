@@ -17,6 +17,7 @@ SCAN_TILT = 20.0
 RATE = 20.0                  # maximum planned degrees/second
 ACCELERATION = 60.0          # maximum planned degrees/second squared
 INTERVAL = 0.10
+MOVE_GRACE_S = 10.0
 TOLERANCE = 5                # about 1.06 degrees; require stable feedback
 TICKS_PER_DEGREE = 850.0 / 180.0
 LIMITS = {1: (-80.0, 80.0), 5: (-45.0, 25.0)}
@@ -30,6 +31,20 @@ WAREHOUSE_TILT_RECOVERY_DEG = 10.
 WAREHOUSE_TILT_DEG = (25., 10., -5., -20., -35., -45.)
 WAREHOUSE_REFINEMENTS = 4
 LOADING_VIEW_TILT = 618  # Same floor framing used for the measured zone-1 descent.
+
+
+class CameraMoveTimeout(RuntimeError):
+    def __init__(self, name, axes, goal, actual, elapsed, duration, stable):
+        # Loading recovery handlers match this message exactly. Attach the
+        # final encoder sample separately, before hold() changes the goals.
+        super().__init__('Camera did not reach {} in time'.format(name))
+        self.details = dict(stop_condition='camera_move_timeout', stage=name,
+                            moving_axes=list(axes), elapsed_s=elapsed, planned_s=duration,
+                            grace_s=MOVE_GRACE_S, timeout_s=duration + MOVE_GRACE_S,
+                            tolerance_ticks=TOLERANCE, stable_samples=stable)
+        for sid, axis in ((1, 'pan'), (5, 'tilt')):
+            self.details[axis] = dict(target_ticks=goal[sid], actual_ticks=actual[sid],
+                                      delta_ticks=goal[sid] - actual[sid])
 
 
 def angle(position):
@@ -256,8 +271,8 @@ class CameraMotion:
             recovery_floor = (highest_tilt - 2
                               if recovering and highest_tilt < NEUTRAL_TILT else None)
             self.guard(actual, recovery_floor)
-            if now-started > duration + 3.0:
-                raise RuntimeError('Camera did not reach {} in time'.format(name))
+            if now-started > duration + MOVE_GRACE_S:
+                raise CameraMoveTimeout(name, axes, goal, actual, now-started, duration, stable)
             if 5 not in axes and abs(actual[5] - goal[5]) > TOLERANCE:
                 raise RuntimeError('Camera tilt drifted during pan')
             if 1 not in axes and abs(actual[1] - goal[1]) > TOLERANCE:

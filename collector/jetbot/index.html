@@ -109,6 +109,15 @@
     .transfer-fields label { display:grid; min-width:0; gap:5px; font-size:12px; }
     .transfer-fields select { width:100%; background:#101a2b; color:#edf3ff; border:1px solid #526683;
       border-radius:7px; min-height:34px; padding:4px; font:inherit; }
+    .listen-row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:12px 14px; margin:0 0 16px; border:1px solid #324962; border-radius:9px; background:#101d2c; }
+    .listen-row strong { font-size:14px; }
+    .listen-row small { display:block; font-size:12px; color:var(--muted); margin-top:4px; }
+    #listen { display:inline-flex; align-items:center; gap:9px; padding:8px 0 8px 6px; font-size:12px; font-weight:600; background:none; border:none; color:var(--muted); cursor:pointer; }
+    #listen:disabled { cursor:not-allowed; opacity:.75; }
+    #listen::after { content:""; width:36px; height:20px; border-radius:14px; background:radial-gradient(circle at 10px 10px,#e2e9f2 6px,transparent 7px),#4a5f78; }
+    #listen[aria-checked=true] { color:var(--teal); }
+    #listen[aria-checked=true]::after { background:radial-gradient(circle at 26px 10px,white 6px,transparent 7px),#218375; }
+    #confirm-exit { width:100%; margin:12px 0; border:1px solid #b58943; border-radius:7px; padding:10px; background:#382c18; color:#ffda94; cursor:pointer; }
     #cube-transfer-status { min-height:2.5em; }
   </style>
 </head>
@@ -218,6 +227,10 @@
         </details>
       </section>
       <section class="card transfer-panel" aria-labelledby="cube-transfer-title">
+        <div class="listen-row">
+          <div><strong>Listen</strong><small id="listen-note" role="status">제어 모드 확인 중</small></div>
+          <button id="listen" role="switch" aria-label="Listen 외부 요청 수신" aria-describedby="listen-note" aria-checked="false" type="button" disabled>OFF</button>
+        </div>
         <h3 id="cube-transfer-title">큐브 옮기기</h3>
         <p class="card-note">창고를 보고 선택한 색을 찾으면 지정한 구역과 층에 놓습니다.</p>
         <form id="cube-transfer-form" aria-describedby="cube-transfer-status">
@@ -238,6 +251,7 @@
           </div>
         </form>
         <p class="card-note" role="status" id="cube-transfer-status">자동 적재 상태 확인 중</p>
+        <button id="confirm-exit" type="button" hidden>정지 및 작업 공간 확인</button>
       </section>
     </div>
     <footer class="bottom"><span>JETSON NANO / OPENCV</span><span>카메라 영상은 실시간으로 갱신됩니다.</span></footer>
@@ -253,6 +267,9 @@
       const stop = document.getElementById('cube-transfer-stop');
       const output = document.getElementById('cube-transfer-status');
       const approachOutput = document.getElementById('stack-status');
+      const listen = document.getElementById('listen');
+      const listenNote = document.getElementById('listen-note');
+      const confirmExit = document.getElementById('confirm-exit');
       const fields = Array.from(form.querySelectorAll('select'));
       for (const field of fields) {
         const key = 'cube-transfer.' + field.name;
@@ -271,12 +288,22 @@
 
       function render() {
         const busy = !!(state && state.busy);
-        const controlChanged = cubeMotionBusy !== (sending || busy) || cubeApproachAvailable !== Boolean(state);
-        cubeMotionBusy = sending || busy;
+        const listening = Boolean(state && state.listen);
+        const blocked = sending || busy || listening;
+        const controlChanged = cubeMotionBusy !== blocked || cubeApproachAvailable !== Boolean(state);
+        cubeMotionBusy = blocked;
         cubeApproachAvailable = Boolean(state);
-        start.disabled = sending || !state || busy || armLiftInFlight;
-        stop.disabled = sending || !busy || state.status === 'stopping';
-        fields.forEach(field => { field.disabled = sending || busy; });
+        listen.disabled = sending || busy || !state || armLiftInFlight || !state.configured;
+        listen.setAttribute('aria-checked', String(listening));
+        listen.textContent = !state ? '—' : listening ? 'ON' : 'OFF';
+        listenNote.textContent = !state ? '제어 모드 확인 중' : state.review ? '현장 확인 필요'
+          : listening ? (busy ? '외부 작업 진행 중' : '외부 API 요청 대기 중')
+          : state.configured === false ? '로컬 작업 · 외부 토큰 미설정' : '로컬 작업 · 외부 요청 차단';
+        confirmExit.hidden = !(state && state.review);
+        confirmExit.disabled = sending;
+        start.disabled = blocked || !state || armLiftInFlight;
+        stop.disabled = sending || !busy || state.status === 'stopping' || state.stopping || state.review;
+        fields.forEach(field => { field.disabled = blocked; });
         let message = '자동 적재 대기 중';
         if (!state) message = '자동 적재 상태를 확인할 수 없습니다.';
         else if (state.operation === 'warehouse_view') {
@@ -293,6 +320,7 @@
         } else if (state.status !== 'idle') {
           message = state.reason || '지정한 위치로 옮기지 못했습니다.';
         }
+        if (state && state.review) message = state.reason;
         if (commandError) message = commandError;
         if (output.textContent !== message) output.textContent = message;
         const approachMessage = approachError || (state && state.operation === 'loading_approach' ? message : '');
@@ -300,7 +328,7 @@
         if (controlChanged) renderDrive();
       }
 
-      async function request(suffix, payload, endpoint = '/api/place-cube') {
+      async function request(suffix, payload, endpoint = '/api/local/place-cube') {
         const options = {cache:'no-store'};
         if (payload) {
           options.method = 'POST';
@@ -334,10 +362,13 @@
         commandError = '';
         approachError = '';
         render();
-        try { state = await request(suffix, payload, endpoint); }
+        try {
+          const result = await request(suffix, payload, endpoint);
+          state = Object.assign({listen:state && state.listen, configured:state && state.configured}, result);
+        }
         catch (error) {
           commandError = error.message;
-          if (endpoint) approachError = commandError;
+          if (endpoint === '/api/loading-zone/approach') approachError = commandError;
         }
         finally {
           sending = false;
@@ -346,6 +377,15 @@
         }
       }
 
+      listen.addEventListener('click', () => {
+        if (!listen.disabled) command('', {listen:!state.listen}, '/api/local/listen');
+      });
+      confirmExit.addEventListener('click', () => {
+        if (!state || !state.review || sending) return;
+        if (window.confirm('장비가 멈추고 집게와 작업 공간이 비었나요? 확인하면 다음 요청을 받을 수 있습니다.')) {
+          command('', {job_id:state.job_id}, '/api/local/confirm-exit');
+        }
+      });
       form.addEventListener('submit', event => {
         event.preventDefault();
         if (start.disabled) return;

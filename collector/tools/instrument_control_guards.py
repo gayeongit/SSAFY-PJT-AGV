@@ -7,7 +7,7 @@ import ast
 from pathlib import Path
 
 
-EXCEPTION_NAMES = {'Stop', 'NoLift', 'RuntimeError', 'ValueError', 'InterruptedError',
+EXCEPTION_NAMES = {'Stop', 'NoLift', 'RuntimeError', 'CameraMoveTimeout', 'ValueError', 'InterruptedError',
                    'RaisedFaceCorrection', 'ContactFluctuation', 'ProofGripDip', 'WarehouseTiltMiss',
                    'WarehouseResampleBlocked', 'GraspError', 'JawLateralTrim', 'PickTargetLost'}
 PROBE = '_jetbot_control_checks'

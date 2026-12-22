@@ -1,11 +1,15 @@
 """Dashboard job admission and progress; all robot motion lives in the child."""
 import json
+import os
 import signal
 import subprocess
 import sys
 import threading
 import uuid
 from pathlib import Path
+
+
+from collector_bridge_api import BridgeState, valid_cube, valid_job
 
 
 STAGES = {
@@ -30,6 +34,56 @@ class CubeTransferJobs:
         self.process = None
         self.thread = None
         self.state = dict(status='idle', busy=False)
+        self.bridge = BridgeState(self.app)
+        self.stationary = lambda: False
+        if self.bridge.state['busy']:
+            self.state=dict(self.bridge.state,external=True)
+
+    def bridge_status(self):
+        with self.lock:
+            return self.bridge.public()
+
+    def dashboard_status(self):
+        with self.lock:
+            current=self.bridge.state if self.bridge.state['busy'] else self.state
+            return dict(current,listen=self.bridge.listen,review=bool(current.get('review')))
+
+    def set_listen(self,enabled):
+        with self.lock:
+            if self.state['busy'] or self.bridge.state['busy']:
+                raise RuntimeError('작업 종료와 인계 구역 확인 후 모드를 바꿀 수 있습니다.')
+            self.bridge.listen=enabled
+
+    def local_blocked(self):
+        with self.lock:
+            return self.bridge.listen or self.bridge.state['busy']
+
+    def confirm_exit(self,payload):
+        with self.lock:
+            b=self.bridge
+            if (self.process is not None or not b.state.get('review')
+                    or b.state['job_id']!=payload.get('job_id') or not self.stationary()):
+                raise RuntimeError('정지 상태와 퇴장 확인 대상 작업을 확인하세요.')
+            b.complete(b.state['outcome'],b.state['outcome_reason'])
+            self.state=dict(self.state,**b.public())
+            self.state.pop('review',None)
+
+    def start_external(self,payload):
+        if not valid_cube(payload):
+            raise ValueError('color는 red, blue, green 중 하나, zone과 layer는 1~3 정수여야 합니다.')
+        return self._start([payload['color'],str(payload['zone']),str(payload['layer'])],
+                           'transfer',payload,external=True)
+
+    def stop_external(self,payload):
+        if not valid_job(payload):
+            raise ValueError('job_id 문자열이 필요합니다.')
+        with self.lock:
+            state=self.bridge.state
+            if not state['busy'] or state['job_id']!=payload['job_id']:
+                raise RuntimeError('진행 중인 외부 작업 ID와 다릅니다.')
+            self._stop_locked()
+            return self.bridge.public()
+
 
     def status(self):
         with self.lock:
@@ -64,23 +118,40 @@ class CubeTransferJobs:
         return self._start(['--loading-approach',color,str(zone),str(layer)],'loading-approach',
                            dict(operation='loading_approach',zone=zone,layer=layer,color=color))
 
-    def _start(self,args,prefix,fields):
+    def _start(self,args,prefix,fields,external=False):
         with self.lock:
-            if self.state['busy']:
+            if self.bridge.listen!=external:
+                raise RuntimeError('현재 Listen 설정에서 허용되지 않는 요청입니다.')
+            if self.state['busy'] or self.bridge.state['busy']:
                 raise RuntimeError('다른 젯봇 작업이 진행 중입니다.')
             release=self.app/'loading-mission-current'/'cube_transfer.py'
             if not release.is_file():
                 raise RuntimeError('자동 적재 코드가 설치되어 있지 않습니다.')
             job_id=uuid.uuid4().hex[:12]
             run_log=self.app/'loading-test-runs'/(prefix+'-'+job_id+'.jsonl')
-            process=self.launcher(
-                [sys.executable,'-u',str(release.resolve()),*args,'--log',str(run_log)],
-                cwd=str(self.app),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-                stderr=None,universal_newlines=True)
+            argv=[sys.executable,'-u',str(release.resolve()),*args,'--log',str(run_log)]
+            previous=self.bridge.state
+            if external:
+                self.bridge.begin(job_id,fields)
+            try:
+                process=self.launcher(
+                    argv,cwd=str(self.app),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                    env={k:v for k,v in os.environ.items() if k!='CUBE_CONTROL_TOKEN'},
+                    stderr=None,universal_newlines=True)
+            except Exception:
+                if external:
+                    if previous['job_id']:
+                        self.bridge.save(previous)
+                    else:
+                        self.bridge.path.unlink()
+                        self.bridge.state=previous
+                raise
             self.process=process
             stage=('들고 있는 큐브와 운반 자세 확인 중' if fields.get('operation')=='loading_approach'
                    else '창고 주시를 시작합니다')
             self.state=dict(status='running',busy=True,job_id=job_id,stage=stage,**fields)
+            if external:
+                self.state.update(external=True)
             self.thread = threading.Thread(target=self._collect,args=(process,))
             self.thread.start()
             return dict(self.state)
@@ -96,7 +167,7 @@ class CubeTransferJobs:
                         continue
                     if not isinstance(event,dict):
                         continue
-                    if 'progress' in event:
+                    if isinstance(event.get('progress'),dict):
                         update=event['progress']
                         stage=STAGES.get(update.get('event'))
                         if update.get('event')=='view_ready':
@@ -105,31 +176,50 @@ class CubeTransferJobs:
                         if update.get('event')=='mission_stage':
                             stage={'align_loading_zone':'적재 구역으로 이동 중',
                                    'approach_loading_target':'집게를 닫은 채 놓기 직전까지 하강 중'}.get(update.get('stage'))
-                        if stage:
-                            with self.lock:
-                                if self.state['status'] == 'running':
-                                    self.state['stage'] = stage
+                        with self.lock:
+                            if stage and self.state['status']=='running':
+                                self.state['stage']=stage
+                            if self.state.get('external'):
+                                self.bridge.progress(update,stage)
                     if isinstance(event.get('result'),dict):
                         result=event['result']
         finally:
-            process.wait()
+            rc=process.wait()
             with self.lock:
                 if result is None:
                     if self.state['status']=='stopping':
                         result=dict(status='cancelled',reason='큐브 옮기기를 멈췄습니다.')
                     else:
                         result=dict(status='stopped',reason='젯봇 작업이 결과를 남기기 전에 종료됐습니다.')
-                self.state.update(result,busy=False)
                 self.process=None
+                if self.state.get('external'):
+                    if rc and result.get('status')=='placed':
+                        result=dict(status='stopped',reason='실행 프로세스가 비정상 종료됐습니다.')
+                    try:
+                        stopped=self.stationary()
+                    except Exception:
+                        stopped=False
+                    self.bridge.finish(result,stopped)
+                    self.state.update(self.bridge.public())
+                else:
+                    self.state.update(result,busy=False)
 
     def stop(self, payload=None):
         with self.lock:
             if self.process is not None:
                 if (payload or {}).get('job_id', self.state['job_id']) != self.state['job_id']:
                     raise RuntimeError('이전 작업의 정지 요청입니다.')
-                self.state.update(status='stopping',stage='큐브 옮기기를 멈추는 중')
-                self.process.send_signal(signal.SIGTERM)
+                self._stop_locked()
             return dict(self.state)
+
+    def _stop_locked(self):
+        if self.process is None or self.state['status']=='stopping':
+            return
+        stage='큐브 옮기기를 멈추는 중'
+        self.state.update(status='stopping',stage=stage)
+        if self.state.get('external'):
+            self.bridge.state.update(stopping=True,stage=stage)
+        self.process.send_signal(signal.SIGTERM)
 
     def shutdown(self):
         self.stop()

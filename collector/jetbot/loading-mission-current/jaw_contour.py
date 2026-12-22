@@ -7,6 +7,11 @@ import cv2
 import numpy as np
 
 
+COVER_RIM_MIN = 0.30
+FALLBACK_CONTOUR_SCORE_MIN = 0.70
+FALLBACK_SUPPORT_MIN = (0.05, 0.25, 0.15)  # Tip, finger sides, upper linkage.
+
+
 # In the 625-tick calibration image the 47 mm screw pitch spans 167 px.
 # Coordinates are relative to each contact screw, positive outwards/upwards.
 # Each part is traced separately so a floor line cannot stand in for a link.
@@ -121,7 +126,58 @@ def cover_at(mask, side, point, scale):
     if not (90 <= x < mask.shape[1] - 90 and 70 <= y < mask.shape[0] - 15):
         return False
     fill, rim = _cover_scores(mask, side, scale, x, x + 1, y, y + 1)
-    return bool(fill[0, 0] >= .66 and rim[0, 0] >= .66)
+    return bool(fill[0, 0] >= .66 and rim[0, 0] >= COVER_RIM_MIN)
+
+
+def _cover_bottoms(mask, tips):
+    """Find the lowest row of each separate sleeve, ignoring unrelated yellow."""
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    bottoms = []
+    used = set()
+    for x, y in tips:
+        label = int(labels[y, x])
+        if not label or label in used:
+            return None
+        used.add(label)
+        left, top, width, height, area = map(int, stats[label])
+        bottom = top + height - 1
+        if area < 300 or height < 32 or bottom >= mask.shape[0] - 1:
+            return None
+        # Use the middle of the bottom edge, not the first pixel on it.
+        xs = np.flatnonzero(labels[bottom, left:left + width] == label)
+        if len(xs) < 3 or xs[-1] - xs[0] + 1 != len(xs):
+            return None
+        bottoms.append((left + float(np.median(xs)), bottom))
+    return bottoms
+
+
+def _resolve_cover_pair(mask, candidates, minimum, detail):
+    """Resolve competing fits using the rubber ends without shifting calibration."""
+    bottoms = _cover_bottoms(mask, candidates[0][2])
+    if bottoms is None:
+        return None
+    detail['bottoms_px'] = bottoms
+    ranked = []
+    for option in candidates:
+        score, scale, points, parts, _ = option
+        if score < 1.48 or not np.all(parts >= minimum):
+            continue
+        # Contact coordinates refer to the screw, slightly above the rubber
+        # edge. Keep that reference for the existing 3-D jaw calibration.
+        delta = np.subtract(bottoms, points)
+        if (np.any(np.abs(delta[:, 0]) > 10 * scale)
+                or np.any(delta[:, 1] < 0) or np.any(delta[:, 1] > 16 * scale)):
+            continue
+        error = float(np.sum(np.hypot(delta[:, 0], delta[:, 1] - 8 * scale)))
+        ranked.append((error, option))
+    if not ranked:
+        return None
+    error, chosen = min(ranked, key=lambda item: item[0])
+    for other_error, other in ranked:
+        if other_error - error < 3 and np.max(np.abs(np.subtract(chosen[2], other[2]))) > 10:
+            return None
+    detail.update(selection='sleeve_bottom', bottom_fit_error_px=round(error, 2))
+    return chosen
 
 
 def _pair_peak(left, right, origin, span):
@@ -162,10 +218,10 @@ def estimate_pair(
         diagnostics.update(reason="contour_outside_view", tilt_tick=tilt, jaw_tick=tick)
         return None
     maps, gradient = _edges(frame)
-    yellow = yellow_mask(frame)
+    sleeve_mask = yellow_mask(frame)
     covers = []
-    if cv2.countNonZero(yellow[65:, 100:540]) >= 600:
-        yellow = cv2.GaussianBlur(yellow.astype(np.float32) / 255., (5, 5), 1.2)
+    if cv2.countNonZero(sleeve_mask[65:, 100:540]) >= 600:
+        yellow = cv2.GaussianBlur(sleeve_mask.astype(np.float32) / 255., (5, 5), 1.2)
     else:
         yellow = None
     profiles = [_profile(i, int(tick)) for i in (0, 1)]
@@ -217,11 +273,19 @@ def estimate_pair(
         return None
     selected = None
     if covers:
-        best = max(covers, key=lambda item: item[0])
+        covers.sort(key=lambda item: item[0], reverse=True)
+        best = covers[0]
         # Both tips must have yellow rubber, a distinct boundary and an
         # independent V-link above them. One yellow background object or a
         # fully hidden pad is not a direct observation of a pair.
-        minimum = (.66, .66, .17)
+        minimum = (.66, COVER_RIM_MIN, .17)
+        close = [c for c in covers if best[0] - c[0] < .035]
+        conflict = next((c for c in close if np.max(np.abs(np.subtract(best[2], c[2]))) > 10), None)
+        if conflict is not None and best[0] >= 1.48 and np.all(best[3] >= minimum):
+            resolved = _resolve_cover_pair(sleeve_mask, close, minimum, diagnostics)
+            if resolved is not None:
+                best = resolved
+                conflict = None
         diagnostics['yellow'] = dict(
             score=round(best[0], 3), minimum_score=1.48,
             fill_rim_link=np.round(best[3].astype(float), 3).tolist(),
@@ -249,20 +313,19 @@ def estimate_pair(
         diagnostics.update(reason="contour_pair_geometry", center_px=box["cx"], span_px=rx - lx)
         return None
     if selected is not None:
-        for other, _, alternative, _, _ in covers:
-            if score - other < .035 and np.max(np.abs(np.subtract(tips, alternative))) > 10:
-                diagnostics.update(reason='ambiguous_yellow_pair', alternative_px=alternative,
-                                   lead=round(score-other, 4), minimum_lead=.035)
-                return None
+        if conflict is not None:
+            diagnostics.update(reason='ambiguous_yellow_pair', alternative_px=conflict[2],
+                               lead=round(score-conflict[0], 4), minimum_lead=.035)
+            return None
         diagnostics.update(method='yellow_cover', independent=True)
         return tips
     # A candidate needs independent evidence on both shafts and upper
     # links. The screw refinement cannot rescue an unsupported outline.
-    if score < 1.04 or np.any(parts < (0.24, 0.40, 0.15)):
+    if score < FALLBACK_CONTOUR_SCORE_MIN or np.any(parts < FALLBACK_SUPPORT_MIN):
         diagnostics.update(
             reason="insufficient_contour_support",
-            minimum_score=1.04,
-            minimum_support=[0.24, 0.40, 0.15],
+            minimum_score=FALLBACK_CONTOUR_SCORE_MIN,
+            minimum_support=list(FALLBACK_SUPPORT_MIN),
         )
         return None
     for other, _, alternative, _, _ in fits:

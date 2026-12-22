@@ -10,9 +10,22 @@ FLOOR_DEPTH_TOLERANCE_MM = 5.0
 FLOOR_DESCENT_MIN_Z_MM = 28.0
 FLOOR_ELBOW_MAX_TICK = 600
 FLOOR_BOARD_TILT_RANGE = (611,632)
+# transfer-f7bf683a6303: the operator confirmed support at (863,532).
+# Arm-model Z in mm, not the height of the cube above the board.
+FLOOR_SEAT_MAX_MM = 39.51
+UPPER_SEAT_HEADROOM_MM = round(FLOOR_SEAT_MAX_MM - 34.42, 2)
 
 
 class FirstFloorDescent:
+    def floor_view_matches(self,pose):
+        """Only reuse the actual pitch of this transfer's verified floor view."""
+        reference=(self.held or {}).get('checked_floor_seat')
+        return (reference is not None and self.region==self.destination and self.destination.level==1
+                and max(abs(pose[i]-reference[i]) for i in (0,4))<=2)
+
+    def seat_height_max(self,target_z):
+        return FLOOR_SEAT_MAX_MM if self.destination.level==1 else target_z+UPPER_SEAT_HEADROOM_MM
+
     def first_floor_route(self):
         """Replay the measured zone 2 descent in each bay's own depth corridor."""
         recipe=self.p['first_floor_descent']
@@ -34,7 +47,7 @@ class FirstFloorDescent:
         sx,sz=tip(self.model,seat)
         # Absolute feedback limit, never a new commanded seat height.
         floor=sz+3.6 if approach_only else FLOOR_DESCENT_MIN_Z_MM
-        seat_max=sz+(8.4 if approach_only else 1.9)
+        seat_max=sz+8.4 if approach_only else self.seat_height_max(sz)
         lo,hi=self.floor_depth-9.,self.floor_depth+6.
         elbow_max=min(FLOOR_ELBOW_MAX_TICK,self.bounds[3][1])
         depth_limit=FLOOR_DEPTH_TOLERANCE_MM
@@ -47,13 +60,14 @@ class FirstFloorDescent:
                         elbow_tick=q[2],elbow_target_tick=seat[1],elbow_limit_tick=elbow_max,
                         elbow_configured_max_tick=FLOOR_ELBOW_MAX_TICK,elbow_motor_limits=self.bounds[3])
         if (self.destination.level!=1 or self.region!=self.destination or
-                abs(start[0]-pan)>6 or not FLOOR_BOARD_TILT_RANGE[0]<=start[4]<=FLOOR_BOARD_TILT_RANGE[1]):
+                not (self.floor_view_matches(start) or FLOOR_BOARD_TILT_RANGE[0]<=start[4]<=FLOOR_BOARD_TILT_RANGE[1])):
             raise Stop('ARM_PATH','1층 하강 시작 자세가 정렬 범위를 벗어났습니다.',
-                       details=dict(pose=start,zone=zone,pan=pan,pan_limit=6,tilt_limits=list(FLOOR_BOARD_TILT_RANGE)))
+                       details=dict(pose=start,zone=zone,pan_target=pan,pan_actual=start[0],tilt_limits=list(FLOOR_BOARD_TILT_RANGE)))
         if not approach_only:
             self.arm_floor_touchdown(start,seat)
         else:
             route=route[:2]+[solve(self.model,sx,sz+6.,seat)]
+        fixed_tilt=start[4]
         time_limit=32.+FEEDBACK_GRACE_S
         deadline=time.monotonic()+time_limit
         def check(q):
@@ -61,10 +75,10 @@ class FirstFloorDescent:
             if q[2]>elbow_max:
                 raise Stop('ARM_TRACKING','1층 하강 팔꿈치 {}눈금이 상한 {}눈금을 초과했습니다.'.format(q[2],elbow_max),
                            details=dict(pose=q,**measurements(q)))
-            if (max(abs(q[j]-start[j]) for j in (0,4))>2 or not lo<=x<=hi
+            if (abs(q[0]-start[0])>2 or abs(q[4]-fixed_tilt)>2 or not lo<=x<=hi
                     or not floor<=z<=54.):
                 raise Stop('ARM_TRACKING','1층 하강 중 집게가 확인된 경로를 벗어났습니다.',
-                           details=dict(pose=q,start=start,actual_mm=(x,z),depth_limits_mm=(lo,hi),
+                           details=dict(pose=q,start=start,fixed_tilt=fixed_tilt,actual_mm=(x,z),depth_limits_mm=(lo,hi),
                                         height_limits_mm=(floor,54.),fixed_axis_limit_ticks=2))
             return x,z
         def rejection(q,u,v):
@@ -131,17 +145,22 @@ class FirstFloorDescent:
             check(p)
             return p
         def verify(q):
+            nonlocal fixed_tilt
             x,z=check(q)
             self.emit('floor_pose_check',zone=zone,pose=q,approach_only=approach_only,**measurements(q))
             if not approach_only and abs(x-sx)<=depth_limit and floor<=z<=seat_max:
                 self.freeze((2,3))
-                f,frame,reading=self.stable(self.floor_release_observation,(2.,2.5,2.,0.),
-                                             timeout=3.,required_frames=2)
+                (f,frame,reading),new_tilt=self.verify_floor_release_view(q)
+                if new_tilt is not None:
+                    fixed_tilt=new_tilt
+                    q=(*q[:4],fixed_tilt)
                 p=self.check_hold()
                 px,pz=check(p)
                 drift=max(abs(a-b) for a,b in zip(p,q))
                 self.emit('floor_release_check',zone=zone,pose=p,**measurements(p),
                           pose_delta_ticks=drift,pose_limit_ticks=2,
+                          native_bottom_px=reading.get('native_bottom',reading['bottom']),
+                          camera_tilt=p[4],reference_tilt=self._floor_touchdown.get('marker_reference_tilt',p[4]),
                           bottom_px=reading['bottom'],minimum_px=reading['threshold_px'],
                           delta_px=reading['delta_px'],tilt_deg=reading['tilt'],tags=reading['tag_ids'])
                 if drift>2 or abs(px-sx)>depth_limit or not floor<=pz<=seat_max:
@@ -177,7 +196,14 @@ class FirstFloorDescent:
                 if approach_only and abs(x-sx)<=depth_limit and floor<=z<=seat_max:
                     return None
                 # Select from live feedback, never wait on an intermediate height.
-                u,v=next(((a,h) for a,h in route if a>s+2),route[-1])
+                threshold=s+2
+                if not approach_only and previous is not None and previous[0]==(s,e):
+                    # A small intermediate command can sit inside the servo deadband.
+                    # Advance the waypoint, keeping the same step and swept-path checks.
+                    threshold=max(threshold,previous[1])
+                    self.emit('floor_waypoint_replanned',zone=zone,pose=q,previous_goal=previous[1:],
+                              release=seat,remaining_height_mm=z-sz)
+                u,v=next(((a,h) for a,h in route if a>threshold),route[-1])
                 u=min(s+8,max(s,u))
                 # If the elbow lagged, take up its dead band with shoulder fixed.
                 # Brake at the measured elbow position, not at the lead command.

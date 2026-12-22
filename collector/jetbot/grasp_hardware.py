@@ -199,6 +199,16 @@ class Executor:
             self.bus._pace()
             result=packet.txPacket();self.bus.last_io=time.monotonic()
             if result!=0:raise RuntimeError('Sync Write failed: '+str(result))
+            # During placement the closed-loop controller checks actual motion.
+            # A stale goal echo alone is neither a failed move nor arrival.
+            observe=getattr(self,'placement_goal_observer',None)
+            if observe is not None:
+                reported={sid:self.bus.read2(sid,42) for sid in goals}
+                if reported!=goals:
+                    actual={sid:self.bus.read2(sid,56) for sid in goals}
+                    observe('placement_goal_readback',requested=goals,reported=reported,
+                            actual=actual,action='continue_from_feedback')
+                return
             for sid,value in goals.items():
                 if self.bus.read2(sid,42)!=value:raise RuntimeError('Goal register was not confirmed')
         finally:packet.clearParam()

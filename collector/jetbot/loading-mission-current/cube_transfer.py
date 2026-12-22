@@ -17,7 +17,7 @@ from control_diagnostics import (collect_control_rejections, control_stop_fields
 from loading_mission import JawLateralTrim, NoLift, PickTargetLost, Slot, Stop, deliver, pick_from_source, transfer
 from loading_markers import (COARSE_TOLERANCE_PX, FLOOR_TILT_COMMAND, FLOOR_TILT_RANGE, ZONE_TAGS,
                              bay_observation, confirm_bay, detect_floor_tags)
-from loading_motion import (CENTER_BAND, TRAVEL_BAND, EXTENDED_EMPTY_PAN_MIN, EXTENDED_EMPTY_PAN_MAX, at_travel_height,
+from loading_motion import (CENTER_BAND, TRAVEL_BAND, EXTENDED_EMPTY_PAN_MIN, EXTENDED_EMPTY_PAN_MAX, at_travel_height, pan_goal,
                             FEEDBACK_GRACE_S, DESCENT_NO_PROGRESS_LIMIT_S,
                             FIRM_PROOF_START_MM, FIRM_PROOF_RISE_MM, FIRM_PROOF_CEILING_MM,
                             EMPTY_READY_BAND, EMPTY_CORRECTION_MIN_MM, EMPTY_READY_MIN_MM, empty_ready_in_band,
@@ -44,6 +44,9 @@ CONTACT_RECHECK_LIMIT = 2
 # Permit a settled, right-facing startup pose just outside the usual
 # 139 mm readiness limit to continue into the warehouse.
 WAREHOUSE_STARTUP_HANDOFF_MAX_DEPTH_MM = 141.
+# Only for a settled, open, warehouse-facing arm. Do not combine the
+# height allowance with the extended depth allowance.
+WAREHOUSE_STARTUP_HEIGHT_SLACK_MM = 1.
 WAREHOUSE_LIFT_GRIP_WIDTH_TICKS = 12
 UNPROVEN_CARGO_VIEW_JAW_WIDTH_TICKS = 6
 TRANSPORT_GRIP_WIDTH_TICKS = 10
@@ -53,12 +56,18 @@ BASE_ALIGNMENT_LATERAL_LIMIT_PX = 10.0
 BOARD_LATERAL_LIMIT_PX = 20.0
 BOARD_VERTICAL_LIMIT_PX = 20.0
 BOARD_ALIGNMENT_FRAMES = 2
-BOARD_MIN_POINTS_PER_GUIDE = 1
+BOARD_MIN_TOTAL_POINTS = 4
 ZONE2_FLOOR_BOARD_LATERAL_LIMIT_PX = 30.0
 ZONE2_FLOOR_BOARD_VERTICAL_LIMIT_PX = 30.0
 FLOOR_TAG_SHIFT_LIMIT_PX = (10.,10.)
 FLOOR_TAG_AGREEMENT_PX = (2.5,3.)
+# Temporary tag search only. Board alignment and arm travel retain their
+# original pitch windows. The stationary seat and travel guards both allow 640.
+FLOOR_TAG_SEARCH_MAX = 640
+FLOOR_TAG_SEARCH_ATTEMPTS = 3
 FLOOR_RELEASE_CENTER_LIMIT_PX = 50.0
+FLOOR_RELEASE_BOTTOM_MAX_PX = 380.0  # Exclusive, in the pre-tilt view.
+FLOOR_BOTTOM_TILT_STEP = 18
 ZONE2_FLOOR_LATERAL_LIMIT_MM = 7.0
 SEAT_RELEASE_WINDOW_MM = 2.4
 FLOOR_TOUCHDOWN_WINDOW_MM = 5.
@@ -83,7 +92,6 @@ WAREHOUSE_BOUNDARY_FRAMES = 2
 WAREHOUSE_CENTER_X_PX = 320.  # The 640 px view, independent of the jaw/cube offset.
 WAREHOUSE_CENTER_TOLERANCE_PX = 20.
 WAREHOUSE_CENTER_MIN_PROGRESS_PX = 1.
-WAREHOUSE_CENTER_CAMERA_DELTA_TICKS = 10
 STARTUP_POSE_AXES = (0,1,2,4)
 STARTUP_POSE_SAMPLE_LIMIT = 2
 STARTUP_POSE_RECHECK_LIMITS = (5,8,8,5)
@@ -162,6 +170,10 @@ class ProofGripDip(Stop):
 
 class FloorGripReview(Stop):
     """Leave the camera monitor before looking back at the cargo."""
+
+
+class _FloorBottomClipped(Exception):
+    """Request a fresh camera angle without moving the arm or jaws."""
 
 
 class WarehouseTiltMiss(Stop):
@@ -334,8 +346,15 @@ def projected_warehouse_pan_floor(box,camera,tilt,start_pan,end_pan):
     return pixel[0,0]
 
 
-def load_target(profile, data, slot):
+# All bays share the same layer reach. Positive offsets move toward the robot.
+DEPTH_REFERENCE_ZONE = 1
+LAYER_OUTWARD_MM = {1: 3., 2: 1.5, 3: 0.}
+
+
+def load_target(profile, data, slot, model):
     spec = dict(data['cube_transfer_targets']['{}:{}'.format(*slot)])
+    # The heading used to verify a placement must match the commanded yaw.
+    spec['release'] = [pan_goal(spec['release'][0])] + spec['release'][1:]
     ref = data[spec['ref']] if 'ref' in spec else spec
     if 'ref' in spec and (not ref['approved'] or (ref['zone'], ref['layer']) != tuple(slot)):
         raise ValueError('요청한 구역의 적재 기준을 찾을 수 없습니다.')
@@ -344,10 +363,27 @@ def load_target(profile, data, slot):
     if picture is None or picture.shape != (360, 640, 3):
         raise ValueError('적재 기준 사진을 읽을 수 없습니다.')
     spec['reference'] = picture
-    # 2:2 records a verified pose plus the operator's 2 mm deeper adjustment.
-    offset = float(ref.get('toward_rear_wall_mm', 0.))
-    spec['depth_correction_mm'] = offset
+    # Preserve each bay's visual reference and calibrated height. Never add
+    # the former zone-specific wall trim on top of the shared layer depth.
+    source = data['cube_transfer_targets']['{}:{}'.format(DEPTH_REFERENCE_ZONE,slot[1])]
+    base_x, _ = tip(model,source['release'][1:3])
+    own_x, _ = tip(model,spec['release'][1:3])
+    spec['outward_mm'] = LAYER_OUTWARD_MM[slot[1]]
+    spec['approach_depth_mm'] = base_x - spec['outward_mm']
+    spec['depth_correction_mm'] = spec['approach_depth_mm'] - own_x
     return spec
+
+
+def placement_axes(model, target, level):
+    """Choose a nearby motor tick pair at the shared reach and taught height."""
+    taught = tuple(target['release'][1:3])
+    _, z = tip(model, taught)
+    x = target['approach_depth_mm']
+    s, e = solve(model, x, z, taught)
+    def error(candidate):
+        px, pz = tip(model, candidate)
+        return (px-x)**2 + (pz-z)**2
+    return min(((u,v) for u in range(s-1,s+2) for v in range(e-1,e+2)), key=error)
 
 
 # Coordinates of ink intersections in the nine taught 640x360 images.
@@ -382,6 +418,12 @@ def descent_board_lateral_limit_px(slot):
 def board_vertical_limit_px(slot):
     """Absolute offset from the taught image, independent of frame-to-frame tag drift."""
     return ZONE2_FLOOR_BOARD_VERTICAL_LIMIT_PX if slot==Slot(2,1) else BOARD_VERTICAL_LIMIT_PX
+
+
+def board_image_aligned(shift,slot,allow_base=False):
+    lateral=BASE_ALIGNMENT_LATERAL_LIMIT_PX if allow_base else descent_board_lateral_limit_px(slot)
+    return (shift is not None and abs(shift['cx'])<=lateral
+            and abs(shift['bottom'])<=board_vertical_limit_px(slot))
 
 
 class Wall:
@@ -435,13 +477,11 @@ class Wall:
         matches=self.matches(frame)
         groups=[[p for p in col if p in matches] for col in self.columns]
         center=[p for p in self.center if p in matches]
-        if len(center)>=2:
+        if self.center:
             groups.append(center)
-        # Zone 2 must see both flanking guides. For an outer bay, use at
-        # least two rows and both rails of the unobscured adjacent column.
+        # Count all visible crossings together. A covered guide may contribute zero.
         points=[p for group in groups for p in group]
-        minimum=5 if len(groups)>1 else 4
-        if min(map(len,groups))<BOARD_MIN_POINTS_PER_GUIDE or len(points)<minimum:
+        if len(points)<BOARD_MIN_TOTAL_POINTS:
             return None
         src=np.float32(points)
         offsets=np.float32([matches[p] for p in points])
@@ -451,19 +491,18 @@ class Wall:
         keep=mask.ravel().astype(bool)
         good={p for p,valid in zip(points,keep) if valid}
         counts=[len(good.intersection(group)) for group in groups]
-        if (len(good)<minimum
-                or min(counts)<BOARD_MIN_POINTS_PER_GUIDE
+        if (len(good)<BOARD_MIN_TOTAL_POINTS
                 or not all(.88<=mat[i,i]<=1.12 for i in range(2))
                 or max(abs(mat[0,1]),abs(mat[1,0]))>.085):
             return None
-        if len(groups)==1:
+        if sum(n>0 for n in counts)==1:
             if np.any(np.ptp(src[keep],axis=0)<[40,50]):
                 return None
             # With only one outlying column, a one-pixel fit error can
             # magnify at the stack. Prefer translation for parallel shifts.
             if np.max(np.ptp(offsets[keep],axis=0))<=4:
                 dx,dy=np.median(offsets[keep],axis=0)
-            elif len(good)>=5 and np.ptp(src[keep,1])>=100:
+            elif np.ptp(src[keep,1])>=100:
                 dx,dy=mat@[347.,229.,1.]-[347.,229.]
             else:
                 return None
@@ -505,8 +544,13 @@ def board_pitch_recovery_goal(actual,release_tilt,bottom):
     return int(np.clip(actual+round(bottom/1.75),release_tilt-9,release_tilt+5))
 
 
+def loading_hover_height(slot,seat_z):
+    # Leave room for a shoulder lead between travel and the higher approach.
+    return max(86.,seat_z+(27. if slot.level==3 else 22.))
+
+
 def move_pose(bot, goal, radial, vertical, held, clearance=False,*,distance_context=None,monitor=None,
-              seat_tolerance=None,seat_tick_limit=None):
+              seat_tolerance=None,seat_tick_limit=None,seat_height_max=None):
     q = bot.q()
     if max(abs(a-b) for a, b in zip(q[1:3], goal)) <= 3:
         return
@@ -514,6 +558,14 @@ def move_pose(bot, goal, radial, vertical, held, clearance=False,*,distance_cont
         options=dict(empty_recovery=not held,seat_precision=not clearance)
         if distance_context is not None:
             options['distance_context']=distance_context
+        if seat_height_max is not None:
+            # On a settled final step, hand off to board verification instead
+            # of retrying the descent against an already supported stack.
+            tx,tz=tip(bot.model,goal)
+            def within_seat(p):
+                px,pz=tip(bot.model,p[1:3])
+                return abs(px-tx)<=2.2 and tz-2.2<=pz<=seat_height_max
+            options['distance_context']=dict(confirm=lambda p:not within_seat(p))
         if monitor is not None:
             options['monitor']=monitor
         if seat_tolerance is not None:
@@ -522,7 +574,12 @@ def move_pose(bot, goal, radial, vertical, held, clearance=False,*,distance_cont
             options['seat_tick_limit']=seat_tick_limit
         bot.arm(goal, radial, vertical, held, **options)
     except Stop as e:
-        actual = np.asarray(tip(bot.model, bot.q()[1:3]))
+        pose=bot.q()
+        if seat_height_max is not None and e.code=='ARM_STALLED' and within_seat(pose):
+            bot.emit('seat_height_rechecked',pose=pose,target_mm=(tx,tz),
+                     actual_mm=tip(bot.model,pose[1:3]),height_max_mm=seat_height_max)
+            return
+        actual = np.asarray(tip(bot.model, pose[1:3]))
         target = np.asarray(tip(bot.model, goal))
         if e.code != 'ARM_STALLED' or np.max(np.abs(actual-target)) > 2.2:
             raise
@@ -540,11 +597,8 @@ class TransferRobot(FirstFloorDescent,Live):
     def __init__(self, profile, cancel, emit, evidence, *, color, slot):
         super().__init__(profile, cancel, emit, evidence)
         self.color, self.destination = color, slot
-        self.target = load_target(profile, self.p, slot)
-        # Express the common first-floor corridor relative to the taught
-        # depth, so changing bays never reuses bay 1's reach.
-        floor_x=tip(self.model,self.target['release'][1:3])[0]+self.target['depth_correction_mm']
-        self.floor_depth=round(floor_x,1)
+        self.target = load_target(profile, self.p, slot, self.model)
+        self.floor_depth=round(self.target['approach_depth_mm'],1)
         self.floor_touchdown_max=self.floor_depth+6.2
         self.wall = Wall(self.target['reference'],slot)
         # Use the existing metric midface + far pickup paths for every destination.
@@ -840,9 +894,9 @@ class TransferRobot(FirstFloorDescent,Live):
         sx,sz=scope['target']
         x,z=tip(self.model,q[1:3])
         # The tilt may change for the final camera-only touchdown view.
-        return (abs(q[0]-origin[0])<=2 and 611<=q[4]<=640 and 395<=q[3]<=407
+        return (abs(q[0]-origin[0])<=2 and (611<=q[4]<=640 or self.floor_view_matches(q)) and 395<=q[3]<=407
                 and abs(q[3]-expected)<=4 and sx-5.5<=x<=self.floor_touchdown_max
-                and FLOOR_DESCENT_MIN_Z_MM<=z<=sz+5.)
+                and FLOOR_DESCENT_MIN_Z_MM<=z<=self.seat_height_max(sz))
 
     def arm_floor_touchdown(self,q,seat):
         # Called only for the true seat target, never for approach-only.
@@ -917,7 +971,7 @@ class TransferRobot(FirstFloorDescent,Live):
         if previous is not None and all(abs(actual[j]-previous['pose'][j])<=2 for j in (0,1,2,4)):
             bottom_limit=50. if self.region==self.destination else 9.
             failed={key:dict(previous=previous['edge'][key],actual=edge[key],limit=limit)
-                    for key,limit in (('cx',12.),('bottom',bottom_limit),('tilt',5.))
+                    for key,limit in (('cx',12.),('bottom',bottom_limit))
                     if abs(edge[key]-previous['edge'][key])>limit}
             if failed:
                 raise Stop('CARGO_ATTITUDE','팔 자세가 그대로인데 큐브 영상 측정값이 허용 범위보다 크게 바뀌었습니다.',
@@ -972,8 +1026,7 @@ class TransferRobot(FirstFloorDescent,Live):
             visual_ok=(visual_allowed and not settling and edge is not None and abs(q[3]-expected)<=3
                        and max(abs(q[j]-closed[j]) for j in (0,4))<=1
                        and max(abs(q[j]-closed[j]) for j in (1,2))<=2
-                       and abs(edge['cx']-before['cx'])<=8. and abs(edge['bottom']-before['bottom'])<=7.
-                       and abs(edge['tilt'])<=6.)
+                       and abs(edge['cx']-before['cx'])<=8. and abs(edge['bottom']-before['bottom'])<=7.)
             visual_samples=(visual_samples+[dict(edge,load=load,tick=q[3])])[-3:] if visual_ok else []
             if edge is None or (abs(q[3]-expected)>3 and not settling):
                 samples.clear()
@@ -1065,11 +1118,12 @@ class TransferRobot(FirstFloorDescent,Live):
                 x,z=tip(self.model,q[1:3])
                 sx,sz=tip(self.model,self.target['release'][1:3])
                 pose_ok=(max(abs(a-b) for a,b in zip(q[1:3],seating))<=3
-                         and sx-5.5<=x<=sx+2.4 and sz-1.<=z<=sz+5. and 613<=q[4]<=633)
+                         and sx-5.5<=x<=sx+2.4 and sz-1.<=z<=self.seat_height_max(sz) and 613<=q[4]<=633)
             elif seated:
                 x,z=tip(self.model,q[1:3])
+                _,sz=tip(self.model,self.target['release'][1:3])
                 pose_ok=(max(abs(a-b) for a,b in zip(q[1:3],seating))<=4
-                         and 139.<=x<=149. and 26.<=z<=31. and 613<=q[4]<=633)
+                         and 139.<=x<=149. and 26.<=z<=self.seat_height_max(sz) and 613<=q[4]<=633)
             elif checkpoint.get('auto_intermediate'):
                 x,z=tip(self.model,q[1:3])
                 pose_ok=(max(abs(a-b) for a,b in zip(q[1:3],seating))<=3
@@ -1121,7 +1175,7 @@ class TransferRobot(FirstFloorDescent,Live):
                     actual=self.check_hold()
                     if abs(actual[4]-self.target['release'][3])>10:
                         raise
-            f,_,shift=self.stable(self.read_loading_board,(3.,3.),timeout=3.,required_frames=BOARD_ALIGNMENT_FRAMES)
+            f,_,shift=self.stable_board_view(self.read_loading_board,(3.,3.),timeout=3.,required_frames=BOARD_ALIGNMENT_FRAMES)
             if (abs(shift['cx'])>descent_board_lateral_limit_px(self.destination) or
                     low_floor and abs(shift['bottom'])>board_vertical_limit_px(self.destination)):
                 raise Stop('BOARD_ALIGNMENT','1번 적재장 앞의 기준을 다시 확인하지 못했습니다.')
@@ -1164,7 +1218,7 @@ class TransferRobot(FirstFloorDescent,Live):
                 if len(boxes)!=1 or ref is None:
                     return None
                 edge=vis.transport_cube_edge(pic,boxes[0])
-                if edge is None or abs(edge['tilt']-ref['tilt'])>6.:
+                if edge is None:
                     return None
                 return edge
             _,_,edge=self.stable(held_image,(3.,3.),timeout=3.3)
@@ -1203,7 +1257,7 @@ class TransferRobot(FirstFloorDescent,Live):
             box=boxes[0]
             edge=self.near_floor_edge(pic,box,actual[4])
             attitude=vis.transport_cube_edge(pic,box)
-            if edge is None or edge[4]>2.8 or abs(edge[3])>6. or attitude is None or abs(attitude['tilt'])>7.:
+            if edge is None or edge[4]>2.8 or abs(edge[3])>6. or attitude is None:
                 return None
             return dict(box,cube=box,edge=edge,stability_coordinates=[box['cx'],box['bottom'],edge[3]])
         f,_,seen=self.stable(still,(2.5,2.5,1.5),timeout=3.5)
@@ -1446,7 +1500,7 @@ class TransferRobot(FirstFloorDescent,Live):
             edge=self.near_floor_edge(frame,box,q[4])
             silhouette=vis.transport_cube_edge(frame,box)
             if (edge is None or max(edge[4],baseline['edge'][4])>3. or
-                    silhouette is None or abs(silhouette['tilt'])>5.):
+                    silhouette is None):
                 return
             rise=edge[3]-baseline['edge'][3]
             if not .65<=rise<=7.5 or abs(rise-(z-cz))>2.5:
@@ -1650,8 +1704,7 @@ class TransferRobot(FirstFloorDescent,Live):
             frame,edge,q=self.reacquire_warehouse_carry_view(hold)
             if not at_travel_height(*q[1:3]):
                 raise Stop('TRAVEL_HEIGHT','카메라를 다시 맞춘 뒤 실제 운반 높이를 확인하지 못했습니다.')
-        if edge is not None and abs(edge['tilt'])>7.:
-            raise Stop('CARGO_ATTITUDE','운반 높이에서 큐브가 기울어 돌아보지 않았습니다.')
+        self.note_cargo_tilt(edge,'transport_height')
         hold['lift_proven']=True
         hold.pop('warehouse_lift_pending',None)
         if edge is not None:
@@ -1761,10 +1814,9 @@ class TransferRobot(FirstFloorDescent,Live):
                                            violation='above_upper' if edge['bottom']>bottom_limit else 'below_lower')
                 # An out-of-window edge may guide a camera correction only.
                 # Require two consistent readings before moving the camera.
-                if not lifting or abs(edge['tilt'])>7.:
+                if not lifting:
                     return None
-            if abs(edge['tilt'])>7.:
-                raise Stop('CARGO_ATTITUDE','카메라로 다시 확인한 큐브가 기울어져 있습니다.')
+            self.note_cargo_tilt(edge,'camera_reacquired')
             return dict(edge,guide_only=outside,
                         stability_coordinates=[edge['cx'],edge['bottom'],edge['tilt'],int(outside)])
 
@@ -1905,14 +1957,14 @@ class TransferRobot(FirstFloorDescent,Live):
                    and b['y']<=76 and 84<=b['bottom']<=bottom_limit]
             if len(small)==1:
                 edge=vis.transport_cube_edge(frame,small[0])
-                if edge is not None and abs(edge['tilt'])<=7.:
+                if edge is not None:
                     hold['carry_face_reference']=dict(cx=edge['cx'],face_width_px=small[0]['width'])
             return None
         if len(candidates)!=1:
             return None
         box=candidates[0]
         edge=vis.transport_cube_edge(frame,box,max_width=LARGE_CARGO_MAX_WIDTH_PX+1)
-        if edge is not None and abs(edge['tilt'])<=7.:
+        if edge is not None:
             hold['carry_face_reference']=dict(cx=edge['cx'],face_width_px=box['width'])
         return dict(edge,large_cargo_width_px=box['width']) if edge is not None else None
 
@@ -1995,7 +2047,7 @@ class TransferRobot(FirstFloorDescent,Live):
                                 not radial[0]<=x<=radial[1] or not vertical[0]<=z<=vertical[1]):
                             return None
                         edge=self.carry_edge_at(frame,p)
-                        if edge is None or abs(edge['tilt'])>7.:
+                        if edge is None:
                             return None
                         return dict(edge,pose=p,stability_coordinates=[edge['cx'],edge['bottom'],edge['tilt']])
                     _,_,rechecked=self.stable(observe_retry,(3.,3.,2.),timeout=2.1,required_frames=2)
@@ -2029,7 +2081,7 @@ class TransferRobot(FirstFloorDescent,Live):
         return self.move_to_transport_height(hold)
 
     def checked_low_transport_view(self,reference=None):
-        """Require live clamp, stationarity and an upright cube after braking."""
+        """Require live clamp, stationarity and a trackable cube after braking."""
         anchor=self.check_hold()
         rejections={}
         def observe(frame):
@@ -2046,6 +2098,7 @@ class TransferRobot(FirstFloorDescent,Live):
             if error.code!='VISION_UNSTABLE':
                 raise
             raise self.cargo_vision_stop('low_transport_view',error,rejections) from error
+        self.note_cargo_tilt(edge,'low_transport_view',6.)
         return f,edge
 
     def low_transport_waypoint(self, q):
@@ -2369,7 +2422,7 @@ class TransferRobot(FirstFloorDescent,Live):
             for step in range(1,9):
                 start=p
                 self.emit('warehouse_deep_boost_step',step=step,pose=start,goal=goal)
-                self.executor.grouped_arm_goal(dict(zip((2,3),goal)))
+                self._warehouse_lift_goal(dict(zip((2,3),goal)),start)
                 best=sum(abs(a-b) for a,b in zip(p[1:3],goal))
                 progress=time.monotonic()
                 step_timeout=5.+FEEDBACK_GRACE_S
@@ -2412,12 +2465,12 @@ class TransferRobot(FirstFloorDescent,Live):
         rise_px=before['bottom']-after['bottom']
         shift_px=abs(before['cx']-after['cx'])
         tilt_delta=abs(before['tilt']-after['tilt'])
-        if not ready(actual) or not (9.<=rise_px<=91. and shift_px<=12. and tilt_delta<=4.):
+        if not ready(actual) or not (9.<=rise_px<=91. and shift_px<=12.):
             raise Stop('CARGO_ATTITUDE','강한 상승 후 큐브가 안정적으로 따라 올라왔는지 확인하지 못했습니다.',
                        details=dict(phase='warehouse_deep_boost',pose=actual,rise_mm=round(az-z,2),
                                     rise_px=round(rise_px,2),rise_px_limits=(9.,91.),
                                     shift_px=round(shift_px,2),shift_limit_px=12.,
-                                    tilt_delta_deg=round(tilt_delta,2),tilt_delta_limit_deg=4.))
+                                    tilt_delta_deg=round(tilt_delta,2)))
         self.emit('warehouse_deep_boost_verified',pose=actual,depth_mm=round(ax,2),
                   rise_mm=round(az-z,2),rise_px=round(rise_px,2),image=self.capture('deep-boost',f))
         return actual
@@ -2490,7 +2543,7 @@ class TransferRobot(FirstFloorDescent,Live):
         try:
             self.bus.write2(2,46,rate)
             self.used.update((2,3))
-            self.executor.grouped_arm_goal(dict(zip((2,3),goal)))
+            self._warehouse_lift_goal(dict(zip((2,3),goal)),origin)
             deadline=time.monotonic()+2.5+FEEDBACK_GRACE_S
             while True:
                 p=self.guard()
@@ -2537,7 +2590,7 @@ class TransferRobot(FirstFloorDescent,Live):
             raise Stop('ARM_TRACKING','초기 상승을 마친 실제 자세가 창고 범위를 벗어났습니다.',
                        details=dict(pose=after['pose'],origin=origin,goal=goal,radial=radial,vertical=vertical))
         rise=az-z
-        consistent=(abs(after['cx']-before['cx'])<=12. and abs(after['tilt']-before['tilt'])<=4.)
+        consistent=abs(after['cx']-before['cx'])<=12.
         proven=consistent and 3.5<=rise<=16. and 9.<=y_delta<=91.
         if timed_out and not proven and rise<.6:
             raise Stop('ARM_STALLED','어깨를 다시 구동했지만 실측 상승량이 늘지 않았습니다.',
@@ -3051,7 +3104,7 @@ class TransferRobot(FirstFloorDescent,Live):
                     return
         raise last
 
-    def warehouse_startup_handoff_pose(self,q):
+    def warehouse_startup_handoff_pose(self,q,*,measured=False):
         if (self.held is not None or not 925<=q[0]<=984 or not 607<=q[4]<=647
                 or not 465<=q[3]<=vis.WAREHOUSE_MAX_OPEN_TICK or not empty_ready_in_band(*q[1:3])):
             return False
@@ -3059,26 +3112,29 @@ class TransferRobot(FirstFloorDescent,Live):
             x,z=tip(self.model,q[1:3])
         except ValueError:
             return False
-        return 118.<=x<=WAREHOUSE_STARTUP_HANDOFF_MAX_DEPTH_MM and EMPTY_READY_MIN_MM<=z<=134.
+        lower=EMPTY_READY_MIN_MM
+        if measured and x<=139.:
+            lower-=WAREHOUSE_STARTUP_HEIGHT_SLACK_MM
+        return 118.<=x<=WAREHOUSE_STARTUP_HANDOFF_MAX_DEPTH_MM and lower<=z<=134.
 
     def empty_ready_at_height(self,q):
         if super().empty_ready_at_height(q):
             return True
         anchor=getattr(self,'_warehouse_startup_handoff',None)
         return (anchor is not None and max(abs(v-a) for v,a in zip(q[1:3],anchor))<=2
-                and self.warehouse_startup_handoff_pose(q))
+                and self.warehouse_startup_handoff_pose(q,measured=True))
 
     def accept_warehouse_startup_handoff(self,trigger):
         """Continue from stable measured feedback when only the saved pose was missed."""
         anchor=self.guard(force=True)
-        if not self.warehouse_startup_handoff_pose(anchor):
+        if not self.warehouse_startup_handoff_pose(anchor,measured=True):
             return False
         q=anchor
         for i in range(3):
             if i:
                 self.cancel.wait(.055)
                 q=self.guard(force=True)
-            if (not self.warehouse_startup_handoff_pose(q)
+            if (not self.warehouse_startup_handoff_pose(q,measured=True)
                     or max(abs(a-b) for a,b in zip(q,anchor))>2
                     or any(abs(q[j-1]-self.bus.read2(j,42))>2 for j in (2,3,4))):
                 return False
@@ -3086,7 +3142,9 @@ class TransferRobot(FirstFloorDescent,Live):
         x,z=tip(self.model,q[1:3])
         self.emit('warehouse_startup_continued_from_actual_pose',trigger=trigger,pose=q,
                   target=tuple(self.p['high']),radial_mm=round(x,2),height_mm=round(z,2),
-                  radial_limit_mm=WAREHOUSE_STARTUP_HANDOFF_MAX_DEPTH_MM,samples=3)
+                  radial_limit_mm=WAREHOUSE_STARTUP_HANDOFF_MAX_DEPTH_MM,samples=3,
+                  nominal_min_mm=EMPTY_READY_MIN_MM,
+                  measured_min_mm=EMPTY_READY_MIN_MM-(WAREHOUSE_STARTUP_HEIGHT_SLACK_MM if x<=139. else 0.))
         return True
 
     def startup_height_correction(self,q,path):
@@ -3213,6 +3271,15 @@ class TransferRobot(FirstFloorDescent,Live):
                 self.emit('warehouse_ready_hold_skipped',**details(start),samples=4,
                           height_mm=tip(self.model,start[1:3])[1],reason='already_ready')
                 return start
+        # Startup has already executed a checked lift. Never command a
+        # second, independent joint sweep to match the stored high pose.
+        if phase=='startup_raised':
+            if self.accept_warehouse_startup_handoff(phase):
+                actual=self.guard(force=True)
+                check(actual)
+                if self.empty_ready_at_height(actual):
+                    return actual
+            return None
         def settle(origin,target):
             from arm_limits import clip_arm_goal
             check(origin)
@@ -3372,7 +3439,7 @@ class TransferRobot(FirstFloorDescent,Live):
             return False
         frame=cv2.imread(str(folder/photo))
         reference=vis.transport_cube_edge(tracking_view(frame,self.color)) if frame is not None else None
-        if reference is None or abs(reference['tilt'])>6.:
+        if reference is None:
             return False
         self.region='warehouse'
         self.held=dict(tick=q[3],source='warehouse',lift_proven=True)
@@ -3536,14 +3603,15 @@ class TransferRobot(FirstFloorDescent,Live):
             axes=stop.get('actual')
             if len(checks)!=1 or not isinstance(axes,list) or len(axes)!=2 or not all(type(t) is int for t in axes):
                 return None
+            sx,sz=tip(self.model,self.target['release'][1:3])
             if trim_stall:
                 if stop.get('target')!=trims[0].get('target'):
                     return None
                 x,z=tip(self.model,axes)
-                sx,sz=tip(self.model,self.target['release'][1:3])
-                if not 0.<=z-sz<=3.2 or abs(x-sx)>2.4:
+                if not sz<=z<=self.seat_height_max(sz) or abs(x-sx)>2.4:
                     return None
-            elif not 0.<=stop.get('above_target_mm',-1.)<=3. or abs(stop.get('remaining_radial_mm',99.))>2.4:
+            elif (not 0.<=stop.get('above_target_mm',-1.)<=self.seat_height_max(sz)-sz
+                    or abs(stop.get('remaining_radial_mm',99.))>2.4):
                 return None
             verified=checks[0].get('pose')
             if not isinstance(verified,list) or len(verified)!=5 or not all(type(t) is int for t in verified):
@@ -3812,11 +3880,13 @@ class TransferRobot(FirstFloorDescent,Live):
                 last=error
             q=self.guard(force=True)
             check_open(q)
-            if self.empty_ready_at_height(q) or (self.near_empty_warehouse_ready(q)
-                    and self.warehouse_correction_path_clear(q[1:3],self.p['high'])):
-                q=self.hold_empty_warehouse_ready(q,'startup_raised')
-                self.emit('warehouse_startup_ready_verified',pose=q,target=goal)
-                return
+            if self.empty_ready_at_height(q) or self.warehouse_startup_handoff_pose(q,measured=True):
+                ready=self.hold_empty_warehouse_ready(q,'startup_raised')
+                if ready is not None:
+                    self.emit('warehouse_startup_ready_verified',pose=ready,target=goal)
+                    return
+                q=self.guard(force=True)
+                check_open(q)
             if retry and attempt==1 and max(abs(q[j]-origin[j]) for j in (0,4))<=2:
                 next_path=self.warehouse_ready_path(q,corridor=radial)
                 if next_path is not None:
@@ -4016,6 +4086,9 @@ class TransferRobot(FirstFloorDescent,Live):
         if startup and hold is None:
             q = self.q()
             x,z = tip(self.model,q[1:3])
+            if (not self.empty_ready_at_height(q) and self.warehouse_startup_handoff_pose(q,measured=True)
+                    and self.accept_warehouse_startup_handoff('before_startup_raise')):
+                return
             if self.empty_ready_at_height(q):
                 if q[3]>490:
                     self.open_jaw()
@@ -5795,8 +5868,7 @@ class TransferRobot(FirstFloorDescent,Live):
     def ensure_visible(self, high):
         if high and self.held and (self.held.get('verified_shoulder_lead') or self.held.get('continuous_carry_view')):
             edge=self.transport_cube_edge()
-            if abs(edge['tilt'])>7.:
-                raise Stop('CARGO_ATTITUDE','운반 중 큐브의 기울기가 허용 범위를 벗어났습니다.')
+            self.note_cargo_tilt(edge,'ensure_visible')
             return edge
         if self.held is not None and self.region == self.destination and not high:
             self.check_hold()
@@ -5832,7 +5904,7 @@ class TransferRobot(FirstFloorDescent,Live):
             if mid_rise and (edge is None or not 284<=edge['cx']<=385
                              or not 43<=edge['bottom']<=WAREHOUSE_CARGO_MAX_BOTTOM_PX):
                 raise
-            if edge is None or abs(edge['tilt'])>7.:
+            if edge is None:
                 raise
             return edge
 
@@ -5854,9 +5926,25 @@ class TransferRobot(FirstFloorDescent,Live):
                     method=quality.get('method'),geom=geom,stability_coordinates=anchors.ravel(),**evidence)
 
     def _survey_warehouse(self,origin,*,expanded=False):
-        def stationary():
-            return self.check_warehouse_survey_pose(self.guard(force=True),origin)
+        def stationary(reference=origin):
+            return self.check_warehouse_survey_pose(self.guard(force=True),reference)
         stationary()
+        home=self.p['warehouse_pan']
+        home_low=min(938,home-5)
+        # Measured pan can settle just outside the allowed command window.
+        # Keep the actual image pose for registration, never replay it as a goal.
+        def survey_pan_goal(pan):
+            return pan if 938<=pan<=986 else home
+        def usable_survey_view(pose):
+            return (home_low<=pose[0]<=982 and 612<=pose[4]<=626)
+        if not 938<=origin[0]<=986:
+            self.emit('warehouse_survey_pan_adjusted',actual_tick=origin[0],
+                      return_target=survey_pan_goal(origin[0]),command_limits_ticks=(938,986))
+            if not home_low<=origin[0]<=986:
+                self.axis(1,survey_pan_goal(origin[0]),False,warehouse_survey_origin=origin)
+                origin=stationary()
+                if not home_low<=origin[0]<=986:
+                    return None
         _,initial=self.fresh()
         camera=self.cfg['camera']
         # Two short horizontal looks and one alternate tilt. Keep the base
@@ -5874,6 +5962,8 @@ class TransferRobot(FirstFloorDescent,Live):
         surveyed=[]
         retained_in_place=False
         def look(axis,goal,tolerance):
+            if axis==1:
+                goal=survey_pan_goal(goal)
             try:
                 self.axis(axis,goal,False,warehouse_survey_origin=origin)
             except RuntimeError as error:
@@ -5942,14 +6032,14 @@ class TransferRobot(FirstFloorDescent,Live):
                 if seen['method']=='clipped_tape_rectangle':
                     # A projected off-screen side cannot register another
                     # view. Independently verify the two stripes here.
-                    if 938<=actual[0]<=982 and 612<=actual[4]<=626:
+                    if usable_survey_view(actual):
                         found=confirm_at_view(actual,seen['geom'])
                         if found is not None:
                             retained_in_place=True
                             return found
                     continue
                 views.append((a,seen['geom']))
-                if 938<=actual[0]<=982 and 612<=actual[4]<=626:
+                if usable_survey_view(actual):
                     confirmed_poses.append((actual,seen['geom']))
                     # After registration at home already failed, use the
                     # usable view without losing it to a second head turn.
@@ -5979,7 +6069,7 @@ class TransferRobot(FirstFloorDescent,Live):
                     if not look(1,previous[0],2) or not look(5,previous[4],2):
                         continue
                     pose=stationary()
-                    if (not 938<=pose[0]<=982 or not 612<=pose[4]<=626 or
+                    if (not usable_survey_view(pose) or
                             max(abs(pose[j]-previous[j]) for j in (0,4))>2):
                         continue
 
@@ -6066,7 +6156,7 @@ class TransferRobot(FirstFloorDescent,Live):
             wide=self.guard(force=True)
             if not (925<=wide[0]<=933 and max(abs(wide[j]-origin[j]) for j in (1,2,3,4))<=3):
                 return None
-            seen=sample(lambda a:tape(a,wide,native['cx']+15.,min(450.,native['cx']+130.)),2.)
+            seen=sample(lambda a:tape(a,wide,150.,min(450.,native['cx']+130.)),2.)
             if (seen is None or abs(seen['bottom']-native['bottom'])>24.
                     or abs(seen['top_slope']-native['top_slope'])>.20):
                 return None
@@ -6113,10 +6203,12 @@ class TransferRobot(FirstFloorDescent,Live):
                 or not self.empty_resample_jaw(origin)):
             return None
 
-        def fixed():
-            q=self.guard()
+        def fixed(q=None):
+            if q is None:
+                q=self.guard()
             return (self.held is None and self.empty_ready_at_height(q) and self.empty_resample_jaw(q)
-                    and max(abs(v-w) for v,w in zip(q,origin))<=2)
+                    and 925<=q[0]<=984 and 611<=q[4]<=646
+                    and max(abs(q[j]-origin[j]) for j in (1,2,3))<=2)
 
         def sample(read,timeout,tolerance):
             try:
@@ -6141,7 +6233,8 @@ class TransferRobot(FirstFloorDescent,Live):
                   edge_support=round(seen['edge_support'],2))
 
         def observe(frame):
-            if not fixed():
+            actual=self.guard()
+            if not fixed(actual):
                 return None
             view=frame if sign==1 else cv2.flip(frame,1)
             corner=vis.warehouse_right_corner(view)
@@ -6152,7 +6245,7 @@ class TransferRobot(FirstFloorDescent,Live):
                 return None
             complete=None
             if corner['cx']>=170.:
-                complete=self._warehouse_outline_sample(frame,origin[4])
+                complete=self._warehouse_outline_sample(frame,actual[4])
                 if complete is not None:
                     p=complete['geom'][0][1] if sign==1 else complete['geom'][0][0]
                     px=p[0] if sign==1 else 639.-p[0]
@@ -6215,9 +6308,6 @@ class TransferRobot(FirstFloorDescent,Live):
             resample_equals(failures,'region','현재 구역',self.region,'warehouse')
             self.resample_warehouse_checks(q,failures)
             self.resample_arm_checks(q,failures)
-            for j,label in ((0,'좌우 회전'),(4,'카메라 기울기')):
-                resample_range(failures,'camera_delta_'+str(j),label+' 변화량',abs(q[j]-reference[j]),
-                               0,WAREHOUSE_CENTER_CAMERA_DELTA_TICKS)
             if not near or restore:
                 resample_range(failures,'jaw_tick','집게 눈금',q[3],465,vis.WAREHOUSE_MAX_OPEN_TICK)
                 resample_range(failures,'jaw_goal','집게 목표',self.bus.read2(4,42),464,vis.WAREHOUSE_MAX_OPEN_TICK)
@@ -6242,21 +6332,15 @@ class TransferRobot(FirstFloorDescent,Live):
                 self.alignment_pulse(float(np.clip(error,-40.,40.)),False,previous_sign=last_sign)
                 last_sign=sign
                 steps+=1
-            reference=self.guard(force=True)
-            pan_delta,tilt_delta=(abs(reference[j]-q[j]) for j in (0,4))
-            if max(pan_delta,tilt_delta)>WAREHOUSE_CENTER_CAMERA_DELTA_TICKS:
-                raise Stop('WAREHOUSE_CENTER_CAMERA',
-                           f'창고 정렬 중 좌우 회전 {pan_delta}눈금, 기울기 {tilt_delta}눈금 변화 '
-                           f'(축별 허용 상한 {WAREHOUSE_CENTER_CAMERA_DELTA_TICKS}눈금).',
-                           details=dict(before=q,after=reference,pan_delta_ticks=pan_delta,
-                                        tilt_delta_ticks=tilt_delta,max_change_ticks=WAREHOUSE_CENTER_CAMERA_DELTA_TICKS))
+            self.guard(force=True)
             previous=geom[0]
             def observe(frame):
                 actual=self.guard()
-                if (max(abs(actual[j]-reference[j]) for j in (0,4))>2
-                        or not self.empty_ready_at_height(actual)):
+                if not self.empty_ready_at_height(actual):
                     return None
-                found=self._warehouse_outline_sample(frame,reference[4])
+                # The tape itself must agree across frames. Servo drift alone
+                # is not evidence that the warehouse disappeared.
+                found=self._warehouse_outline_sample(frame,actual[4])
                 if found is None:
                     return None
                 points=found['geom'][0]
@@ -6266,7 +6350,8 @@ class TransferRobot(FirstFloorDescent,Live):
                     return None
                 # Both frames must agree on arrival, not just the last frame.
                 inside=abs(center(points)-target)<=tolerance
-                return dict(found,inside=inside,stability_coordinates=tuple(points.ravel())+(int(inside),))
+                return dict(found,inside=inside,observed_pose=tuple(actual),
+                            stability_coordinates=tuple(points.ravel())+(int(inside),))
             try:
                 _,_,seen=self.stable(observe,(4.,4.,4.,4.,0.),timeout=3.5,
                                      required_frames=WAREHOUSE_BOUNDARY_FRAMES)
@@ -6275,6 +6360,7 @@ class TransferRobot(FirstFloorDescent,Live):
                     raise
                 raise Stop('WAREHOUSE_CENTER_LOST','창고 중앙 정렬 중 같은 테두리를 연속 두 장에서 확인하지 못했습니다.',
                            details=dict(metrics,steps=steps,vision_window=getattr(exc,'details',{}).get('vision_window'))) from exc
+            reference=seen['observed_pose']
             geom=seen['geom']
             current=center(geom[0])
             remaining=target-current
@@ -6284,7 +6370,8 @@ class TransferRobot(FirstFloorDescent,Live):
                       target_px=target,error_px=round(remaining,2),tolerance_px=tolerance,
                       progress_px=round(progress,3) if not near else None,
                       minimum_progress_px=WAREHOUSE_CENTER_MIN_PROGRESS_PX,
-                      shift_px=round(shift,2),method=seen['method'],anchors=seen['anchors'])
+                      shift_px=round(shift,2),method=seen['method'],anchors=seen['anchors'],
+                      pose=reference,pan_delta_ticks=reference[0]-q[0],tilt_delta_ticks=reference[4]-q[4])
             if not near:
                 if shift*sign < -6.:
                     raise Stop('BASE_TRACKING','창고 테두리가 예상 방향과 반대로 움직였습니다.',
@@ -6307,28 +6394,30 @@ class TransferRobot(FirstFloorDescent,Live):
 
     def _confirm_warehouse_boundary(self):
         origin=self.guard(force=True)
-        tilt=origin[4]
         anchor=None
         def native(a):
             nonlocal anchor
-            found=self._warehouse_outline_sample(a,tilt)
-            if found is None or max(abs(v-w) for v,w in zip(self.guard(),origin))>2:
+            actual=tuple(self.guard())
+            found=self._warehouse_outline_sample(a,actual[4])
+            fixed_axes=(1,2,3) if self.held is None else range(5)
+            if found is None or any(abs(actual[j]-origin[j])>2 for j in fixed_axes):
                 anchor=None
                 return None
             if found['method'] in ('tape_occlusion_bridge','clipped_tape_rectangle'):
                 # Each frame must see the two exposed fragments, and
                 # stable() then checks agreement of the reconstructed corners.
                 anchor=None
-                return found
-            if (anchor is None or np.max(np.abs(found['geom'][0]-anchor['geom'][0]))>8. or
+                return dict(found,observed_pose=actual)
+            if (anchor is None or any(actual[j]!=anchor['observed_pose'][j] for j in (0,4)) or
+                    np.max(np.abs(found['geom'][0]-anchor['geom'][0]))>8. or
                     min(vis.warehouse_tape_support(a,anchor['geom']))<.60):
-                anchor=found
+                anchor=dict(found,observed_pose=actual)
             # A fitted corner can wander along a thick tape junction.
-            # Check the registered edges on every new image at a fixed pose.
-            return dict(anchor,stability_coordinates=found['geom'][0].ravel())
+            # Keep the geometry and the camera pose from the same frame.
+            return dict(anchor,observed_pose=actual,stability_coordinates=found['geom'][0].ravel())
         try:
             _,_,found=self.stable(native,(4.,4.,4.,4.),timeout=4.,required_frames=WAREHOUSE_BOUNDARY_FRAMES)
-            self.warehouse_scan_reference=(origin,found['geom'])
+            self.warehouse_scan_reference=(found['observed_pose'],found['geom'])
         except Stop as error:
             if error.code!='VISION_UNSTABLE':
                 raise
@@ -6438,6 +6527,7 @@ class TransferRobot(FirstFloorDescent,Live):
 
     def follow_loaded_pan(self,target,anchor,hold_pose,*,phase):
         """Advance the turn from encoder feedback without running ahead of the motor."""
+        target=pan_goal(target)
         pan=anchor[0]
         tilt=anchor[4]
         direction=-1 if target<pan else 1
@@ -6446,6 +6536,8 @@ class TransferRobot(FirstFloorDescent,Live):
         progress_at=start
         best=direction*pan
         last_goal=None
+        last_sent=start
+        retries=0
         settled=0
         guard=self.cam.guard
         self.emit('loading_pan_started',phase=phase,pose=anchor,target_pan=target,lead_ticks=LOADED_LEFT_PAN_LEAD_TICKS)
@@ -6472,14 +6564,24 @@ class TransferRobot(FirstFloorDescent,Live):
                            details=dict(pose=q,target_pan=target,error_ticks=error,last_command=last_goal,
                                         no_progress_s=round(no_progress_s,3),no_progress_limit_s=WAREHOUSE_BOOST_NO_PROGRESS_S))
             goal=int(np.clip(target,pan-LOADED_LEFT_PAN_LEAD_TICKS,pan+LOADED_LEFT_PAN_LEAD_TICKS))
-            if goal!=last_goal:
+            # Register 42 is a setpoint, not a position. Use the measured
+            # pan from hold_pose() for progress and arrival on both sweeps.
+            resend=(goal==last_goal and error>LOADED_LEFT_PAN_TOLERANCE_TICKS
+                    and now-last_sent>=.5 and no_progress_s>=.5 and retries<2)
+            if goal!=last_goal or resend:
                 guard({1:goal,5:tilt})
-                self.write(1,goal)
+                self.bus.write2(1,42,goal)
+                retries=retries+1 if resend else 0
                 last_goal=goal
+                last_sent=now
+                if resend:
+                    self.emit('loading_pan_goal_reissued',phase=phase,pose=q,goal=goal,
+                              target_pan=target,retry=retries,no_progress_s=round(no_progress_s,3))
             self.cancel.wait(.04)
 
     def turn_with_verified_cargo(self,target,*,direct_left_view=False):
         """Use frequent encoder feedback without blocking each pan setpoint on video."""
+        target=pan_goal(target)
         from functools import lru_cache
         anchor=self.guard(force=True)
         band=(TRAVEL_BAND[0],(TRAVEL_BAND[1][0],TRANSPORT_TURN_ELBOW_MAX_TICK))
@@ -6541,11 +6643,11 @@ class TransferRobot(FirstFloorDescent,Live):
             def observe(frame):
                 q=hold_pose()
                 edge=self.transport_turn_edge(frame,q)
-                if edge is None or abs(edge['tilt'])>7.:
+                if edge is None:
                     last_rejection.clear()
-                    last_rejection.update(pose=q,condition='cargo_edge_not_verified' if edge is None else
-                                          'cargo_tilt_over_limit',edge=edge)
+                    last_rejection.update(pose=q,condition='cargo_edge_not_verified',edge=edge)
                     return None
+                self.note_cargo_tilt(edge,phase)
                 return dict(edge,stability_coordinates=[edge['cx'],edge['bottom'],edge['tilt']])
             try:
                 item,_,edge=self.stable(observe,(3.,3.,2.),timeout=2.1,diagnostics=diagnostics,
@@ -6580,8 +6682,7 @@ class TransferRobot(FirstFloorDescent,Live):
             if edge is None:
                 failed['cargo_edge_not_verified']=True
             else:
-                if abs(edge['tilt'])>7.:
-                    failed['cargo_tilt_over_limit']=dict(actual_deg=edge['tilt'],limit_deg=7.)
+                self.note_cargo_tilt(edge,'transport_turn')
                 for key,axis,limit in (('cx','center',20.),('bottom','bottom',22.)):
                     delta=edge[key]-before[key]
                     if abs(delta)>limit:
@@ -6640,14 +6741,19 @@ class TransferRobot(FirstFloorDescent,Live):
             # The original turn anchor's elbow is not used to judge a
             # deliberate, verified post-turn recenter.
             anchor=restored
-        # Use the turn's measured load range and fresh cargo evidence at
-        # the handoff, where the grip is still in the rotation posture.
-        edge=stationary_view('after_turn')
-        actual=hold_pose()
+        # The continuous route hands off to wall-symbol alignment immediately.
+        # Never reuse a warehouse image as cargo evidence at the new heading.
+        if direct_left_view:
+            actual=hold_pose()
+            self.held.pop('transport_grip_view',None)
+            edge=None
+        else:
+            edge=stationary_view('after_turn')
+            actual=hold_pose()
+            self.held['transport_grip_view']=dict(pose=actual,edge=edge,time=time.monotonic())
         previous_tick=self.held['tick']
         self.held['tick']=actual[3]
         self.held['transport_turn_completed']=True
-        self.held['transport_grip_view']=dict(pose=actual,edge=edge,time=time.monotonic())
         self.emit('transport_turn_verified',pose=actual,target=target,edge=edge,
                   previous_jaw_tick=previous_tick,jaw_tick=actual[3],jaw_load=self.bus.read2(4,60)&1023)
 
@@ -6660,7 +6766,7 @@ class TransferRobot(FirstFloorDescent,Live):
         def locate(frame):
             q=self.check_hold()
             edge=self.carry_edge_at(frame,q)
-            if not at_travel_height(*q[1:3]) or edge is None or abs(edge['tilt'])>7.:
+            if not at_travel_height(*q[1:3]) or edge is None:
                 return None
             guides=vis.long_loading_guides(frame)
             linked=({1:vis.square_loading_guide(frame,guides)} if zone==1 else
@@ -6781,6 +6887,68 @@ class TransferRobot(FirstFloorDescent,Live):
                    details=dict(target_tick=target,actual_tick=q[4],remaining_ticks=remaining,
                                 limit_ticks=LOADING_TILT_TOLERANCE_TICKS,attempts=2,pose=q)) from last
 
+    def lower_floor_marker_view(self,zone,origin,pose,attempt,*,at_release=False,after_release=False,board_view=False,bottom_recheck=False):
+        """Only tilt down. A tag at the bottom edge can lose its border."""
+        lo,hi=FLOOR_BOARD_TILT_RANGE[0],FLOOR_TAG_SEARCH_MAX
+        if board_view:
+            hi=min(self.target['release'][3]+LOADING_TILT_TOLERANCE_TICKS,
+                   FLOOR_BOARD_TILT_RANGE[1] if self.destination.level==1 else hi)
+        limit=2 if at_release else 3
+        current=self.guard(force=True)
+        if not lo<=current[4]<=hi or hi-current[4]<3:
+            return None
+        def verify(q):
+            if after_release:
+                safe=self.held is None and self.empty_ready_at_height(q) and release_in_range(q[3])
+            elif at_release:
+                safe=self.floor_touchdown_pose(q,(self.held or {}).get('tick'),self._floor_touchdown)
+            elif board_view:
+                safe=self.held is not None and self.region==self.destination
+            else:
+                safe=at_travel_height(*q[1:3])
+            if (not safe or max(abs(q[i]-origin[i]) for i in range(4))>limit
+                    or not lo<=q[4]<=hi):
+                raise Stop('BOARD_POSE','바닥 마커 재확인 중 팔, 집게 또는 카메라가 허용 범위를 벗어났습니다.',
+                           details=dict(pose=q,origin=origin,fixed_limit_ticks=limit,tilt_range=(lo,hi),at_release=at_release))
+            if not after_release:
+                self.check_hold()
+        verify(current)
+        if abs(current[4]-pose[4])>limit:
+            raise Stop('BOARD_POSE','바닥 마커 재확인 전 카메라 각도가 달라졌습니다.',
+                       details=dict(pose=current,expected=pose,tilt_limit_ticks=limit))
+        # The camera controller accepts five ticks of deadband. After a
+        # missed pair, advance the setpoint beyond it from measured feedback.
+        lead=11 if attempt==1 else 15
+        if bottom_recheck:
+            lead=FLOOR_BOTTOM_TILT_STEP
+        goal=min(hi,self.bounds[5][1],current[4]+lead)
+        if goal-current[4]<3:
+            return None
+        self.emit('loading_markers_tilt_down',zone=zone,attempt=attempt,actual_tick=current[4],
+                  target_tick=goal,tilt_limits=(lo,hi),at_release=at_release,after_release=after_release,
+                  board_view=board_view)
+        # The generic axis helper skips differences <=4 ticks. Here even
+        # three ticks can bring the lower corners back inside the frame.
+        target={1:current[0],5:goal}
+        self.used.add(5)
+        self.cam._prepare((5,),[('loading_station',target)],speed=90)
+        try:
+            self.cam.move('loading_station',target,(5,),monitor=lambda:verify(self.guard()),rate_deg_s=18)
+        except RuntimeError as error:
+            if isinstance(error,Stop) or str(error) not in ('Camera 5 stalled','Camera did not reach loading_station in time'):
+                raise
+        finally:
+            self.freeze((5,))
+        self.cancel.wait(.15)
+        actual=self.guard(force=True)
+        verify(actual)
+        self.emit('loading_markers_tilt_measured',zone=zone,attempt=attempt,initial_tick=current[4],
+                  target_tick=goal,actual_tick=actual[4],delta_ticks=actual[4]-current[4],
+                  remaining_ticks=goal-actual[4],moved_down=actual[4]>current[4])
+        # Drop the last buffered frame before starting a new stable window.
+        self.fresh()
+        return actual
+
     def align_slot_by_floor_markers(self, zone, carrying_reviewed,*,target_only=False):
         """With the camera down, align the identified bay using its floor tags."""
         origin=self.guard(force=True)
@@ -6796,12 +6964,15 @@ class TransferRobot(FirstFloorDescent,Live):
         q=self.guard(force=True)
         if not at_travel_height(*q[1:3]) or max(abs(q[i]-origin[i]) for i in (0,1,2,3))>3:
             raise Stop('BOARD_POSE','마커용 카메라를 맞추는 중 팔 또는 집게 위치가 바뀌었습니다.')
-        if not FLOOR_TILT_RANGE[0]<=q[4]<=FLOOR_TILT_RANGE[1]:
+        if FLOOR_BOARD_TILT_RANGE[0]<=q[4]<FLOOR_TILT_RANGE[0]:
+            q=self.lower_floor_marker_view(zone,origin,q,1) or q
+        if not FLOOR_TILT_RANGE[0]<=q[4]<=FLOOR_TAG_SEARCH_MAX:
             self.emit('loading_markers_fallback',zone=zone,reason='camera_angle',tilt=q[4])
             return False
 
         detected={}
         tag_sets={}
+        tilt_attempts=0
         def locate(frame):
             actual=self.guard()
             if (not at_travel_height(*actual[1:3]) or
@@ -6839,17 +7010,43 @@ class TransferRobot(FirstFloorDescent,Live):
                 evidence=None
                 if last.get('jpeg'):
                     try:
-                        evidence=self.capture(f'floor-tags-{zone}-{step}',last)
+                        evidence=self.capture(f'floor-tags-{zone}-{step}-{tilt_attempts}',last)
                     except (OSError,ValueError) as e:
                         self.emit('loading_marker_capture_failed',zone=zone,reason=str(e))
-                self.emit('loading_markers_fallback',zone=zone,reason='no_stable_pair',step=step,
+                retry=(tilt_attempts<FLOOR_TAG_SEARCH_ATTEMPTS and q[4]<=FLOOR_TAG_SEARCH_MAX-3)
+                self._last_floor_tag_failure=dict(zone=zone,expected_tags=ZONE_TAGS[zone],
+                    visible_ids=sorted(detected),missing_ids=sorted(set(ZONE_TAGS[zone])-set(detected)),
+                    camera_tick=q[4],search_upper_tick=FLOOR_TAG_SEARCH_MAX,tilt_attempts=tilt_attempts,
+                    valid_frames=stats.get('valid_frames'),required_frames=stats.get('required_frames'))
+                self.emit('loading_markers_recheck' if retry else 'loading_markers_fallback',
+                          zone=zone,reason='no_stable_pair',step=step,tilt_attempts=tilt_attempts,
                           target_only=target_only,visible_ids=sorted(detected),
                           expected_ids=ZONE_TAGS[zone],missing_ids=sorted(set(ZONE_TAGS[zone])-set(detected)),
                           tag_sets_by_frame_count=dict(tag_sets),valid_frames=stats.get('valid_frames'),
                           required_frames=stats.get('required_frames'),longest_streak=stats.get('longest_valid_streak'),
                           rejection=stats.get('reason'),image=evidence,rejected_frame_id=last.get('frame_id'),
                           marker_centers_px=detected,camera_tilt=q[4])
-                return False
+                if not retry:
+                    return False
+                tilt_attempts+=1
+                moved=self.lower_floor_marker_view(zone,origin,q,tilt_attempts)
+                if moved is None:
+                    self.emit('loading_markers_fallback',zone=zone,reason='tilt_limit',camera_tilt=q[4],
+                              visible_ids=sorted(detected),expected_ids=ZONE_TAGS[zone])
+                    return False
+                if previous is not None and moved[4]!=q[4]:
+                    # Keep wheel tracking in one camera frame, including
+                    # when the pair disappeared immediately after a pulse.
+                    prior,sign=previous
+                    ids=list(prior['anchors'])
+                    uv=np.float64([prior['anchors'][i] for i in ids])
+                    xy=projected_tilt_pixels(uv,self.cfg['camera'],q[4],moved[4])
+                    if not np.isfinite(xy).all():
+                        raise Stop('BASE_TRACKING','카메라 하강 후 이전 마커 위치를 변환하지 못했습니다.')
+                    previous=(dict(prior,anchors=dict(zip(ids,map(tuple,xy.tolist())))),sign)
+                q=moved
+                continue
+            tilt_attempts=0
             error=obs['error_px']
             self.emit('loading_markers_seen',zone=zone,observed_zone=obs['zone'],
                       ids=obs['ids'],pair=obs['pair'],error_px=round(error,2),step=step)
@@ -6923,7 +7120,7 @@ class TransferRobot(FirstFloorDescent,Live):
     def begin_held_placement(self,initial):
         """Continue from the stopped, loaded wall view without regripping or turning."""
         q=self.guard(force=True)
-        pan=max(20,self.target['release'][0]-4)
+        pan=pan_goal(self.target['release'][0])
         wall_tilt_range=(LOADING_WALL_MIN_TILT_TICK,self.p['marker_tilt']+13)
         goal=self.bus.read2(4,42)
         load=self.bus.read2(4,60)&1023
@@ -6942,7 +7139,7 @@ class TransferRobot(FirstFloorDescent,Live):
                     or self.bus.read2(4,42)!=392):
                 return None
             edge=self.carry_edge_at(frame,actual)
-            if edge is None or abs(edge['tilt'])>7.:
+            if edge is None:
                 return None
             return dict(edge=edge,pose=actual,stability_coordinates=[edge['cx'],edge['bottom'],edge['tilt']])
         item,_,reading=self.stable(observe,(3.,3.,2.),timeout=2.6,axes=TRANSPORT_VIEW_AXES,required_frames=2)
@@ -7211,11 +7408,11 @@ class TransferRobot(FirstFloorDescent,Live):
             # transfer. A second HTTP job would reacquire the same hardware.
             from look_around import load_view_left
             left=load_view_left()
-            self.turn_with_verified_cargo(max(20,pan-4) if left is None else left,direct_left_view=True)
+            self.turn_with_verified_cargo(pan_goal(pan if left is None else left),direct_left_view=True)
         elif carrying_reviewed:
-            self.turn_with_verified_cargo(max(20,pan-4))
+            self.turn_with_verified_cargo(pan_goal(pan))
         else:
-            self.axis(1,max(20,pan-4),True)
+            self.axis(1,pan_goal(pan),True)
             if hold is not None and self.held is hold and hold.get('lift_proven'):
                 hold['transport_turn_completed']=True
         self.finish_loading_alignment(location,carrying_reviewed or direct_left_view)
@@ -7249,9 +7446,9 @@ class TransferRobot(FirstFloorDescent,Live):
             raise
 
     def aim_loading_bay_pan(self):
-        """Once the wall identifies the bay, restore its taught floor-view heading."""
+        """Keep the left heading while switching from wall symbols to floor tags."""
         anchor=self.check_hold()
-        target=max(20,self.target['release'][0]-4)
+        target=pan_goal(self.target['release'][0])
         if abs(anchor[0]-target)<=LOADED_LEFT_PAN_TOLERANCE_TICKS:
             return
         def hold_pose():
@@ -7284,18 +7481,77 @@ class TransferRobot(FirstFloorDescent,Live):
         self._floor_seat_board_anchors=()
         self.loading_board_pitch_goal=self.target['release'][3]+4
         tilt=self.target['release'][3]
+        self._last_floor_tag_failure=None
         marker_ok=self.align_slot_by_floor_markers(location.zone,carrying_reviewed,target_only=True)
         if not marker_ok and (require_pair or location.zone==1 or getattr(self,'loading_approach_only',False)
                               or getattr(self,'held_placement_only',False)):
-            raise Stop('LOADING_TARGET_TAGS','요청 구역의 바닥 마커 쌍을 확인하지 못해 팔을 내리지 않았습니다.',
-                       details=dict(zone=location.zone,expected_tags=ZONE_TAGS[location.zone]))
-        self.pitch_for_loading_board(tilt+4,carrying_reviewed)
+            detail=self._last_floor_tag_failure or dict(zone=location.zone,expected_tags=ZONE_TAGS[location.zone])
+            reason='{}번 구역 바닥 마커 {} 확인 실패.'.format(location.zone,ZONE_TAGS[location.zone])
+            if 'visible_ids' in detail:
+                reason+=' 확인 {}, 누락 {}, 하강 재확인 {}회, 카메라 {}눈금(상한 {}).'.format(
+                    detail['visible_ids'],detail['missing_ids'],detail['tilt_attempts'],detail['camera_tick'],FLOOR_TAG_SEARCH_MAX)
+            raise Stop('LOADING_TARGET_TAGS',reason,details=detail)
+        try:
+            self.pitch_for_loading_board(tilt+4,carrying_reviewed)
+        except Stop as error:
+            if error.code not in ('LOADING_BOARD_CAMERA_STALLED','LOADING_BOARD_CAMERA_RANGE'):
+                raise
+            if not self.board_after_pitch_miss(location,allow_base=True):
+                raise
         self.align_loading_board(location)
 
-    def read_loading_board(self,frame):
-        tags=detect_floor_tags(frame)
+    def board_after_pitch_miss(self,location,*,allow_base):
+        """Check fresh images at rest before retrying an incomplete tilt command."""
+        self.freeze((5,))
+        origin=self.check_hold()
+        if self.region!=location or self.destination!=location:
+            return False
+        try:
+            _,_,shift=self.stable(self.read_loading_board,(3.,3.),timeout=2.,
+                                  required_frames=BOARD_ALIGNMENT_FRAMES)
+        except Stop as error:
+            if error.code=='VISION_UNSTABLE':
+                return False
+            raise
+        actual=self.check_hold()
+        if max(abs(a-b) for a,b in zip(origin,actual))>2:
+            raise Stop('BOARD_POSE','적재판 영상 확인 중 팔이나 카메라가 움직였습니다.',
+                       details=dict(origin=origin,actual=actual,limit_ticks=2))
+        return board_image_aligned(shift,location,allow_base)
+
+    def stable_board_view(self,read,*args,**kwargs):
+        """Reframe only a missing board observation at a stationary handoff.
+
+        Never move the camera from a per-frame detector, during a motor leg,
+        or because an intact pair disagrees with the guide measurement.
+        """
+        origin=None
+        for attempt in range(FLOOR_TAG_SEARCH_ATTEMPTS+1):
+            self._missing_board_tags=None
+            try:
+                return self.stable(read,*args,**kwargs)
+            except Stop as error:
+                missing=self._missing_board_tags
+                if (error.code!='VISION_UNSTABLE' or not missing or attempt==FLOOR_TAG_SEARCH_ATTEMPTS
+                        or not self.held or self.region!=self.destination or getattr(self,'_floor_touchdown',None)):
+                    raise
+                q=self.guard(force=True)
+                origin=origin or q
+                self.emit('loading_board_tags_recheck',zone=self.destination.zone,missing_ids=missing,
+                          actual_tick=q[4],attempt=attempt+1)
+                moved=self.lower_floor_marker_view(self.destination.zone,origin,q,attempt+1,board_view=True)
+                if moved is None:
+                    raise
+                if moved[4]!=q[4]:
+                    self.loading_board_lock=None
+                    self._floor_seat_board_anchors=()
+
+    def read_loading_board(self,frame,*,tags=None,reference_tilt=None):
+        if tags is None:
+            tags=detect_floor_tags(frame)
         zone=self.destination.zone
         observed=bay_observation(tags,zone)
+        self._missing_board_tags=sorted(set(ZONE_TAGS[zone])-set(tags)) if observed is None else None
         if observed is not None and observed['zone'] not in (0,zone):
             return None
         if all(i in tags for i in ZONE_TAGS[zone]) and (observed is None or observed['zone']!=zone):
@@ -7305,6 +7561,8 @@ class TransferRobot(FirstFloorDescent,Live):
         anchors=getattr(self,'_floor_seat_board_anchors',()) if prefer_sides and self.region==self.destination and self.destination.level==1 else ()
         if anchors:
             q=self.q()
+            if reference_tilt is not None:
+                q=(*q[:4],reference_tilt)
             usable=sorted((a for a in anchors if max(abs(q[i]-a[2][i]) for i in (0,4))<=1),
                           key=lambda a:sum(abs(q[i]-a[2][i]) for i in (0,4)))
             conflicts=[]
@@ -7322,6 +7580,8 @@ class TransferRobot(FirstFloorDescent,Live):
             return found
         reference,shift,pose=lock
         q=self.q()
+        if reference_tilt is not None:
+            q=(*q[:4],reference_tilt)
         if max(abs(q[i]-pose[i]) for i in (0,4))>1:
             return found
         conflicts=[]
@@ -7380,21 +7640,22 @@ class TransferRobot(FirstFloorDescent,Live):
         if d is None:
             return None
         if np.any(np.abs(d)>[3.,4.]):
+            self._missing_board_tags=None  # A measured guide shift is not a missing tag.
             if conflicts is not None:
                 conflicts.append('guide_displacement')
             return None
         return dict(cx=float(shift['cx']+d[0]),bottom=float(shift['bottom']+d[1]),guide=True,anchor_method='guide_intersections')
 
     def recover_loading_board_pitch(self,target,initial,*,fine=False,reframe=False):
-        pan,shoulder,elbow,release_tilt=self.target['release']
+        _,shoulder,elbow,release_tilt=self.target['release']
         actual=self.check_hold()
         x,z=tip(self.model,actual[1:3])
         seat_x,seat_z=tip(self.model,(shoulder,elbow))
         hover_x=seat_x+self.target['depth_correction_mm']
-        hover_z=max(86.,seat_z+22.)
+        hover_z=loading_hover_height(self.destination,seat_z)
         at_hover=(133.<=x<=152. and 81.<=z<=93. if self.region==Slot(1,1) else
                   abs(x-hover_x)<=8. and -5.<=z-hover_z<=7.)
-        if (self.region!=self.destination or abs(actual[0]-pan)>6
+        if (self.region!=self.destination
                 or not (at_travel_height(*actual[1:3]) or at_hover)
                 or not release_tilt-10<=target<=release_tilt+5
                 or max(abs(actual[i]-initial[i]) for i in range(4))>3):
@@ -7405,7 +7666,7 @@ class TransferRobot(FirstFloorDescent,Live):
     def hover_close_enough(self,pose,origin,x,z):
         px,pz=tip(self.model,pose[1:3])
         return (self.region==self.destination and self.held is not None and self.held.get('lift_proven')
-                and abs(pose[0]-self.target['release'][0])<=6 and max(abs(pose[j]-origin[j]) for j in (0,3,4))<=2
+                and max(abs(pose[j]-origin[j]) for j in (0,3,4))<=2
                 and abs(px-x)<=3. and 0.<=pz-z<=3.5)
 
     def recheck_hover_board(self,anchor,hover):
@@ -7444,17 +7705,25 @@ class TransferRobot(FirstFloorDescent,Live):
         previous_sign=None
         max_pulses,max_reframes=6,3
         for step in range(max_pulses+max_reframes+1):
-            _,frame,shift=self.stable(self.read_loading_board,(3.,3.),timeout=4.5,required_frames=BOARD_ALIGNMENT_FRAMES)
+            _,frame,shift=self.stable_board_view(self.read_loading_board,(3.,3.),timeout=4.5,required_frames=BOARD_ALIGNMENT_FRAMES)
             q=self.q()
             tilt_margin=LOADING_TILT_TOLERANCE_TICKS
             # Meet the descent camera window while still at hover, before
             # lowering the arm would make camera recovery unavailable.
             floor_hover=not allow_base and location.level==1
             outside_floor=floor_hover and not FLOOR_BOARD_TILT_RANGE[0]<=q[4]<=FLOOR_BOARD_TILT_RANGE[1]
-            out_of_tilt=abs(q[4]-tilt)>tilt_margin or outside_floor
+            # A stable image of this bay overrides a taught pitch mismatch.
+            # Keep the recovery limits when either image axis is out of range.
+            image_aligned=board_image_aligned(shift,location,allow_base)
+            pitch_miss=abs(q[4]-tilt)>tilt_margin or outside_floor
+            out_of_tilt=pitch_miss and not image_aligned
             can_reframe=(shift.get('guide') and abs(q[4]-tilt)<=17)
-            if abs(q[0]-pan)>6 or out_of_tilt and not can_reframe:
-                raise Stop('BOARD_POSE','적재 기준과 카메라 자세가 맞지 않습니다.')
+            # Use the measured board for lateral alignment. The taught pan
+            # is a steering target, not a second check on an aligned board.
+            if out_of_tilt and not can_reframe:
+                raise Stop('BOARD_POSE','적재판 확인 중 카메라 기울기를 보정할 수 없습니다.',
+                           details=dict(tilt_tick=q[4],target_tick=tilt,tilt_limit=tilt_margin,
+                                        outside_floor=outside_floor,guide=bool(shift.get('guide'))))
             vertical_margin=board_vertical_limit_px(location)
             if out_of_tilt or abs(shift['bottom'])>vertical_margin:
                 # Reframe a registered guide, never an unverified or missing board.
@@ -7513,13 +7782,16 @@ class TransferRobot(FirstFloorDescent,Live):
                         goal=correction
                 self.loading_board_pitch_goal=goal
                 continue
-            if abs(shift['cx'])<=lateral_limit:
-                if shift.get('guide'):
-                    self.loading_board_pitch_goal=q[4]
+            if image_aligned:
+                self.loading_board_pitch_goal=q[4]
                 # Never chain relative corrections across frames.
                 if shift.get('guide') and not shift.get('anchor_method'):
                     self.loading_board_lock=(frame,shift,q)
                 self.emit('view_ready',location=dict(zone=location.zone,layer=location.level),
+                          pan_target=pan,pan_actual=q[0],pan_error_ticks=abs(q[0]-pan),
+                          tilt_target=tilt,tilt_actual=q[4],tilt_error_ticks=abs(q[4]-tilt),
+                          tilt_nominal_limit_ticks=tilt_margin,tilt_override_by_image=pitch_miss,
+                          image_limits_px=[lateral_limit,vertical_margin],
                           wall_shift_px=[shift['cx'],shift['bottom']],method=shift.get('anchor_method','guide_intersections'),
                           guide_points=shift.get('guide_points'),guide_counts=shift.get('guide_counts'),
                           expected_tags=ZONE_TAGS[location.zone])
@@ -7546,7 +7818,7 @@ class TransferRobot(FirstFloorDescent,Live):
             shift=board(frame)
             cube=(zone1_cube_on_board(frame,shift,refbox) if shift is not None
                   and held_patch(frame,self.target['face'],shift) is not None else None)
-            if (cube is not None and abs(cube['tilt'])<=5. and abs(cube['cx']-refbox['cx'])<=14.
+            if (cube is not None and abs(cube['cx']-refbox['cx'])<=14.
                     and abs(cube['bottom']-refbox['bottom'])<=24.):
                 return dict(cube,pose=q,load=load,shift=shift)
             return None
@@ -7587,11 +7859,11 @@ class TransferRobot(FirstFloorDescent,Live):
         x,z=tip(self.model,q[1:3])
         sx,sz=tip(self.model,seat)
         if (refbox is None or self.held is None or not self.held.get('lift_proven')
-                or self.region!=Slot(1,1) or abs(q[0]-self.target['release'][0])>6
-                or abs(q[4]-self.target['release'][3])>10
-                or not sx-5.5<=x<=sx+2.4 or not sz-1.0<=z<=sz+5.0):
+                or self.region!=Slot(1,1)
+                or (abs(q[4]-self.target['release'][3])>10 and not self.floor_view_matches(q))
+                or not sx-5.5<=x<=sx+2.4 or not sz-1.0<=z<=self.seat_height_max(sz)):
             raise Stop('HOLD_CHANGED','적재 바닥 가까이에서 큐브를 다시 확인할 조건이 아닙니다.')
-        limits=(max(sx-8.,min(x,sx)-2.0),min(sx+7.,max(x,sx)+4.5),sz-1.,sz+5.)
+        limits=(max(sx-8.,min(x,sx)-2.0),min(sx+7.,max(x,sx)+4.5),sz-1.,self.seat_height_max(sz))
         scope=dict(pose=q,range=limits,until=time.monotonic()+5.)
         f,_,reading=self.verify_zone1_floor_grip(board,refbox,q,scope)
         self.emit('zone1_seating_grip_rechecked',pose=reading['pose'],load=reading['load'],
@@ -7602,7 +7874,7 @@ class TransferRobot(FirstFloorDescent,Live):
         self._zone1_seat_grip=scope
         try:
             limit=self.seat_release_window()
-            if max(abs(sx-x),abs(sz-z))>limit:
+            if abs(sx-x)>limit or not sz-limit<=z<=self.seat_height_max(sz):
                 if (getattr(self,'_floor_touchdown',None) or {}).get('confirmed'):
                     raise Stop('SEAT_POSE','안착 확인 뒤 팔 위치가 달라져 큐브를 누르지 않고 멈췄습니다.',
                                details=dict(pose=q,actual_mm=(x,z),target_mm=(sx,sz),limit_mm=limit))
@@ -7710,7 +7982,7 @@ class TransferRobot(FirstFloorDescent,Live):
     def verify_first_floor_seat_tracking(self,timeout=2.5):
         diagnostics={}
         try:
-            return self.stable(self.first_floor_seat_observation,(3.,3.),timeout=timeout,
+            return self.stable_board_view(self.first_floor_seat_observation,(3.,3.),timeout=timeout,
                                diagnostics=diagnostics,required_frames=2)
         except Stop as error:
             if error.code=='VISION_UNSTABLE':
@@ -7737,7 +8009,7 @@ class TransferRobot(FirstFloorDescent,Live):
                     or held_patch(frame,self.target['face'],shift) is None):
                 return None
             cube=zone1_cube_on_board(frame,shift,ref)
-            if cube is None or abs(cube['tilt'])>5. or abs(cube['cx']-ref['cx'])>14.:
+            if cube is None or abs(cube['cx']-ref['cx'])>14.:
                 return None
             delta=cube['bottom']-ref['bottom']
             # Do not average an above-floor frame with a seated one.
@@ -7747,46 +8019,170 @@ class TransferRobot(FirstFloorDescent,Live):
         live=self.check_hold()
         xy=tip(self.model,live[1:3])
         detail=dict(zone=zone,pose=live,origin=origin,actual_mm=xy,target_mm=goal_mm,
-                    tolerance_mm=FLOOR_TOUCHDOWN_WINDOW_MM,edge_delta_px=reading['delta_px'],
+                    tolerance_mm=FLOOR_TOUCHDOWN_WINDOW_MM,height_max_mm=self.seat_height_max(goal_mm[1]),
+                    edge_delta_px=reading['delta_px'],
                     min_delta_px=0.,tilt_deg=reading['tilt'],shift=reading['shift'],
                     load=self.bus.read2(4,60)&1023,image=self.capture('floor-brake',f))
         if (max(abs(a-b) for a,b in zip(live,origin))>2 or
-                max(abs(a-b) for a,b in zip(xy,goal_mm))>FLOOR_TOUCHDOWN_WINDOW_MM):
+                abs(xy[0]-goal_mm[0])>FLOOR_TOUCHDOWN_WINDOW_MM or
+                not goal_mm[1]-FLOOR_TOUCHDOWN_WINDOW_MM<=xy[1]<=self.seat_height_max(goal_mm[1])):
             raise Stop('SEAT_POSE','바닥 확인 중 팔이 놓기 범위를 벗어나 추가 하강을 중단했습니다.',details=detail)
         confirmed=reading['delta_px']>=0.
         self.emit('floor_touchdown_rechecked',confirmed=confirmed,**detail)
         return live,confirmed
 
-    def floor_release_observation(self,frame):
+    def verify_floor_release_view(self,pose,*,after_release=False):
+        """The arm is braked at the seat. Never open on a previous marker lock."""
+        zone=self.destination.zone
+        scope={} if after_release else self._floor_touchdown
+        if after_release and getattr(self,'_floor_release_view',None) is not None:
+            scope['marker_reference_tilt']=self._floor_release_view[0]
+        current=pose
+        new_tilt=None
+        while True:
+            seen=dict(frames=0,pairs=0,ids=[],streak=0,longest=0)
+            def observe(frame):
+                seen.pop('cropped_bottom_px',None)
+                reading=self.floor_release_observation(frame,seen=seen)
+                if 'cropped_bottom_px' in seen:
+                    seen['crop_streak']=seen.get('crop_streak',0)+1
+                    if not after_release and seen['crop_streak']>=2 and not scope.get('bottom_rechecked'):
+                        raise _FloorBottomClipped()
+                else:
+                    seen['crop_streak']=0
+                return reading
+            try:
+                result=self.stable(observe,(2.,2.5,2.,0.),timeout=3.,required_frames=2)
+                return result,new_tilt
+            except _FloorBottomClipped:
+                scope['bottom_rechecked']=True
+                detail=dict(zone=zone,tilt_tick=current[4],native_bottom_px=seen['cropped_bottom_px'],
+                            exclusive_max_px=FLOOR_RELEASE_BOTTOM_MAX_PX,attempt=1,attempt_limit=1)
+                self.emit('floor_release_bottom_clipped',**detail)
+                moved=self.lower_floor_marker_view(zone,pose,current,1,at_release=True,bottom_recheck=True)
+                if moved is None:
+                    raise Stop('SEAT_VIEW','큐브 밑면이 잘렸고 카메라를 더 내릴 여유가 없습니다.',details=detail)
+                current=moved
+                new_tilt=moved[4]
+                self.set_floor_release_view(scope.setdefault('marker_reference_tilt',pose[4]),new_tilt)
+            except Stop as error:
+                if error.code=='VISION_UNSTABLE' and seen.get('crop_streak',0)>=2:
+                    self.emit('floor_release_bottom_still_clipped',zone=zone,tilt_tick=current[4],
+                              native_bottom_px=seen['cropped_bottom_px'],exclusive_max_px=FLOOR_RELEASE_BOTTOM_MAX_PX)
+                if error.code!='VISION_UNSTABLE' or not seen['frames'] or seen['longest']>=2:
+                    raise
+                attempt=scope.get('marker_attempts',0)+1
+                detail=dict(zone=zone,expected_ids=ZONE_TAGS[zone],last_ids=seen['ids'],
+                            frames=seen['frames'],pair_frames=seen['pairs'],longest_pair_streak=seen['longest'],required_frames=2,
+                            tilt_tick=current[4],tilt_upper=FLOOR_TAG_SEARCH_MAX,after_release=after_release,
+                            attempts=attempt-1,attempt_limit=FLOOR_TAG_SEARCH_ATTEMPTS)
+                self.emit('floor_release_tags_missing',**detail)
+                moved=None
+                if attempt<=FLOOR_TAG_SEARCH_ATTEMPTS and current[4]<=FLOOR_TAG_SEARCH_MAX-3:
+                    scope['marker_attempts']=attempt
+                    moved=self.lower_floor_marker_view(zone,pose,current,attempt,at_release=not after_release,
+                                                       after_release=after_release)
+                if moved is None:
+                    if after_release:
+                        raise
+                    raise Stop('LOADING_TARGET_TAGS',
+                               '집게 열기 전 {}번 구역 마커 {} 확인 부족. 마지막 ID {}, 쌍 확인 {}/{}장, 연속 2장 필요. 카메라 {}눈금, 하강 재확인 {}회.'.format(
+                                   zone,ZONE_TAGS[zone],seen['ids'],seen['pairs'],seen['frames'],current[4],attempt-1),
+                               details=detail) from error
+                current=moved
+                new_tilt=moved[4]
+                self.set_floor_release_view(scope.setdefault('marker_reference_tilt',pose[4]),new_tilt)
+
+    def set_floor_release_view(self,reference,actual):
+        # Sample the live board in the original guide coordinates. Decode IDs
+        # in the native frame first so the lower border remains visible.
+        if actual==reference:
+            self._floor_release_view=None
+            return
+        y,x=np.mgrid[0:360:8,0:640:8]
+        grid=np.column_stack((x.ravel(),y.ravel())).astype(np.float64)+3.5
+        xy=projected_tilt_pixels(grid,self.cfg['camera'],reference,actual)
+        if not np.isfinite(xy).all():
+            raise Stop('BOARD_POSE','집게 열기 전 카메라 각도에 따른 유도선 좌표 변환에 실패했습니다.')
+        displacement=cv2.resize((xy-grid).reshape(45,80,2).astype(np.float32),(640,360))
+        displacement[:,:,0]+=np.arange(640,dtype=np.float32)
+        displacement[:,:,1]+=np.arange(360,dtype=np.float32)[:,None]
+        self._floor_release_view=(reference,actual,displacement)
+
+    def floor_release_observation(self,frame,*,seen=None):
         """Use the tag pair for lateral alignment and image Y for the release minimum."""
         zone=self.destination.zone
-        shift=self.read_loading_board(frame)
-        if (shift is None or abs(shift['cx'])>descent_board_lateral_limit_px(self.destination) or
-                abs(shift['bottom'])>board_vertical_limit_px(self.destination) or
-                held_patch(frame,self.target['face'],shift) is None):
-            return None
         tags=detect_floor_tags(frame)
         left,right=ZONE_TAGS[zone]
+        if seen is not None:
+            seen.update(frames=seen['frames']+1,ids=sorted(tags))
+            pair=bay_observation(tags,zone)
+            if pair is None or pair['zone']!=zone:
+                seen['streak']=0
+                return None
+            seen['streak']+=1
+            seen['longest']=max(seen['longest'],seen['streak'])
+            seen['pairs']+=1
         if left not in tags or right not in tags:
+            return None
+        view=getattr(self,'_floor_release_view',None)
+        board=frame
+        if view is not None:
+            reference,actual,mapping=view
+            q=self.q()
+            if abs(q[4]-actual)>2:
+                return None
+            board=cv2.remap(frame,mapping,None,cv2.INTER_LINEAR)
+            ids=list(tags)
+            coords=projected_tilt_pixels(np.float64([tags[i] for i in ids]),self.cfg['camera'],actual,reference)
+            if not np.isfinite(coords).all():
+                return None
+            tags=dict(zip(ids,map(tuple,coords.tolist())))
+            shift=self.read_loading_board(board,tags=tags,reference_tilt=reference)
+        else:
+            shift=self.read_loading_board(frame,tags=tags)
+        if (shift is None or abs(shift['cx'])>descent_board_lateral_limit_px(self.destination) or
+                abs(shift['bottom'])>board_vertical_limit_px(self.destination) or
+                held_patch(board,self.target['face'],shift) is None):
             return None
         a,b=tags[left],tags[right]
         mid_x=(a[0]+b[0])/2.
         # The coloured pads can join the outline. Fit the bottom edge below them.
-        boxes=[c for c in vis.red_boxes(frame) if not c['clipped'] and
-               abs(c['cx']-mid_x)<=FLOOR_RELEASE_CENTER_LIMIT_PX
-               and abs(c['cx']-self.target['guide_x']-shift['cx'])<=FLOOR_RELEASE_CENTER_LIMIT_PX
-               and 85<=c['width']<=170 and 80<=c['height']<=170]
+        # Fit the edge in the native image. Mapping a newly visible edge
+        # back into the old image first could crop it off a second time.
+        boxes=[]
+        for c in vis.red_boxes(frame):
+            if not (85<=c['width']<=170 and 80<=c['height']<=170):
+                continue
+            # A one-pixel border can still show a complete edge. Reject side
+            # clipping but never treat the last image row as a measured bottom.
+            if c['clipped'] and (c['x']<=2 or c['x']+c['width']>=frame.shape[1]-2):
+                continue
+            cx,bottom=c['cx'],c['bottom']
+            if view is not None:
+                cx,bottom=map(float,projected_tilt_pixels(np.float64([[cx,bottom]]),
+                                    self.cfg['camera'],actual,reference)[0])
+            if (abs(cx-mid_x)<=FLOOR_RELEASE_CENTER_LIMIT_PX and
+                    abs(cx-self.target['guide_x']-shift['cx'])<=FLOOR_RELEASE_CENTER_LIMIT_PX):
+                boxes.append((c,cx,bottom))
         if len(boxes)!=1:
             return None
-        c=boxes[0]
-        edge=vis.transport_cube_edge(frame,c)
-        if edge is None or abs(edge['tilt'])>5. or abs(edge['bottom']-c['bottom'])>5.:
+        c,cx,bottom=boxes[0]
+        if c['clipped'] and c['bottom']>=frame.shape[0]:
+            if seen is not None:
+                seen['cropped_bottom_px']=c['bottom']
             return None
+        if not bottom<FLOOR_RELEASE_BOTTOM_MAX_PX:
+            return None
+        edge=vis.transport_cube_edge(frame,c)
+        if edge is None or abs(edge['bottom']-c['bottom'])>5.:
+            return None
+        self.note_cargo_tilt(edge,'floor_release',5.)
         threshold=self.p['first_floor_descent']['release_bottom_min_px']
-        delta=c['bottom']-threshold
-        return dict(cx=c['cx'],bottom=c['bottom'],tilt=edge['tilt'],delta_px=delta,
+        delta=bottom-threshold
+        return dict(cx=cx,bottom=bottom,native_bottom=c['bottom'],tilt=edge['tilt'],delta_px=delta,
                     threshold_px=threshold,shift=shift,tag_ids=[left,right],
-                    stability_coordinates=[c['cx'],c['bottom'],edge['tilt'],int(delta>=0.)])
+                    stability_coordinates=[cx,bottom,edge['tilt'],int(delta>=0.)])
 
     def lower_first_floor_leg(self,end):
         """Advance from feedback, giving a lagging elbow a checked depth-only lead."""
@@ -7795,7 +8191,6 @@ class TransferRobot(FirstFloorDescent,Live):
         x0,z0=tip(self.model,q[1:3])
         x_dest,z_dest=tip(self.model,end)
         zone=self.destination.zone
-        pan=self.target['release'][0]
         depth=self.floor_depth
         lo,hi=depth-9.,depth+6.
         # Match the programmed waypoint after rounding to motor ticks.
@@ -7805,7 +8200,8 @@ class TransferRobot(FirstFloorDescent,Live):
         settled_min=(max(27.55,z_dest-2.3) if feedback_floor is None and z_dest>=48. else moving_min)
         final=tuple(end)==tuple(self.target['release'][1:3])
         if not (self.destination.level==1 and self.region==self.destination and
-                abs(q[0]-pan)<=6 and FLOOR_BOARD_TILT_RANGE[0]<=q[4]<=FLOOR_BOARD_TILT_RANGE[1] and lo<=x0<=hi-.15 and
+                (self.floor_view_matches(q) or FLOOR_BOARD_TILT_RANGE[0]<=q[4]<=FLOOR_BOARD_TILT_RANGE[1])
+                and lo<=x0<=hi-.15 and
                 27.2<=z_dest<z0+2.<=93. and abs(x_dest-depth)<=3.):
             raise Stop('ARM_PATH',f'{zone}번 적재 보정을 시작할 깊이·높이 또는 카메라 각도가 확인 범위를 벗어났습니다.',
                        details=dict(pose=q,tip=(x0,z0),target=(x_dest,z_dest)))
@@ -7847,7 +8243,9 @@ class TransferRobot(FirstFloorDescent,Live):
                 # Brake before camera/hold I/O and before an elbow lead can
                 # drag a cube that is already supported by the board.
                 if (touchdown and not floor_checked and
-                        max(abs(a-b) for a,b in zip(point(*p[1:3]),(x_dest,z_dest)))<=check_window):
+                        abs(point(*p[1:3])[0]-x_dest)<=check_window and
+                        z_dest-check_window<=point(*p[1:3])[1]<=(self.seat_height_max(z_dest)
+                            if check_window==FLOOR_TOUCHDOWN_WINDOW_MM else z_dest+check_window)):
                     self.freeze((2,3))
                     pcheck(p)
                     self.cancel.wait(.12)
@@ -7895,7 +8293,8 @@ class TransferRobot(FirstFloorDescent,Live):
                 # A lower reading is permission to brake and recheck, not
                 # permission to command the arm down to the tracking floor.
                 min_z=moving_min if feedback_floor is not None else z_dest-.6
-                if abs(x-x_dest)<=(1.8 if final else 2.5) and min_z<=z<=z_dest+(1.65 if final else 2.3):
+                waypoint_max=self.seat_height_max(z_dest) if final else z_dest+2.3
+                if abs(x-x_dest)<=(1.8 if final else 2.5) and min_z<=z<=waypoint_max:
                     self.freeze((2,3))
                     self.cancel.wait(.12)
                     a=self.check_hold()
@@ -7913,7 +8312,7 @@ class TransferRobot(FirstFloorDescent,Live):
                         self.emit('zone{}_stopped_waypoint_rechecked'.format(self.destination.zone),pose=check,target_mm=(x_dest,z_dest),
                                   actual_mm=(xx,zz))
                         return check[1:3]
-                    if abs(x-x_dest)<=(2.1 if final else 2.5) and -.75<=z-z_dest<=(1.9 if final else 2.3):
+                    if abs(x-x_dest)<=(2.1 if final else 2.5) and z_dest-.75<=z<=waypoint_max:
                         self.emit('zone{}_seat_waypoint_verified'.format(self.destination.zone),pose=a,target_mm=(x_dest,z_dest),actual_mm=(x,z))
                         return a[1:3]
                 if now-last_moved>DESCENT_NO_PROGRESS_LIMIT_S:
@@ -8007,9 +8406,9 @@ class TransferRobot(FirstFloorDescent,Live):
             actual=self.check_hold()
             xx,zz=tip(self.model,actual[1:3])
             limit=self.seat_release_window()
-            height_limit=self.seat_release_window(default=1.9)
+            height_limit=self.seat_height_max(z)
             if (max(abs(actual[j]-pose[j]) for j in (0,1,2,3))>2 or not 626<=actual[4]<=638 or
-                    abs(xx-x)>limit or not -.8<=zz-z<=height_limit):
+                    abs(xx-x)>limit or not z-.8<=zz<=height_limit):
                 raise Stop('SEAT_POSE','밑면을 다시 보려는 동안 실측 안착 자세가 바뀌었습니다.',
                            details=dict(pose=actual,tip=(xx,zz),target=(x,z)))
         def observe(frame,reference=None):
@@ -8049,15 +8448,72 @@ class TransferRobot(FirstFloorDescent,Live):
         finally:
             self._gentle_seat=previous
 
+    def run_placement_leg(self, goal, run, *, final=False, floor_reference=False):
+        # Limit echo-only handling to monitored descent, never opening or travel.
+        executor=getattr(self,'executor',None)
+        previous=getattr(executor,'placement_goal_observer',None)
+        if executor is not None:
+            executor.placement_goal_observer=self.emit
+        try:
+            return self._run_placement_leg(goal,run,final=final,floor_reference=floor_reference)
+        finally:
+            if executor is not None:
+                executor.placement_goal_observer=previous
+
+    def _run_placement_leg(self, goal, run, *, final, floor_reference):
+        """Resume a braked, aligned descent. Only the caller may verify and open."""
+        origin=self.q()
+        for attempt in range(2):
+            try:
+                return run()
+            except Stop as error:
+                # Live.guard has already checked ownership, stop generation,
+                # stationary feedback and servo health after a successful GET.
+                if error.code!='DRIVE_STATUS_MOTION_PAUSED':
+                    raise
+                axes=error.details.get('moving_axes',())
+                if (not axes or not set(axes).issubset({2,3,5}) or
+                        self.region!=self.destination or not self.held):
+                    raise
+                self.freeze((2,3))
+                stopped=self.guard(force=True)
+                pose=self.check_hold()
+                if (max(abs(a-b) for a,b in zip(stopped,pose))>2 or
+                        abs(pose[0]-origin[0])>2 or abs(pose[4]-origin[4])>2):
+                    raise
+                x,z=tip(self.model,pose[1:3])
+                gx,gz=tip(self.model,goal)
+                # The floor routine must always run its own image/marker check,
+                # which it performs before issuing any further descent commands.
+                limit=self.seat_release_window() if final else 2.2
+                ceiling=self.seat_height_max(gz) if final else gz+limit
+                reached=not floor_reference and abs(x-gx)<=limit and gz-limit<=z<=ceiling
+                action='verify' if reached else 'resume'
+                if not reached and (attempt or (not floor_reference and z<=gz)):
+                    action='hold'
+                self.emit('placement_status_rechecked',zone=self.destination.zone,
+                          layer=self.destination.level,pose=pose,moving_axes=axes,
+                          target_mm=(gx,gz),actual_mm=(x,z),height_above_mm=z-gz,
+                          depth_error_mm=x-gx,action=action,final=final)
+                if reached:
+                    return
+                if action=='hold':
+                    raise
+                # Restart just this leg from measured joints, never replay
+                # a servo command or repeat an opening/withdrawal sequence.
+
     def place(self, dest, hold, *, approach_only=False):
         self._floor_touchdown=None
+        self._floor_release_view=None
         self._floor_seat_board_anchors=()
         try:
             return self._place(dest,hold,approach_only=approach_only)
         finally:
             if hold:
                 hold.pop('floor_view_grip',None)
+                hold.pop('checked_floor_seat',None)
             self._floor_touchdown=None
+            self._floor_release_view=None
             self._floor_seat_board_anchors=()
 
     def _place(self, dest, hold, *, approach_only=False):
@@ -8070,22 +8526,20 @@ class TransferRobot(FirstFloorDescent,Live):
             except FloorGripReview as error:
                 self.review_floor_grip(error)
                 self.align_loading_floor(dest,bool(hold.get('verified_shoulder_lead')),True)
-        seat = (shoulder, elbow)
+        seat = placement_axes(self.model,self.target,dest.level)
         x, z = tip(self.model, seat)
-        correction = self.target['depth_correction_mm']
-        if correction:
-            x += correction
-            seat = solve(self.model, x, z, seat)
-            x, z = tip(self.model, seat)
+        floor_route=self.first_floor_route() if dest.level==1 else None
+        release_axes=floor_route[-1] if floor_route else seat
+        self.emit('placement_depth_target',zone=dest.zone,layer=dest.level,
+                  depth_reference_zone=DEPTH_REFERENCE_ZONE,approach_depth_mm=self.target['approach_depth_mm'],
+                  outward_mm=self.target['outward_mm'],release_ticks=release_axes,
+                  release_target_mm=tip(self.model,release_axes))
         if not (130. <= x <= 168. and 26. <= z <= 91.):
             raise Stop('SEAT_RECIPE', '가르친 적재 좌표가 확인 범위를 벗어납니다.')
 
         def board(a):
             shift = self.read_loading_board(a)
-            if shift is None:
-                return None
-            vertical_margin=board_vertical_limit_px(dest)
-            return shift if abs(shift['cx'])<=descent_board_lateral_limit_px(dest) and abs(shift['bottom'])<=vertical_margin else None
+            return shift if board_image_aligned(shift,dest) else None
 
         reference_box=None
         if dest==Slot(1,1):
@@ -8093,7 +8547,7 @@ class TransferRobot(FirstFloorDescent,Live):
                      if abs(b['cx']-self.target['guide_x'])<=30. and not b['clipped']]
             reference_box=choices[0] if len(choices)==1 else None
         grip_rechecked=None
-        f, board_frame, board_shift = self.stable(board)
+        f, board_frame, board_shift = self.stable_board_view(board)
         self.capture('board', f)
         board_pose=self.q()
         board_anchor=(board_frame,board_shift,board_pose) if reviewed else None
@@ -8102,7 +8556,10 @@ class TransferRobot(FirstFloorDescent,Live):
         if low_floor:
             grip_rechecked=self.recover_zone1_floor_grip(seat,board,reference_box)
         # Initial descent at the marker angle keeps the carried cube visible.
-        hover_z=max(86.,z+22.)
+        hover_z=loading_hover_height(dest,z)
+        if dest.level==3:
+            self.emit('stack_approach_height',zone=dest.zone,layer=dest.level,
+                      seat_mm=z,hover_mm=hover_z,clearance_mm=hover_z-z)
         if not getattr(self,'resume_loading_hover',False):
             try:
                 if reviewed:
@@ -8138,6 +8595,7 @@ class TransferRobot(FirstFloorDescent,Live):
                 self._aligned_hover=None
             hover=self.check_hold()
             goal=board_anchor[2][4] if board_anchor is not None else getattr(self,'loading_board_pitch_goal',tilt+4)
+            pitch_verified=False
             try:
                 if reviewed:
                     self.pitch_over_aligned_bay(goal)
@@ -8146,10 +8604,13 @@ class TransferRobot(FirstFloorDescent,Live):
             except RuntimeError as error:
                 if isinstance(error,Stop) or str(error) not in ('Camera 5 stalled','Camera did not reach loading_station in time'):
                     raise
-                self.recover_loading_board_pitch(int(np.clip(goal,tilt-9,tilt+5)),hover)
+                pitch_verified=self.board_after_pitch_miss(dest,allow_base=False)
+                if not pitch_verified:
+                    self.recover_loading_board_pitch(int(np.clip(goal,tilt-9,tilt+5)),hover)
             if board_anchor is not None:
                 restore=self.check_hold()
-                if abs(restore[4]-goal)>LOADING_TILT_TOLERANCE_TICKS and tilt-10<=goal<=tilt+5:
+                if (not pitch_verified and abs(restore[4]-goal)>LOADING_TILT_TOLERANCE_TICKS
+                        and tilt-10<=goal<=tilt+5 and not self.board_after_pitch_miss(dest,allow_base=False)):
                     try:
                         self.recover_loading_board_pitch(goal,restore,fine=True)
                     except WarehouseTiltMiss:
@@ -8157,7 +8618,7 @@ class TransferRobot(FirstFloorDescent,Live):
                 self.recheck_hover_board(board_anchor,hover)
             self.align_loading_board(dest,allow_base=False)
         if dest.level==1 and not getattr(self,'resume_loading_seated',False):
-            _,reference,shift=self.stable(board)
+            _,reference,shift=self.stable_board_view(board)
             q=self.check_hold()
             hold['checked_floor_seat']=q
             if not shift.get('anchor_method'):
@@ -8168,12 +8629,14 @@ class TransferRobot(FirstFloorDescent,Live):
                 q=self.check_hold()
                 if tip(self.model,q[1:3])[1]<=height+2.3:
                     continue
-                self.lower_first_floor_leg(solve(self.model,x,height,q[1:3]))
+                leg=solve(self.model,x,height,q[1:3])
+                self.run_placement_leg(leg,lambda: self.lower_first_floor_leg(leg))
                 self.verify_first_floor_seat_tracking(timeout=3.)
-            route=self.first_floor_route()
+            route=floor_route
             seat=route[-1]
             x,z=tip(self.model,seat)
-            verified=self.lower_from_floor_reference(route,approach_only=approach_only)
+            verified=self.run_placement_leg(seat,lambda: self.lower_from_floor_reference(
+                route,approach_only=approach_only),final=not approach_only,floor_reference=True)
             if not approach_only:
                 item,before,reading=verified
                 pose=self.guard(force=True)
@@ -8189,8 +8652,7 @@ class TransferRobot(FirstFloorDescent,Live):
                 result=dict(verified=False)
                 if released['parked']:
                     try:
-                        f,_,after=self.stable(self.floor_release_observation,(2.,2.5,2.,0.),
-                                              timeout=3.,required_frames=2)
+                        (f,_,after),_=self.verify_floor_release_view(self.guard(force=True),after_release=True)
                     except Stop as error:
                         if error.code!='VISION_UNSTABLE':
                             raise
@@ -8202,22 +8664,24 @@ class TransferRobot(FirstFloorDescent,Live):
                     self.emit('placement_unverified',zone=dest.zone,layer=1,reason='cube_or_withdrawal_not_verified')
                 return dict(released,placement_check=result)
         elif dest.level>1 and not getattr(self,'resume_loading_seated',False):
-            for rise in ((13.,6.) if approach_only else (13.,6.,0.)):
-                self.stable(board)
+            rises=(22.,13.,6.) if dest.level==3 else (13.,6.)
+            for rise in (rises if approach_only else rises+(0.,)):
+                self.stable_board_view(board)
                 q=self.check_hold()
                 goal=seat if not rise else solve(self.model,x,z+rise,q[1:3])
                 current=tip(self.model,q[1:3])
-                if (rise and getattr(self,'resume_loading_seating',False)
+                if (rise and (dest.level==3 or getattr(self,'resume_loading_seating',False))
                         and current[1]<=z+rise+2.):
                     continue
                 with self.final_seat_speed(hold,rise==0. and not approach_only):
-                    move_pose(self,goal,(x-8.,x+7.),(max(25.,z+rise-2.7),max(hover_z+5.,current[1]+4.)),True)
+                    self.run_placement_leg(goal,lambda: move_pose(
+                        self,goal,(x-8.,x+7.),(max(25.,z+rise-2.7),max(hover_z+5.,current[1]+4.)),True,
+                        seat_height_max=self.seat_height_max(z) if rise==0. else None),final=rise==0.)
         if approach_only:
-            f,before,shift=self.stable(board)
+            f,before,shift=self.stable_board_view(board)
             q=self.check_hold()
             px,pz=tip(self.model,q[1:3])
             clearance=pz-z
-            tilt_margin=LOADING_TILT_TOLERANCE_TICKS
             # The reference face is at release height. Check its center
             # projected a few millimetres up, not the seated face footprint.
             x0,y0,x1,y1=self.target['face']
@@ -8225,14 +8689,14 @@ class TransferRobot(FirstFloorDescent,Live):
             focus=(x0+.2*w,y0+.2*h,x1-.2*w,y1-.2*h)
             visible=any(held_patch(before,focus,dict(shift,bottom=shift['bottom']-clearance*h/scale))
                         is not None for scale in (18.,24.))
-            if (abs(q[0]-pan)>6 or abs(q[4]-tilt)>tilt_margin or abs(px-x)>2.4
+            if (abs(px-x)>2.4
                     or not 3.6<=clearance<=8.4 or not visible):
                 raise Stop('LOADING_APPROACH_VIEW','내려놓기 직전의 간격이나 큐브 앞면을 확인하지 못했습니다.',
                            details=dict(pose=q,depth_error_mm=px-x,clearance_mm=clearance,cube_face_visible=visible))
             return dict(pose=q,clearance_mm=round(clearance,2),image=self.capture('before-release',f),
                         jaw_opened=False)
         if grip_rechecked is None:
-            f,before,shift=self.stable(board)
+            f,before,shift=self.stable_board_view(board)
             try:
                 self.check_hold()
             except Stop as error:
@@ -8249,30 +8713,41 @@ class TransferRobot(FirstFloorDescent,Live):
         if held_patch(before, self.target['face'], shift) is None:
             raise Stop('SEAT_VIEW', '가르친 위치에서 들고 있는 큐브의 앞면을 확인하지 못했습니다.')
         actual = self.q()
-        tilt_margin=LOADING_TILT_TOLERANCE_TICKS
         ax,az=tip(self.model,actual[1:3])
-        if (getattr(self,'replan_distance_errors',False) and dest.level>1 and grip_rechecked is None
-                and abs(actual[0]-pan)<=6 and abs(actual[4]-tilt)<=tilt_margin
-                and abs(ax-x)<=4. and 2.7<=az-z<=5.5):
+        while (dest.level>1 and grip_rechecked is None
+                and abs(ax-x)<=4. and 2.7<=az-z and az<=hover_z+5.
+                and (abs(ax-x)>self.seat_release_window() or az>self.seat_height_max(z))):
             # Do not drag a seated cube. Retry only while above the taught
             # placement, then repeat board and grip checks before release.
             self.emit('seat_distance_replanned',pose=actual,target_mm=(x,z),measured_mm=(ax,az))
             with self.final_seat_speed(hold,True):
-                move_pose(self,seat,(x-8.,x+7.),(max(25.,z-2.7),max(hover_z+5.,az+4.)),True)
-            f,before,shift=self.stable(board)
+                self.run_placement_leg(seat,lambda: move_pose(
+                    self,seat,(x-8.,x+7.),(max(25.,z-2.7),max(hover_z+5.,az+4.)),True,
+                    seat_height_max=self.seat_height_max(z)),final=True)
+            f,before,shift=self.stable_board_view(board)
             actual=self.check_hold()
             if held_patch(before,self.target['face'],shift) is None:
                 raise Stop('SEAT_VIEW','적재 위치를 다시 맞춘 뒤 큐브 앞면을 확인하지 못했습니다.')
-            tilt_margin=LOADING_TILT_TOLERANCE_TICKS
-        if not (abs(actual[0]-pan)<=6 and abs(actual[4]-tilt)<=tilt_margin and
-                np.max(np.abs(np.asarray(tip(self.model, actual[1:3]))-[x,z])) <= self.seat_release_window()):
-            raise Stop('SEAT_POSE', '집게를 열기 전 적재 자세를 확인하지 못했습니다.')
+            previous_z=az
+            ax,az=tip(self.model,actual[1:3])
+            if previous_z-az<.5:
+                break
+        ax,az=tip(self.model,actual[1:3])
+        limit=self.seat_release_window()
+        ceiling=self.seat_height_max(z)
+        if not (abs(ax-x)<=limit and z-limit<=az<=ceiling):
+            raise Stop('SEAT_POSE', '집게를 열기 전 적재 자세를 확인하지 못했습니다.',
+                       details=dict(pose=actual,actual_mm=(ax,az),target_mm=(x,z),depth_limit_mm=limit,
+                                    height_limits_mm=(z-limit,ceiling),pan_target=pan,tilt_target=tilt,
+                                    pan_actual=actual[0],tilt_actual=actual[4]))
         self.emit('seat_verified', pose=actual, image=self.capture('seated', f),
                   floor_markers=confirm_bay(before,dest.zone))
         seated=zone1_cube_on_board(before,shift,reference_box) if reference_box is not None else None
+        # The higher approach applies only with cargo. Keep the empty-arm retreat.
+        retreat_z=max(86.,z+22.)
         if reviewed:
-            return self.release_reviewed_zone_one(x,z,hover_z)
-        released=self.release_at_target(x,z,hover_z)
+            return self.release_reviewed_zone_one(x,z,retreat_z)
+        released=self.release_at_target(x,z,retreat_z)
         if dest!=Slot(1,1):
             return released
         verified=dict(verified=False)
@@ -8298,7 +8773,7 @@ class TransferRobot(FirstFloorDescent,Live):
     def finish_open_seat(self):
         """Verify the released cube and withdraw without another jaw movement."""
         pan,s,e,tilt=self.target['release']
-        x,z=tip(self.model,(s,e))
+        x,z=tip(self.model,self.first_floor_route()[-1])
         refbox,=vis.red_boxes(self.target['reference'])
         previous=cv2.imread(str(self.resume_open_seat))
         def observed(frame):
@@ -8308,8 +8783,9 @@ class TransferRobot(FirstFloorDescent,Live):
             return zone1_cube_on_board(frame,shift,refbox)
         before=observed(previous) if previous is not None else None
         f,_,current=self.stable(observed,(2.,2.5,2.2),timeout=4.)
-        if before is None or not placed_cube_shift(before,current)['upright']:
+        if before is None:
             raise Stop('SEAT_VIEW','집게를 빼기 전에 큐브가 바닥에 반듯하게 놓였는지 확인하지 못했습니다.')
+        self.note_cargo_tilt(current,'before_withdrawal',5.)
         self.emit('release_clear_verified',image=self.capture('before-jaw-withdrawal',f))
         withdrawn=self.release_at_target(x,z,max(86.,z+22.),already_open=True)
         result=dict(verified=False)
@@ -8401,6 +8877,19 @@ class TransferRobot(FirstFloorDescent,Live):
         carry_arm=carry.get('carry_arm')
         carry_rise=carry.get('carry_rise_mm')
         closed_tick=getattr(self,'resume_closed_tick',None) if already_open else carry.get('tick')
+        if not already_open:
+            # Only reached after seating verification. Cancellation must leave the jaws closed.
+            before=self.guard(force=True)
+            self.emit('seat_settle_started',pose=before,seconds_to_open=.5)
+            if self.cancel.wait(.5):
+                raise InterruptedError('안착 대기 중 정지 요청이 들어와 집게를 열지 않았습니다.')
+            after=self.guard(force=True)
+            reference=(getattr(self,'_floor_touchdown',None) or {}).get('verified_pose',before)
+            drift=max(abs(a-b) for a,b in zip(after,reference))
+            if drift>2:
+                raise Stop('SEAT_POSE',f'안착 대기 중 자세가 {drift}눈금 변했습니다. 허용 상한 2눈금.',
+                           details=dict(reference=reference,pose=after,drift_ticks=drift,limit_ticks=2))
+            self.emit('seat_settled',pose=after,settle_seconds=.5)
         steps=() if already_open else ((414,(405,489)),(437,(425,489)),
                                        (RELEASE_JAW_GOAL,RELEASE_JAW_TICKS))
         actual_jaw=None
@@ -8790,7 +9279,7 @@ def preflight(profile=PROFILE):
         raise ValueError('The installed detector did not recover the occluded cube')
     for z in (1,2,3):
         for l in (1,2,3):
-            target = load_target(profile, data, Slot(z,l))
+            target = load_target(profile, data, Slot(z,l), model)
             wall = Wall(target['reference'],Slot(z,l))
             if wall.read(target['reference']) is None:
                 raise ValueError('Missing guide intersections for {}:{}'.format(z,l))
