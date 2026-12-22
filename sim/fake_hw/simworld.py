@@ -177,7 +177,8 @@ class World:
         """칸 근처 주행선 위 점, 선 방향(시계 방향 진행), 바깥쪽 단위벡터."""
         sx, sy = self.stations[station]
         x, y = self._line_point_near(sx, sy)
-        th = self._line_heading(x, y)
+        fixed = (self.cfg.get('station_heading_deg') or {}).get(station)   # 노랑: 갈림길 두 선이 칸 위에서 엇갈려 자동으로 재면 어긋남
+        th = self._line_heading(x, y) if fixed is None else math.radians(float(fixed))
         cx, cy = self.loop_center
         if (x - cx) * math.sin(th) - (y - cy) * math.cos(th) > 0:   # 반시계로 도는 방향이면 뒤집어 시계 방향으로
             th += math.pi
@@ -364,12 +365,17 @@ class World:
         last = time.monotonic()
         k = float(self.cfg['robot']['mm_per_s_at_1'])
         b = float(self.cfg['robot']['track_mm'])
+        # 12/22: 궤도 마찰. 달리면서 steer_dead 보다 조금 꺾으면 안 돌고 직진, 제자리에서 spin_dead 보다 약하면 안 돎
+        dead = 2.0 * float(self.cfg['robot'].get('steer_dead', 0.0)) * k
+        spin = 2.0 * float(self.cfg['robot'].get('spin_dead', 0.0)) * k
         while self.running:
             time.sleep(0.01)
             now = time.monotonic(); dt = now - last; last = now
             with self.lock:
                 vl, vr = self.left * k, self.right * k
-                v = (vl + vr) / 2.0; w = (vr - vl) / b
+                v = (vl + vr) / 2.0; diff = vr - vl
+                diff = math.copysign(max(0.0, abs(diff) - (dead if abs(v) > 1.0 else spin)), diff)
+                w = diff / b
                 self.th += w * dt
                 self.x += v * math.cos(self.th) * dt
                 self.y += v * math.sin(self.th) * dt
@@ -471,10 +477,18 @@ class World:
             return n
 
     # ---------------- 카메라 ----------------
-    def _rays(self, tilt):
-        key = round(tilt, 1)
+    def _view(self, tilt):
+        """12/22: 주행 자세(숙임 25도)는 실물 주행 사진으로 맞춘 화각·숙임(world.json drive_camera),
+        더 숙인 탐색·조준·놓기 자세는 집기 코드의 CAD 값(팔로 재서 맞춘 거리)을 그대로 쓴다. 반환 (화각, 쓸 숙임)"""
+        d = self.cfg.get('drive_camera') or {}
+        if d and tilt <= float(d.get('max_tilt_deg', 32)):
+            return float(d['hfov_deg']), tilt + float(d.get('tilt_add_deg', 0))
+        return CAD_HFOV, tilt
+
+    def _rays(self, tilt, hfov=CAD_HFOV):
+        key = (round(tilt, 1), hfov)
         if key not in self._ray_cache:
-            k = math.radians(CAD_HFOV) / W
+            k = math.radians(hfov) / W
             u, v = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
             du, dv = u - W / 2.0, v - H / 2.0
             rr = np.hypot(du, dv) + 1e-6
@@ -491,7 +505,8 @@ class World:
             pan, tilt = self.pan_deg(), self.tilt_deg()
             ax, ay = self.pan_axis(); th = self.th
             cubes = [dict(c) for c in self.cubes if c['state'] == 'floor']
-        rx, ry, rz = self._rays(tilt)
+        hfov, tilt = self._view(tilt)
+        rx, ry, rz = self._rays(tilt, hfov)
         t = math.radians(tilt + CAD_DELTA)
         fwd = TILT_FWD + LENS_R * math.cos(t); hz = TILT_H - LENS_R * math.sin(t)
         phi = th - math.radians(pan)

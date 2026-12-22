@@ -107,9 +107,19 @@
   "brightness": 1.0,
   "_brightness_메모": "조명 밝기. 12/01 조명 보정 전에는 0.7 에서 칸 색 인식이 무너졌음. 보정 후 0.6 까지 정상, 0.5 에서 블록 인식 실패. 자동 노출이 없어 실물보다 가혹함",
   "pan_center": -14,
+  "station_heading_deg": {
+    "yellow": -90
+  },
+  "drive_camera": {
+    "hfov_deg": 119,
+    "tilt_add_deg": 3.9,
+    "max_tilt_deg": 32
+  },
   "robot": {
-    "mm_per_s_at_1": 160,
-    "track_mm": 145,
+    "mm_per_s_at_1": 141,
+    "track_mm": 155,
+    "steer_dead": 0.037,
+    "spin_dead": 0.155,
     "body_len_mm": 190,
     "body_w_mm": 92,
     "pan_axis_fwd_mm": 40,
@@ -121,7 +131,7 @@
     "track_w_mm": 48,
     "track_gap_mm": 145,
     "body_fwd_mm": 0,
-    "_메모": "치수는 11/27 CAD 위에서 본 도면 기준: 궤도 길이 17.5cm·폭 4.8cm·좌우 중심 간격 14.5cm, 팬 축은 궤도 중심보다 4cm 앞"
+    "_메모": "치수는 11/27 CAD 위에서 본 도면 기준: 궤도 길이 17.5cm·폭 4.8cm·좌우 중심 간격 14.5cm, 팬 축은 궤도 중심보다 4cm 앞. mm_per_s_at_1·track_mm·steer_dead·spin_dead 는 12/22 실물 주행 기록에 맞춘 값"
   },
   "start": {
     "station": "orange",
@@ -134,14 +144,14 @@
   "arrival_poses": {
     "orange": {
       "clockwise": {
-        "back_mm": 74,
-        "right_mm": 78,
-        "yaw_deg": 17
+        "back_mm": 52,
+        "right_mm": 20,
+        "yaw_deg": 10
       },
       "counterclockwise": {
-        "back_mm": 64,
-        "right_mm": -86,
-        "yaw_deg": -19
+        "back_mm": 50,
+        "right_mm": -20,
+        "yaw_deg": -9
       }
     },
     "_메모": "주행으로 칸에 도착해 섰을 때 자세(칸 중심 기준 뒤로/오른쪽으로 mm, 왼쪽으로 틀어진 각도). 테두리 자동 등록할 때 이 자세로 옮겨서 찍음"
@@ -228,62 +238,62 @@
     "_메모": "run_sim.bat --auto (시나리오 실행기)일 때만 사용. 평소에는 젯봇 화면에서 직접 준비"
   },
   "start_back_mm": 170,
-  "_카메라·출발 메모": "start_back_mm: 출발 칸에 올려 둘 때 로봇 중심이 칸 중심보다 뒤에 있는 거리 (로봇 앞이 칸 바로 앞 = 칸을 지나가기 전, 카메라에 칸과 주행선이 보임). 카메라 모델(화각 83.7, 숙임 -11.16)은 젯봇 집기 코드의 CAD 모델(pick.json scan.cad_model, 실물 집기로 맞춘 값)과 같음",
+  "_카메라·출발 메모": "start_back_mm: 출발 칸에 올려 둘 때 로봇 중심이 칸 중심보다 뒤에 있는 거리 (로봇 앞이 칸 바로 앞 = 칸을 지나가기 전, 카메라에 칸과 주행선이 보임). 탐색·집기 자세의 카메라 모델(화각 83.7, 숙임 -11.16)은 젯봇 집기 코드의 CAD 모델(pick.json scan.cad_model, 실물 집기로 맞춘 값)과 같음",
   "stop_poses": {
     "clockwise": {
       "yellow": {
-        "back_mm": 116,
-        "right_mm": 0,
-        "yaw_deg": -20
+        "back_mm": 61,
+        "right_mm": 18,
+        "yaw_deg": 10
       },
       "red": {
-        "back_mm": 14,
-        "right_mm": 125,
-        "yaw_deg": 30
+        "back_mm": 21,
+        "right_mm": 59,
+        "yaw_deg": 22
       },
       "blue": {
-        "back_mm": 98,
-        "right_mm": 55,
-        "yaw_deg": -6
+        "back_mm": 60,
+        "right_mm": 10,
+        "yaw_deg": -8
       },
       "purple": {
-        "back_mm": 15,
-        "right_mm": 128,
-        "yaw_deg": 29
+        "back_mm": 16,
+        "right_mm": 60,
+        "yaw_deg": 22
       },
       "green": {
-        "back_mm": 96,
-        "right_mm": 50,
-        "yaw_deg": -5
+        "back_mm": 59,
+        "right_mm": 11,
+        "yaw_deg": -8
       }
     },
     "counterclockwise": {
       "green": {
-        "back_mm": 34,
-        "right_mm": -135,
-        "yaw_deg": -20
+        "back_mm": 18,
+        "right_mm": -61,
+        "yaw_deg": -22
       },
       "purple": {
-        "back_mm": 95,
-        "right_mm": -50,
-        "yaw_deg": 4
+        "back_mm": 60,
+        "right_mm": -12,
+        "yaw_deg": 8
       },
       "blue": {
-        "back_mm": 15,
-        "right_mm": -128,
-        "yaw_deg": -30
+        "back_mm": 17,
+        "right_mm": -60,
+        "yaw_deg": -22
       },
       "red": {
-        "back_mm": 99,
-        "right_mm": -56,
-        "yaw_deg": 5
+        "back_mm": 60,
+        "right_mm": -11,
+        "yaw_deg": 7
       },
       "yellow": {
-        "back_mm": 11,
-        "right_mm": -142,
-        "yaw_deg": -40
+        "back_mm": 47,
+        "right_mm": -17,
+        "yaw_deg": -9
       }
     },
-    "_메모": "가상 주행에서 잰, 집으러 칸에 멈춘 자세(칸 기준, 12/02 재확인). 기본 배치는 칸 바깥 흰 바닥 중 이 자세에서 팔이 바로 닿는 곳만 고름"
+    "_메모": "가상 주행에서 잰, 집으러 칸에 멈춘 자세(칸 기준, 12/22 실물 기록에 맞춘 뒤 다시 잼). 기본 배치는 칸 바깥 흰 바닥 중 이 자세에서 팔이 바로 닿는 곳만 고름"
   }
 }
