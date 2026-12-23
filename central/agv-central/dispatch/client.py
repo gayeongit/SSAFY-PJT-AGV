@@ -45,3 +45,18 @@ class Client:
             except (ValueError, UnicodeDecodeError):
                 body = {'message': 'API 오류 '+str(exc.code)}
             raise APIError(exc.code, body)
+
+
+def single_instance(path):
+    """12/23: refuse a second copy of a link program. Two supplier bridges reported opposite states every
+    second and kept pausing the job. The lock is released by the OS when the process ends."""
+    try:
+        import fcntl
+    except ImportError:          # Windows (simulator)
+        return None
+    handle = open(str(path), 'a')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit('이미 실행 중입니다. 먼저 끄고 다시 켜세요: sh stop_pi.sh')
+    return handle

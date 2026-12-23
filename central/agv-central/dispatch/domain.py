@@ -443,7 +443,10 @@ class Store:
         other = db.execute("SELECT id FROM jobs WHERE status IN ('running','paused') AND id<>?", (jid or '',)).fetchone()
         if other:
             add('busy', '다른 작업이 진행/정지 중 ('+other['id'][:8]+')', '그 작업을 끝까지 진행하거나 종료')
-        carry = db.execute("SELECT job_id FROM units WHERE job_id<>? AND state IN ('supplier_carry','collector_carry')", (jid or '',)).fetchone()
+        # 12/23: the stacking AGV has no recovery after a failure, so its block of an ended job stays
+        # 'collector_carry' forever. The operator already ended that job; it must not block the next one.
+        carry = db.execute("""SELECT u.job_id FROM units u JOIN jobs j ON j.id=u.job_id WHERE u.job_id<>? AND
+                              (u.state='supplier_carry' OR (u.state='collector_carry' AND j.status<>'ended'))""", (jid or '',)).fetchone()
         if carry:
             add('carrying', '이전 작업('+carry['job_id'][:8]+') 운반 중 기록이 남아 있음',
                 '젯봇 화면에서 물건을 내려놓고 \'물건 내려놓음 · 운반 상태 정리\' → 빈손 확인 뒤 자동 정리'
@@ -519,7 +522,9 @@ class Store:
                     return z
                 require(z['owner'] is None, '다른 로봇이 구역을 사용 중입니다. 구역 밖에서 대기하세요.', 'zone_busy')
                 if actor == 'supplier':
-                    waiting = db.execute("SELECT COUNT(*) FROM units WHERE state='handoff'").fetchone()[0]
+                    # 12/22: only this job's blocks. A block left on the square by an ended job stayed 'handoff'
+                    # forever and kept every later delivery waiting (the JetBot itself refuses an occupied square).
+                    waiting = db.execute("SELECT COUNT(*) FROM units WHERE state='handoff' AND job_id=?", (j['id'],)).fetchone()[0]
                     require(waiting < HANDOFF_CAPACITY, '놓기 칸에 아직 수거되지 않은 블록이 있습니다. 수거 후 공급합니다.', 'handoff_full')
                 # Check both peers before any new entry, not only the entrant.
                 for peer in ('supplier', 'collector'):
@@ -699,7 +704,7 @@ class Store:
                 db.execute('UPDATE source_stock SET quantity=quantity-1 WHERE color=?', (u['color'],))
             elif kind == 'collect':
                 require(j['status'] == 'running' and u['reserved_by'] == actor and u['layer'] == j['stage'], '수거 예약·현재 단계 확인이 필요합니다.')
-                require(not db.execute("SELECT 1 FROM units WHERE state='collector_carry'").fetchone(), '이미 적재 운반 중입니다.')
+                require(not db.execute("SELECT 1 FROM units u JOIN jobs j ON j.id=u.job_id WHERE u.state='collector_carry' AND j.status<>'ended'").fetchone(), '이미 적재 운반 중입니다.')
             elif kind == 'stack':
                 require(body.get('stable_confirmed') is True, '안정적 적재 성공 확인이 필요합니다.')
                 if u['layer']:

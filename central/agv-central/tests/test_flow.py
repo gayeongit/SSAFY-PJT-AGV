@@ -289,3 +289,16 @@ def test_late_real_pick_after_end_keeps_the_load_without_restarting(rig):
     assert rig.j(jid)['status']=='ended'
     assert rig.j(jid)['units'][0]['state']=='supplier_carry'
     assert rig.s.snapshot()['stock']['counts']['red']==2
+
+
+def test_block_left_by_an_ended_job_does_not_block_the_next(rig):
+    # 12/22, 12/23: dropped, then the job was ended before the stacking AGV took the block
+    old=rig.create()['id'];rig.supply(old,0)
+    rig.action(old,'pause');rig.action(old,'delete',confirmed=True)
+    rig.s.heartbeat('supplier',dict(session=rig.sessions['supplier'],seq=99,ready=True,mode='hardware'))
+    rig.s.delete_ack(dict(job_id=old,session=rig.sessions['supplier'],empty_confirmed=True))
+    rig.beat('supplier',seq=100)
+    with rig.s.tx() as db:
+        assert db.execute("SELECT COUNT(*) FROM units WHERE job_id=? AND state='handoff'",(old,)).fetchone()[0]==1
+    new=rig.create()['id'];rig.event('supplier','pick',new,0)
+    assert rig.zone('supplier',new)

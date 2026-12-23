@@ -1,7 +1,7 @@
 """쌓기 연결 프로그램(collector_bridge) 테스트: 실제 서버 앱 + 모의 공급 + 가짜 쌓기 앱."""
 from fastapi.testclient import TestClient
 
-from collector_bridge import CollectorApp, CollectorBridge
+from collector_bridge import AppError, CollectorApp, CollectorBridge
 from dispatch.app import create_app
 from dispatch.client import APIError
 from simulator import Simulator
@@ -169,3 +169,213 @@ def test_token_read_from_app_page(monkeypatch):
     monkeypatch.setattr(app, '_open', lambda req: (200, html))
     app.load_token()
     assert app.token == 'AbC_def-123456789'
+
+
+ONE = [['red', None, None], [None] * 3, [None] * 3]
+
+
+def collector(s):
+    return next(r for r in s.snapshot()['robots'] if r['id'] == 'collector')
+
+
+def test_slow_app_keeps_job_running_until_grace(tmp_path):
+    now, s, sup, br, fake, jid = setup(tmp_path, ONE)
+    br.clock = lambda: now[0]
+    br.tick()
+    good = fake.status
+
+    def late():
+        raise AppError('쌓기 앱 연결 안 됨 (timed out)', slow=True)
+    fake.status = late
+    for _ in range(3):
+        now[0] += 9
+        br.tick()
+        assert collector(s)['ready'] and '응답 늦음' in collector(s)['reason']
+    now[0] += 9                                        # 36초째: 이제는 멈춤
+    br.tick()
+    assert not collector(s)['ready']
+    fake.status = good
+    br.tick()
+    assert collector(s)['ready']
+
+
+def test_lost_reply_is_adopted_not_sent_twice(tmp_path):
+    now, s, sup, br, fake, jid = setup(tmp_path, [['red', 'red', None], [None] * 3, [None] * 3])
+    real = fake.post
+
+    def lost(path, payload):
+        real(path, payload)
+        raise AppError('timed out', slow=True)         # 앱은 시작했는데 답을 못 받음
+    fake.post = lost
+    j = run2(now, s, sup, br, fake, jid)
+    assert j['status'] == 'completed' and j['placed'] == 2 and len(fake.starts) == 2
+
+
+def test_lost_request_is_sent_again_and_old_result_not_used(tmp_path):
+    now, s, sup, br, fake, jid = setup(tmp_path, [['red', 'red', None], [None] * 3, [None] * 3])
+    real, calls = fake.post, []
+
+    def drop(path, payload):
+        calls.append(payload)
+        if len(calls) % 2 == 1:
+            raise AppError('timed out', slow=True)     # 앱까지 가지도 못함
+        return real(path, payload)
+    fake.post = drop
+    j = run2(now, s, sup, br, fake, jid)
+    assert j['status'] == 'completed' and j['placed'] == 2 and len(fake.starts) == 2 and len(calls) == 4
+
+
+def test_refused_connection_is_not_slow():
+    import socket
+    with socket.socket() as k:
+        k.bind(('127.0.0.1', 0))
+        port = k.getsockname()[1]
+    try:
+        CollectorApp('http://127.0.0.1:%d' % port).status()
+        assert False
+    except AppError as exc:
+        assert not exc.slow
+
+
+def test_reports_continue_between_slow_requests(tmp_path):
+    now, s, sup, br, fake, jid = setup(tmp_path, ONE)
+    br.clock = lambda: now[0]
+    br.tick()
+    seq = br.state['seq']
+    br.keepalive()
+    assert br.state['seq'] == seq
+    now[0] += 8
+    br.keepalive()
+    assert br.state['seq'] == seq + 1
+
+
+def run2(now, s, sup, br, fake, jid):
+    """run() 과 같지만 앱 오류도 실제 프로그램처럼 넘어감."""
+    for _ in range(300):
+        for t in (sup.tick, br.tick):
+            try:
+                t()
+            except (APIError, AppError):
+                pass
+            now[0] += 1
+        fake.step()
+        snap = s.snapshot()['job']
+        if snap['status'] in ('completed', 'paused', 'ended'):
+            return snap
+    return s.snapshot()['job']
+
+
+def test_block_left_by_ended_job_does_not_block_next_job(tmp_path):
+    now, s, sup, br, fake, jid = setup(tmp_path, ONE)
+    for _ in range(60):                                # 인계 칸에 놓이기만 하고 적재는 안 가져감
+        try:
+            sup.tick()
+        except APIError:
+            pass
+        now[0] += 1
+        br.beat(True, '대기')
+        if s.snapshot()['job']['units'][0]['state'] == 'handoff' and s.snapshot()['zone']['owner'] is None:
+            break
+    j = s.snapshot()['job']
+    assert j['units'][0]['state'] == 'handoff'
+    s.operator(jid, 'pause', dict(version=j['version']))
+    s.operator(jid, 'end', dict(version=s.snapshot()['job']['version']))
+    with s.tx() as db:                                 # 양쪽 장비가 종료를 확인한 상태로
+        db.execute("UPDATE jobs SET deleted=2,status='ended' WHERE id=?", (jid,))
+        db.execute("UPDATE zone SET owner=NULL,token=NULL,job_id=NULL,state='free',review=0")
+        assert db.execute("SELECT COUNT(*) FROM units WHERE state='handoff'").fetchone()[0] == 1
+    nid = s.create_job(dict(destination='handoff-orange', layout=ONE), 'next-job-after-end-0001')['id']
+    j = run(now, s, sup, br, fake, nid)
+    assert j['id'] == nid and j['status'] == 'completed'
+
+
+def test_blocked_command_then_app_restart_can_be_resumed(tmp_path):
+    """12/22 통합 시연: 앱이 명령을 거절(토큰 못 읽음)하는 동안 앱이 꺼졌다 켜져 멈추면, 재개할 수 있어야 한다."""
+    now, s, sup, br, fake, jid = setup(tmp_path, ONE)
+    real_post, real_status = fake.post, fake.status
+
+    def blocked(path, payload):
+        raise AppError('쌓기 앱 화면에서 제어 토큰을 찾지 못함')
+    fake.post = blocked
+    for _ in range(60):
+        for t in (sup.tick, br.tick):
+            try:
+                t()
+            except (APIError, AppError):
+                pass
+            now[0] += 1
+    assert br.state['cur'] and not br.state['cur']['app_job'] and s.snapshot()['zone']['owner'] == 'collector'
+
+    def refused():
+        raise AppError('쌓기 앱 연결 안 됨 (Connection refused)')
+    fake.status = refused
+    br.tick()
+    assert s.snapshot()['job']['status'] == 'paused' and s.snapshot()['zone']['review']
+    fake.status, fake.post = real_status, real_post
+    for _ in range(4):
+        br.tick()
+        now[0] += 1
+    assert s.snapshot()['zone']['owner'] is None and br.state['cur'] is None
+    s.operator(jid, 'resume', dict(version=s.snapshot()['job']['version']))
+    j = run(now, s, sup, br, fake, jid)
+    assert j['status'] == 'completed' and len(fake.starts) == 1
+
+
+def test_app_that_hides_color_and_job_id_is_still_ours(tmp_path):
+    # 12/23 실물: 상태에 color·zone·layer 가 없어 '다른 작업'으로 보고 작업을 멈춤
+    now, s, sup, br, fake, jid = setup(tmp_path, [['red', None, None], [None] * 3, [None] * 3])
+    real_status, real_post = fake.status, fake.post
+    fake.status = lambda: {k: v for k, v in real_status().items() if k not in ('color', 'zone', 'layer')}
+
+    def post(path, payload):
+        code, reply = real_post(path, payload)
+        return code, dict(ok=True)
+    fake.post = post
+    for _ in range(40):
+        now[0] += 1
+        sup.tick()
+        br.tick()
+        if s.snapshot()['jobs'][0]['status'] == 'completed':
+            break
+        assert s.snapshot()['jobs'][0]['status'] == 'running'
+        fake.step()
+    assert s.snapshot()['jobs'][0]['status'] == 'completed' and len(fake.starts) == 1
+
+
+def test_square_is_freed_after_leaving_not_after_stacking(tmp_path):
+    now, s, sup, br, fake, jid = setup(tmp_path, [['red', None, None], [None] * 3, [None] * 3])
+    clock = [0.0]
+    br.exit_at, br.exit_delay, br.clock = 'transport', 5, lambda: clock[0]
+    for _ in range(30):
+        now[0] += 1
+        clock[0] += 1
+        sup.tick()
+        br.tick()
+        if fake.st.get('stage') == '적재 구역으로 이동 중':
+            break
+        fake.step()
+    assert s.snapshot()['jobs'][0]['units'][0]['state'] == 'collector_carry'
+    assert s.snapshot()['zone']['owner'] == 'collector'
+    for _ in range(6):
+        clock[0] += 1
+        now[0] += 1
+        br.tick()
+    assert s.snapshot()['zone']['owner'] is None and fake.st['busy']
+    fake.step('placed')
+    br.tick()
+    assert s.snapshot()['jobs'][0]['units'][0]['state'] == 'placed'
+
+
+def test_new_job_runs_after_stacking_failure_was_ended(tmp_path):
+    # 12/23 실물: 든 뒤 실패(서보 통신 끊김) -> 작업 종료했는데 '운반 중 기록이 남아 있음' 으로 새 작업이 막힘
+    now, s, sup, br, fake, jid = setup(tmp_path, ONE)
+    j = run(now, s, sup, br, fake, jid, finish=lambda f: 'stopped' if f.st.get('stage') == '적재 구역으로 이동 중' else None)
+    s.operator(jid, 'end', dict(version=j['version']))
+    br.tick()
+    with s.tx() as db:
+        db.execute("UPDATE jobs SET deleted=2 WHERE id=?", (jid,))
+        assert db.execute("SELECT COUNT(*) FROM units WHERE state='collector_carry'").fetchone()[0] == 1
+    assert not [b for b in s.snapshot()['start_blockers'] if b['code'] == 'carrying']
+    nid = s.create_job(dict(destination='handoff-orange', layout=ONE), 'next-job-after-fail-0001')['id']
+    j = run(now, s, sup, br, fake, nid)
+    assert j['id'] == nid and j['status'] == 'completed'

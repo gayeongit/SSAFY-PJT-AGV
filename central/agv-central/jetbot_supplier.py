@@ -9,7 +9,7 @@ import json
 import time
 import uuid
 from pathlib import Path
-from dispatch.client import APIError,Client
+from dispatch.client import APIError,Client,single_instance
 
 COLORS=('red','blue','green')
 
@@ -17,7 +17,7 @@ COLORS=('red','blue','green')
 class SupplierBridge:
     def __init__(self,central,jetbot,state_path,destination):
         self.central,self.jet,self.path,self.destination=central,jetbot,Path(state_path),destination
-        self.state=json.loads(self.path.read_text()) if self.path.exists() else dict(session=None,seq=0,cycle=None)
+        self.state=self.load() if self.path.exists() else dict(session=None,seq=0,cycle=None)
         self.seen=dict(station=None,phase=None,station_at=time.monotonic(),phase_at=time.monotonic())
 
     def position(self,local):
@@ -72,6 +72,16 @@ class SupplierBridge:
                 break
             done.append(p['id'])
         if done:self.jet.call('/photo-ack',dict(ids=done))
+
+    def load(self):
+        text=self.path.read_text(encoding='utf-8')
+        try:return json.loads(text)
+        except ValueError:
+            # 12/23: two bridges wrote this file at once and left a tail behind the real state. Keep the state.
+            state=json.JSONDecoder().raw_decode(text)[0]
+            self.path.with_suffix('.broken.json').write_text(text,encoding='utf-8')
+            print('상태 파일 복구: '+str(self.path),flush=True)
+            return state
 
     def save(self):
         self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -296,6 +306,7 @@ def main():
     p.add_argument('--destination',required=True)
     p.add_argument('--jetbot-key-file',required=True)
     args=p.parse_args();data=Path(args.data_dir)
+    lock=single_instance(data/'real-supplier.lock')   # kept open until exit
     keys=json.loads((data/'credentials.json').read_text())
     bridge=SupplierBridge(Client(args.central_url,keys['supplier']),JetBotClient(args.jetbot_url,Path(args.jetbot_key_file).read_text().strip()),data/'real-supplier.json',args.destination)
     bridge.connect()

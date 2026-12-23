@@ -29,7 +29,8 @@
 3. 젯봇 관리자 키(젯봇의 jetank_dispatch/data/admin-key.txt 내용)를
    agv-central/data/live/jetbot-key.txt 에 한 줄로 저장
 4. 실행:  JETBOT_URL=http://젯봇IP:8890 sh ~/SSAFY-PJT-AGV/central/start_pi.sh
-   - 중앙 서버(8900), 젯봇 연결 프로그램, 쌓기 시뮬레이터 3개가 함께 켜짐
+   - 중앙 서버(8900), 공급 젯봇 연결, 적재 젯봇 연결 3개가 함께 켜짐 (이미 켜져 있으면 끄고 새로 켬)
+   - 적재 젯봇 주소가 다르면 앞에 COLLECTOR_URL=http://적재젯봇IP:8080 을 붙임. 적재 앱의 Listen 이 켜져 있어야 준비됨
    - 로그: agv-central/data/live/*.log
 5. 운영 화면: http://라즈베리파이IP:8900
    운영자 키: agv-central/data/live/credentials.json 의 operator 값
