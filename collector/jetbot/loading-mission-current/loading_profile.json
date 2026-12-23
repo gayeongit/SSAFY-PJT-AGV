@@ -30,7 +30,7 @@
   },
   "warehouse_tilt": 621,
   "warehouse_near_tilts": [639, 643],
-  "warehouse_near_min_radial_mm": 133,
+  "warehouse_near_min_radial_mm": 130,
   "warehouse_use_metric_midface": true,
   "warehouse_open_reach_extra_mm": 5,
   "warehouse_level_reach_lower_cap_mm": 150.0,
@@ -352,7 +352,6 @@
   "marker_tilt": 560,
   "floor_tilt": 627,
   "wall_mm": 55,
-  "road_sweep_margin_mm": 15,
   "pickup_bands": [
     [
       245,

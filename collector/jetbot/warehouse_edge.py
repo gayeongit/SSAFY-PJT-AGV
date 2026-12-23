@@ -2,6 +2,10 @@
 import cv2
 import numpy as np
 
+# Inclusive image row in the 640 x 360 warehouse view.
+WAREHOUSE_MAX_Y_PX = 300
+_MAX_Y_FRACTION = WAREHOUSE_MAX_Y_PX / 360.
+
 
 def _corners(mask):
     """Each physical inside corner joins a horizontal stripe to a receding side."""
@@ -17,7 +21,7 @@ def _corners(mask):
         for a, previous, following in zip(points, np.roll(points, 1, axis=0),
                                            np.roll(points, -1, axis=0)):
             x, y = a
-            if not .025*w < x < .975*w or not .045*h < y < .83*h:
+            if not .025*w < x < .975*w or not .045*h < y <= _MAX_Y_FRACTION*h:
                 continue
             for top, side in ((previous-a, following-a), (following-a, previous-a)):
                 dx, dy = top
@@ -117,7 +121,7 @@ def _pair(left, right, gray, sat):
     score = float(.45*np.mean(evidence) + .30*centered + .25*min(1., span/(.48*w)))
     # Along-track displacement changes horizontal centering by design.
     # Each anchor already has its own edge margin and observed tape support.
-    framed = .12 <= midpoint[1] <= .76 and span >= .27*w and depth >= .105*h
+    framed = .12 <= midpoint[1] <= _MAX_Y_FRACTION and span >= .27*w and depth >= .105*h
     return dict(kind='far_edge', anchors=anchors.tolist(), sides=sides.tolist(),
                 center=midpoint.tolist(), area_fraction=visible_area,
                 well_framed=bool(framed), score=score)
@@ -273,7 +277,7 @@ def _occluded_edge(reference, sets, gray, sat):
             inferred=[]
             for x in np.arange(lowest,highest+1.,max(1.,w/320.)):
                 y=anchor[1]+top_slope*(x-anchor[0])
-                if not .11*h<=y<=.73*h or abs(x-anchor[0])<.22*w:
+                if not .11*h<=y<=_MAX_Y_FRACTION*h or abs(x-anchor[0])<.22*w:
                     continue
                 dx,dy=round(.05*w),round(.075*h)
                 i,j=int(round(x)),int(round(y))

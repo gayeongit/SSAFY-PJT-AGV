@@ -44,8 +44,11 @@ def record_floor_tag_rejection(reason,measurement):
 def _floor_tag_summary(reason,record):
     data=record['floor_tags']
     label={'floor_tag_displacement':'마커 이동량','floor_tag_pair_disagreement':'두 마커 이동량 차이',
-           'guides_and_tags_disagree':'유도선과 마커 이동량 차이'}[reason]
-    shifts=', '.join('{id}번 Δx {dx_px:+g}px Δy {dy_px:+g}px'.format(**item) for item in data['markers'])
+           'guides_and_tags_disagree':'유도선과 마커 이동량 차이','guide_displacement':'유도선 이동량'}[reason]
+    if reason=='guide_displacement':
+        shifts='좌우 {dx_px:+g}px 상하 {dy_px:+g}px'.format(**data)
+    else:
+        shifts=', '.join('{id}번 Δx {dx_px:+g}px Δy {dy_px:+g}px'.format(**item) for item in data['markers'])
     violations=['{} {:g}px > 상한 {:g}px ({:g}px 초과)'.format(axis,value,limit,excess)
                 for axis,value,limit,excess in zip(('좌우','상하'),data['actual_abs_xy_px'],
                                                    data['limit_xy_px'],data['excess_xy_px']) if excess>0]
@@ -233,6 +236,11 @@ class ControlChecks:
         return result
 
     def snapshot(self,branch,outcome):
+        # Older instrumented guards can refer to a pre-edit source line.
+        # A missing diagnostic must not turn a rejected frame into a job failure.
+        if branch not in self.active:
+            return dict(branch=branch,condition='diagnostic_branch_missing',checks=[],
+                        condition_result=outcome,decision=None,missing_trace=True)
         trace = dict(self.active[branch])
         trace.pop('pending', None)
         trace['condition_result'] = outcome

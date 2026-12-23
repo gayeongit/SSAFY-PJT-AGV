@@ -1,5 +1,6 @@
 """Read-only perception for the surveyed red-cube station."""
 import math
+from collections import namedtuple
 from functools import lru_cache
 from pathlib import Path
 
@@ -9,12 +10,38 @@ import jaw_contour
 
 from carry_return import WAREHOUSE_RAYS
 from cube_top import visible_top
-from cube_instances import HUE_RANGES, _red_box, _red_mask, warehouse_instances
+from cube_instances import HUE_RANGES, _red_box, _red_mask, cube_body_span, warehouse_instances
 from stacking_alignment import _recognize, detect_guides, detect_stacking_marks
 from stack_zone3_pad_geometry import calibrate_pad
-from warehouse_edge import _corners, _stripe, detect_warehouse_edge
+from warehouse_edge import WAREHOUSE_MAX_Y_PX, _corners, detect_warehouse_edge
+
+
+def _stripe(a,b,inward,gray,sat,*,floor_sat=None):
+    """Score only the tape and its inner floor. The outside is not part of the bay."""
+    h,w=gray.shape
+    delta=b-a
+    length=np.linalg.norm(delta)
+    if length<1.:
+        return 0.
+    normal=np.array([-delta[1],delta[0]])/length
+    if normal@inward<0:
+        normal=-normal
+    p=a+delta*np.linspace(.10,.88,13)[:,None]
+    samples=p[:,None,:]+np.array([max(3.,.014*h),-max(2.,.008*h)])[None,:,None]*normal
+    x,y=np.rint(samples).astype(int).transpose(2,0,1)
+    valid=((x>=0)&(x<w)&(y>=0)&(y<h)).all(axis=1)
+    x,y=x.clip(0,w-1),y.clip(0,h-1)
+    floor,tape=gray[y,x].astype(float).T
+    floor_sat=sat if floor_sat is None else floor_sat
+    neutral=(floor_sat[y[:,0],x[:,0]]<85)&(sat[y[:,1],x[:,1]]<85)
+    return float(np.mean(valid & neutral & (tape<150)
+                         & (floor>=102) & (floor-tape>=24)))
 
 # The observation window includes the left margin used to recenter the base.
+# Six-point cube fit, including the final and near-range rechecks.
+WAREHOUSE_CUBE_REPROJECTION_MAX_PX = 5.0
+# Absolute cube yaw for normal warehouse picks. Frame-to-frame deltas are separate.
+WAREHOUSE_CUBE_YAW_MAX_DEG = 20.0
 WAREHOUSE_PICK_CENTER_PX=331.
 WAREHOUSE_PICK_TOLERANCE_PX=25.
 WAREHOUSE_CUBE_MIN_X_PX=300.
@@ -50,24 +77,124 @@ def red_boxes(a):
         x,y,w,t = cv2.boundingRect(c)
         if w < 39 or t < 44 or cv2.contourArea(c) < 1550:
             continue
+        if x>2 and x+w<mask.shape[1]-2:
+            # The rectangle can contain unrelated speckles beside the contour.
+            # Count only the connected component used by the instance detector.
+            _,labels=cv2.connectedComponents(mask[y:y+t,x:x+w])
+            u,v=c[0,0]
+            left,right=cube_body_span(labels==labels[v-y,u-x])
+            x,w=x+left,right-left
         result.append(_red_box(x,y,w,t,mask.shape))
     return result
 
 
+# Preserve the existing (anchors, sides, complete) interface, including in
+# cached scans, while distinguishing the raised white panel from flat tape.
+WarehousePanel = namedtuple('WarehousePanel', 'anchors sides complete')
+
+
+def warehouse_center_x(geometry):
+    points=geometry[0]
+    if not isinstance(geometry,WarehousePanel):
+        return float(np.mean(points[:,0]))
+    # Aim between the side edges on the visible floor, below both corners.
+    # Never use the centroid of the cropped white patch.
+    y=max(points[:,1])+30.
+    return float(np.mean(points[:,0]+(y-points[:,1])*geometry.sides[:,0]))
+
+
+def warehouse_alignment_coordinates(geometry):
+    """Compare both side lines at common rows even if a cube hides their upper ends."""
+    if not isinstance(geometry,WarehousePanel):
+        return geometry[0].ravel()
+    rows=np.array([[200.],[235.]])
+    x=geometry.anchors[:,0]+(rows-geometry.anchors[:,1])*geometry.sides[:,0]
+    return x.ravel()
+
+
+def _panel_support(gray,sat,geometry):
+    """Measure the dark-to-light step into the panel, regardless of the background."""
+    p,side,_=geometry
+    def edge(start,delta,inward):
+        n=np.array([-delta[1],delta[0]])/np.linalg.norm(delta)
+        if n@inward<0:
+            n=-n
+        samples=start+np.linspace(.04,.96,41)[:,None]*delta
+        pixels=np.rint(samples[:,None,:]+np.array([-5.,-3.,-2.,4.,7.])[None,:,None]*n).astype(int)
+        x,y=pixels[:,:,0],pixels[:,:,1]
+        keep=((x>=0)&(x<gray.shape[1])&(y>=0)&(y<gray.shape[0])).all(axis=1)
+        if keep.sum()<14:
+            return 0.
+        levels=gray[y[keep],x[keep]].astype(float)
+        neutral=sat[y[keep],x[keep]]<95
+        outer=np.where(neutral[:,:3],levels[:,:3],255.).min(axis=1)
+        inner=levels[:,3:].mean(axis=1)
+        return float(np.mean((outer<125)&(inner>=105)&(inner-outer>=32)&neutral[:,3:].all(axis=1)))
+    def visible_edge(start,ray,inward):
+        score=edge(start,90.*ray,inward)
+        if score<.58:
+            # Cargo can cover the junction. Check the lower part of this
+            # same line, with the same contrast and minimum sample count.
+            score=max(score,edge(start+35.*ray,90.*ray,inward))
+        return score
+    return (visible_edge(p[0],side[0],[1,0]),visible_edge(p[1],side[1],[-1,0]))
+
+
+def _warehouse_panel(gray,sat,camera,tilt):
+    # A cube or shadow can split or entirely hide the back edge. Find the
+    # two side segments independently on the same connected floor.
+    if gray.shape!=(360,640):
+        return None
+    # Use the bright floor as an exposure reference, not the dark surroundings.
+    limit=np.clip(.60*np.percentile(gray[100::4,::4],85),85.,140.)
+    mask=((gray>=limit)&(sat<95)).astype(np.uint8)
+    for contour in cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[-2]:
+        if cv2.contourArea(contour)<24000:
+            continue
+        hull=cv2.convexHull(contour,clockwise=False)
+        poly=cv2.approxPolyDP(hull,5.,True).reshape(-1,2).astype(float)
+        if len(poly)<4:
+            continue
+        left_edges,right_edges=[],[]
+        for i,top in enumerate(poly):
+            if not (8<=top[0]<=631 and 75<=top[1]<=WAREHOUSE_MAX_Y_PX):
+                continue
+            for step,edges in ((-1,left_edges),(1,right_edges)):
+                delta=poly[(i+step)%len(poly)]-top
+                if delta[1]>=34 and .12<step*delta[0]/delta[1]<1.9:
+                    edges.append((top,delta/delta[1]))
+        for left,ls in left_edges:
+            for right,rs in right_edges:
+                dx,dy=right-left
+                if not (210<=dx<=490 and abs(dy)<.24*dx):
+                    continue
+                geom=WarehousePanel(np.array([left,right]),np.array([ls,rs]),True)
+                if camera is not None and not floor_outline_consistent(geom,camera,tilt):
+                    continue
+                if min(_panel_support(gray,sat,geom))>=.58:
+                    return geom
+    return None
+
+
 def warehouse(a, reference=None, *, camera=None, tilt=621, diagnostics=None):
     """Use both corners where visible and verify an exposed junction when clipped."""
-    v = detect_warehouse_edge(a, reference=reference)
+    gray = cv2.cvtColor(a,cv2.COLOR_BGR2GRAY)
+    h,s,v = cv2.split(cv2.cvtColor(a, cv2.COLOR_BGR2HSV))
+    panel=_warehouse_panel(gray,s,camera,tilt)
+    if panel is not None:
+        if diagnostics is not None:
+            diagnostics['method']='white_panel_inner_edges'
+        return panel
+    edge = detect_warehouse_edge(a, reference=reference)
     visible_right=warehouse_right_corner(a)
-    if v and (visible_right is None or abs(v['anchors'][1][0]*640-visible_right['cx'])<=20.):
-        axy = np.asarray(v['anchors'], float)*[640,360]
-        s = np.asarray(v['sides'], float)*[640,360]
+    if edge and (visible_right is None or abs(edge['anchors'][1][0]*640-visible_right['cx'])<=20.):
+        axy = np.asarray(edge['anchors'], float)*[640,360]
+        s = np.asarray(edge['sides'], float)*[640,360]
         if np.min(s[:,1])<=.1:
             return None
         if diagnostics is not None:
             diagnostics['method']='tape_corners'
         return axy,s,True
-    h,s,v = cv2.split(cv2.cvtColor(a, cv2.COLOR_BGR2HSV))
-    gray = cv2.cvtColor(a,cv2.COLOR_BGR2GRAY)
     mask = ((s<95)&(gray<127)).astype(np.uint8)
     measured=observed_tape_pair(gray,s,visible_right)
     if measured is None and camera is not None and visible_right is not None:
@@ -107,7 +234,7 @@ def warehouse(a, reference=None, *, camera=None, tilt=621, diagnostics=None):
     for c in sorted(cv2.findContours(mask[79:351],cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[-2],
                     key=cv2.contourArea, reverse=True):
         x,y,w,t=cv2.boundingRect(c)
-        if w<134 or t<115 or cv2.contourArea(c)<2850 or y>106:
+        if w<134 or t<115 or cv2.contourArea(c)<2850 or y+79>WAREHOUSE_MAX_Y_PX:
             continue
         xy=c.reshape(-1,2)+[0,79]
         top=xy[xy[:,1]<=y+91]
@@ -186,7 +313,7 @@ def warehouse_occluded_tape(hue,sat,value,gray,camera,tilt,right_corner):
         for x,y,u,v in lines.reshape(-1,4):
             a,b=np.array([x,y+99.]),np.array([u,v+99.])
             dx,dy=b-a
-            if abs(dx)>=93 and abs(dy)<=.23*abs(dx) and max(a[1],b[1])<=186:
+            if abs(dx)>=93 and abs(dy)<=.23*abs(dx) and max(a[1],b[1])<=WAREHOUSE_MAX_Y_PX:
                 score=_stripe(a,b,[0.,1.],gray,sat)
                 if score>=.76:
                     slope=dy/dx
@@ -205,7 +332,7 @@ def warehouse_occluded_tape(hue,sat,value,gray,camera,tilt,right_corner):
     options=[]
     for side in (0,1):
         for a,b,s,upper in sides[side]:
-            if a[1]>183. or b[1]>266.:
+            if max(a[1],b[1])>WAREHOUSE_MAX_Y_PX:
                 continue
             for c,d,t,lower in sides[side]:
                 gap=c[1]-b[1]
@@ -224,7 +351,7 @@ def warehouse_occluded_tape(hue,sat,value,gray,camera,tilt,right_corner):
                 if covered<.63:
                     continue
                 for p,q,opposite,opposite_score in sides[1-side]+clipped[1-side]:
-                    if p[1]>202.:
+                    if p[1]>WAREHOUSE_MAX_Y_PX:
                         continue
                     for sy,oy,l,r,top_score in tops:
                         sl,sr=(slope,opposite) if side==0 else (opposite,slope)
@@ -236,7 +363,7 @@ def warehouse_occluded_tape(hue,sat,value,gray,camera,tilt,right_corner):
                         yl,yr=sy*xl+oy,sy*xr+oy
                         yc,yo=(yl,yr) if side==0 else (yr,yl)
                         if (not (5.<=xl<xr<=634. and 145.<=xr-xl<=454. and
-                                 104.<=yl<=196. and 101.<=yr<=187. and
+                                 104.<=yl<=WAREHOUSE_MAX_Y_PX and 101.<=yr<=WAREHOUSE_MAX_Y_PX and
                                  -13.<=a[1]-yc<=36. and -13.<=p[1]-yo<=30. and
                                  min(r,xr)-max(l,xl)>=.83*(r-l)) or
                                 right_corner is not None and abs(xr-right_corner['cx'])>14.):
@@ -266,13 +393,15 @@ def warehouse_occluded_tape(hue,sat,value,gray,camera,tilt,right_corner):
                      occluder_coverage=round(covered,2))
 
 
-def warehouse_tape_support(frame,geometry):
-    """Count independently visible inside tape edges at a projected outline."""
+def warehouse_side_support(frame,geometry):
+    """Score only the left and right borders. Cargo may hide the entire rear."""
     if geometry is None or not geometry[2]:
-        return (0.,0.,0.)
+        return (0.,0.)
     p,side,_=geometry
     gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
     sat=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)[:,:,1]
+    if isinstance(geometry,WarehousePanel):
+        return _panel_support(gray,sat,geometry)
     def stripe(a,b,inward):
         t=np.linspace(0.,1.,80)
         line=a+(b-a)*t[:,None]
@@ -296,11 +425,10 @@ def warehouse_tape_support(frame,geometry):
             return min(1.,raw/visible) if .61<=visible<1. else raw
         return max(score(k) for k in (0.,-3.,3.,-5.,5.))
     direction=side/side[:,1:]
-    rear=stripe(p[0],p[1],[0.,1.])
     sides=[]
     for start,ray,inward in zip(p,direction,([1.,0.],[-1.,0.])):
         score=stripe(start,start+75.*ray,inward)
-        if score<.54 and rear>=.54:
+        if score<.54:
             # A colored cube can cover the near corner while the rest of
             # the SAME tape edge remains visible on either side of it.
             uv=np.rint(start+np.arange(8.,76.,4.)[:,None]*ray).astype(int)
@@ -309,8 +437,14 @@ def warehouse_tape_support(frame,geometry):
                 middle=stripe(start+65.*ray,start+125.*ray,inward)
                 lower=stripe(start+125.*ray,start+185.*ray,inward)
                 score=max(score,min(middle,lower))
+        if score<.58 and 5.<=start[0]<=634. and p[1,0]-p[0,0]>=125.:
+            top=(p[1]-p[0])*(90.*inward[0]/(p[1,0]-p[0,0]))
+            support=_reflected_tape_support(start,top,75.*ray,inward,gray,sat,
+                                            _reflected_tape_mask(frame,gray,sat))
+            if support>=.80:
+                score=support
         sides.append(score)
-    return rear,sides[0],sides[1]
+    return sides[0],sides[1]
 
 
 def warehouse_from_visible_corners(frame,camera,tilt,*,right=None):
@@ -334,7 +468,7 @@ def warehouse_from_visible_corners(frame,camera,tilt,*,right=None):
         return None
     if not 95.<=np.linalg.norm(xy[1]-xy[0])<=195.:
         return None
-    return geom if min(warehouse_tape_support(frame,geom))>=.53 else None
+    return geom if min(warehouse_side_support(frame,geom))>=.53 else None
 
 
 def _warehouse_tape_tracks(gray,base,mask):
@@ -359,15 +493,15 @@ def _warehouse_tape_tracks(gray,base,mask):
 def warehouse_scan_registration(native,wide,geometry,camera,tilt):
     """Map an alternate view back using only features on the tape plane."""
     anchors,sides,complete=geometry
-    if not complete or min(warehouse_tape_support(wide,geometry))<.42:
+    if not complete or min(warehouse_side_support(wide,geometry))<.42:
         return None
     side=np.asarray(sides,float)/np.asarray(sides,float)[:,1:]
     gray=cv2.cvtColor(wide,cv2.COLOR_BGR2GRAY)
     base=cv2.cvtColor(native,cv2.COLOR_BGR2GRAY)
     mask=np.zeros_like(gray)
-    coords=np.rint(np.vstack((anchors,anchors+105.*side))).astype(int)
-    for i,j in ((0,1),(0,2),(1,3)):
-        cv2.line(mask,tuple(coords[i]),tuple(coords[j]),255,27)
+    coords=np.rint(np.vstack((anchors,anchors+170.*side))).astype(int)
+    for i,j in ((0,2),(1,3)):
+        cv2.line(mask,tuple(coords[i]),tuple(coords[j]),255,41)
     hue=cv2.cvtColor(wide,cv2.COLOR_BGR2HSV)[:,:,1]
     mask[cv2.dilate((hue>87).astype(np.uint8),np.ones((11,11),np.uint8))!=0]=0
     for normalized in (False,True):
@@ -405,11 +539,11 @@ def _warehouse_registered_tape(native,tracks,anchors,side,camera,tilt):
         if (np.max(np.abs(projected[:2]-anchors))>87. or np.min(new[1][:,1])<36. or
                 not floor_outline_consistent(new,camera,tilt)):
             continue
-        rear,left,right=warehouse_tape_support(native,new)
-        if rear<.54 or max(left,right)<.53:
+        left,right=warehouse_side_support(native,new)
+        if max(left,right)<.53:
             continue
         if threshold>2.:
-            if rear<.60 or max(left,right)<.69 or min(left,right)<.42 or np.count_nonzero(good)<11:
+            if max(left,right)<.69 or min(left,right)<.42 or np.count_nonzero(good)<11:
                 continue
             known=[(i,c) for i in (0,1) for c in [warehouse_corner(native,i)] if c is not None]
             far=projected[1]-projected[0]
@@ -473,7 +607,11 @@ def warehouse_clipped_rectangle(frame,reference,camera,tilt,right,gray,sat):
         side=65.*np.array([corner['side_slope'],1.])
         side_support=_stripe(p+.18*side,p+side,[-sign,0.],gray,sat)
         if side_support<.76:
-            continue
+            top=-sign*90.*np.array([1.,corner['top_slope']])
+            side_support=_reflected_tape_support(p,top,side,[-sign,0.],gray,sat,
+                                                 _reflected_tape_mask(frame,gray,sat))
+            if side_support<.80:
+                continue
         xs=np.array([9.,80.]) if index==1 else np.array([630.,559.])
         # Fit the long rear stripe from the observed corner to the crop.
         # A short reflected segment at the corner can bias its slope.
@@ -487,9 +625,9 @@ def warehouse_clipped_rectangle(frame,reference,camera,tilt,right,gray,sat):
             score=min(edge_support,mid_support)
             if score>=.76:
                 candidates.append((score,-abs(offset),slope))
-        if not candidates:
-            continue
-        rear_support,_,slope=max(candidates)
+        # A clipped view can refine its orientation from exposed tape, but
+        # occlusion must not reject the independently observed side.
+        rear_support,_,slope=max(candidates,default=(None,0.,corner['top_slope']))
         rear=-95.*sign*np.array([1.,slope])
         try:
             floor=warehouse_planar_points([p,p+rear,p+side],camera,tilt)
@@ -516,7 +654,7 @@ def warehouse_clipped_rectangle(frame,reference,camera,tilt,right,gray,sat):
         missing,end=uv
         position=missing[0] if index==1 else 639.-missing[0]
         vertical=end[1]-missing[1]
-        if (not -70.<=position<=12. or not 98.<=missing[1]<=210.
+        if (not -70.<=position<=12. or not 98.<=missing[1]<=WAREHOUSE_MAX_Y_PX
                 or vertical<12. or sign*(p[0]-missing[0])<205.
                 or sign*(corner['side_slope']-(end[0]-missing[0])/vertical)<.23):
             continue
@@ -524,7 +662,7 @@ def warehouse_clipped_rectangle(frame,reference,camera,tilt,right,gray,sat):
         sides=np.array([end-missing,side] if index==1 else [side,end-missing])
         geom=(anchors,sides/sides[:,1:],True)
         return geom,dict(clipped_side=('left' if index==1 else 'right'),
-                         taught_width_mm=round(width,2),rear_support=round(rear_support,2),
+                         taught_width_mm=round(width,2),rear_support=None if rear_support is None else round(rear_support,2),
                          visible_side_support=round(side_support,2))
     return None
 
@@ -546,8 +684,7 @@ def warehouse_left_behind_cube(a,reference,camera,tilt,right,gray,sat):
         p=np.array([right['cx'],right['bottom']])
         rear=np.array([-95.,-95.*right['top_slope']])
         side=np.array([65.*right['side_slope'],65.])
-        if (_stripe(p+.16*rear,p+rear,[0.,1.],gray,sat)<.58 or
-                _stripe(p+.18*side,p+side,[-1.,0.],gray,sat)<.68):
+        if _stripe(p+.18*side,p+side,[-1.,0.],gray,sat)<.68:
             return None
         q=warehouse_planar_points([p,p+rear,p+side],camera,tilt)
         u=q[1]-q[0]
@@ -591,7 +728,7 @@ def observed_tape_pair(gray,sat,right_corner):
         y+=88;v+=88
         a=np.array([x,y]);b=np.array([u,v])
         dx=u-x;dy=v-y
-        if abs(dx)>=85 and max(y,v)<183 and abs(dy)<.24*abs(dx):
+        if abs(dx)>=85 and max(y,v)<=WAREHOUSE_MAX_Y_PX and abs(dy)<.24*abs(dx):
             s=dy/dx
             e=_stripe(a,b,[0.,1.],gray,sat)
             if e>=.67:
@@ -611,7 +748,7 @@ def observed_tape_pair(gray,sat,right_corner):
                 x0=(cl+sl*cy)/(1-sl*sy);x1=(cr+sr*cy)/(1-sr*sy)
                 y0=cy+sy*x0;y1=cy+sy*x1
                 if not (17<=x0<x1<=623 and 173<=x1-x0<=440 and
-                        100<=y0<=185 and 96<=y1<=177 and -20<=yl-y0<=119 and
+                        100<=y0<=WAREHOUSE_MAX_Y_PX and 96<=y1<=WAREHOUSE_MAX_Y_PX and -20<=yl-y0<=119 and
                         -19<=yr-y1<=118 and min(r,x1)-max(l,x0)>=.72*(r-l)):
                     continue
                 if right_corner is not None and abs(x1-right_corner['cx'])>16:
@@ -637,7 +774,7 @@ def tape_lines(mask,right_corner=None,gray=None,sat=None):
     for x,y,a,b in np.asarray(lines).reshape(-1,4):
         y+=88; b+=88
         dx,dy=a-x,b-y
-        if abs(dx)>89 and abs(dy/dx)<.29 and 99<=min(y,b)<=170 and max(y,b)<193:
+        if abs(dx)>89 and abs(dy/dx)<.29 and 99<=min(y,b) and max(y,b)<=WAREHOUSE_MAX_Y_PX:
             tops.append((float(dy/dx),float(y-dy/dx*x), min(x,a),max(x,a)))
         if abs(dy)>55 and abs(dx/dy)<2.25 and max(y,b)>213:
             sl=float(dx/dy)
@@ -688,7 +825,7 @@ def warehouse_objects(a, region, *, instances=False):
         return []
     axy, sides, complete = region
     found=[]
-    for b in warehouse_instances(a) if instances else red_boxes(a):
+    for b in warehouse_instances(a,single_cube=True) if instances else red_boxes(a):
         x,y=b['cx'], b['bottom']
         if instances:
             # The distant edge can contain visible but unreachable cubes.
@@ -717,7 +854,7 @@ def warehouse_corner(a,side_index):
         mask=cv2.morphologyEx(((gray<threshold)&(sat<87)).astype(np.uint8)*255,
                               cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
         for p,top,side in _corners(mask)[side_index]:
-            if not (36<=p[0]<=545 and 103<=p[1]<=202 and abs(top[0])>=24 and side[1]>=50):
+            if not (36<=p[0]<=545 and 103<=p[1]<=WAREHOUSE_MAX_Y_PX and abs(top[0])>=24 and side[1]>=50):
                 continue
             q=p+top*min(1.,105./abs(top[0]))
             r=p+side*min(1.,70./side[1])
@@ -727,7 +864,23 @@ def warehouse_corner(a,side_index):
                     (side_index==1 and top_support>=.53 and side_support>=.92)):
                 found.append((p[0],p[1],top[1]/top[0],side[0]/side[1]))
     if len(found)<2 or np.max(np.ptp(np.asarray(found)[:,:2],axis=0))>7.:
-        return clipped_warehouse_corner(gray,sat) if side_index==1 else None
+        # Reflections and coloured surroundings can fragment the tape contour.
+        # Fit the same junction from the bright inner surface at several exposures.
+        found=[]
+        for level in (130,150,170):
+            mask=((gray>=level)&(sat<95)).astype(np.uint8)
+            for p,top,side in _corners(mask)[side_index]:
+                if not (36<=p[0]<=545 and 103<=p[1]<=WAREHOUSE_MAX_Y_PX and abs(top[0])>=55 and side[1]>=60):
+                    continue
+                if (_stripe(p,p+top*min(1.,105./abs(top[0])),[0.,1.],gray,sat)>=.77 and
+                        _stripe(p,p+side*min(1.,85./side[1]),[1.-2.*side_index,0.],gray,sat)>=.77):
+                    found.append((p[0],p[1],top[1]/top[0],side[0]/side[1]))
+    if len(found)<2 or np.max(np.ptp(np.asarray(found)[:,:2],axis=0))>7.:
+        if side_index==1:
+            corner=clipped_warehouse_corner(gray,sat)
+            if corner is not None:
+                return corner
+        return _reflected_tape_corner(a,gray,sat,side_index)
     x,y,t,s=np.median(found,axis=0)
     return dict(cx=float(x),bottom=float(y),top_slope=float(t),side_slope=float(s))
 
@@ -745,7 +898,7 @@ def clipped_warehouse_corner(gray,sat):
             y+=106;v+=106
             dx=u-x;dy=v-y
             p=np.array([x,y]);q=np.array([u,v])
-            if abs(dx)>=27 and max(y,v)<=192 and -.27<=dy/dx<=.01:
+            if abs(dx)>=27 and max(y,v)<=WAREHOUSE_MAX_Y_PX and -.27<=dy/dx<=.01:
                 s=dy/dx
                 score=_stripe(p,q,[0.,1.],gray,sat)
                 if score>=.76:
@@ -766,7 +919,7 @@ def clipped_warehouse_corner(gray,sat):
                 sx=np.rint(np.linspace(r+4.,x-5.,25)).astype(int)
                 sy=np.rint(ct+st*sx).astype(int)
                 occluded=float(np.mean(sat[sy,sx]>=93))>=.62
-            if (34.<=x<=424. and 113.<=y<=193. and -9.<=ys-y<=32. and
+            if (34.<=x<=424. and 113.<=y<=WAREHOUSE_MAX_Y_PX and -9.<=ys-y<=32. and
                     (-6.<=gap<=15. or occluded)):
                 options.append((wt*(r-l)+min(80.,length)*.5*ws,x,y,st,ss))
     if not options:
@@ -775,6 +928,52 @@ def clipped_warehouse_corner(gray,sat):
     if any(w>=weight*.84 and abs(other-x)>9. for w,other,*_ in options):
         return None
     return dict(cx=float(x),bottom=float(y),top_slope=float(st),side_slope=float(ss))
+
+
+def _reflected_tape_mask(frame,gray,sat):
+    """Recover dark tape with a colour cast only along a bright neutral floor."""
+    b,g,r=cv2.split(frame)
+    chroma=cv2.max(cv2.max(b,g),r)-cv2.min(cv2.min(b,g),r)
+    white=np.where((sat<85)&(gray>=130),gray,0).astype(np.uint8)
+    nearby=cv2.dilate(white,np.ones((21,21),np.uint8))
+    # Saturation alone is unreliable in shadows. Keep vivid objects excluded.
+    cast=(chroma<=88)&(gray<140)&(cv2.subtract(nearby,gray)>=45)
+    evidence=sat.copy()
+    evidence[cast]=0
+    return evidence
+
+
+def _reflected_tape_support(p,top,side,inward,gray,sat,evidence):
+    """Require a continuous junction and an independently neutral tape leg."""
+    rear=p+top
+    end=p+side
+    if max(_stripe(p,rear,[0.,1.],gray,sat),_stripe(p,end,inward,gray,sat))<.60:
+        return 0.
+    return min(_stripe(p,rear,[0.,1.],gray,evidence,floor_sat=sat),
+               _stripe(p,end,inward,gray,evidence,floor_sat=sat))
+
+
+def _reflected_tape_corner(frame,gray,sat,index):
+    if gray.shape!=(360,640):
+        return None
+    evidence=_reflected_tape_mask(frame,gray,sat)
+    if not np.any((sat>=85)&(evidence<85)):
+        return None
+    result=(clipped_warehouse_corner(gray,evidence) if index else
+            clipped_warehouse_corner(cv2.flip(gray,1),cv2.flip(evidence,1)))
+    if result is None:
+        return None
+    if not index:
+        result.update(cx=639.-result['cx'],top_slope=-result['top_slope'],
+                      side_slope=-result['side_slope'])
+    p=np.array([result['cx'],result['bottom']])
+    sign=1.-2.*index
+    dx=sign*min(90.,(639.-p[0] if not index else p[0])-3.)
+    dy=min(85.,354.-p[1])
+    top=dx*np.array([1.,result['top_slope']])
+    side=dy*np.array([result['side_slope'],1.])
+    support=_reflected_tape_support(p,top,side,[sign,0.],gray,sat,evidence)
+    return result if support>=.80 else None
 
 
 def warehouse_right_corner(a):
@@ -795,12 +994,23 @@ def warehouse_partial_approach(a):
         x,y,slope=corner['cx'],corner['bottom'],corner['top_slope']
         xs=(7.,min(58.,x-10.))
         points=np.array([(v,y+(v-x)*slope) for v in xs])
-        if xs[1]-xs[0]<17. or np.any(points[:,1]<102.) or np.any(points[:,1]>209.):
+        # The projected end at the crop can sit lower than the real junction.
+        if xs[1]-xs[0]<17. or np.any(points[:,1]<102.) or np.any(points[:,1]>WAREHOUSE_MAX_Y_PX):
             continue
         gray=cv2.cvtColor(view,cv2.COLOR_BGR2GRAY)
         sat=cv2.cvtColor(view,cv2.COLOR_BGR2HSV)[:,:,1]
         support=max(_stripe(points[0]+[0.,dy],points[1]+[0.,dy],[0.,1.],gray,sat)
                     for dy in (-4.,0.,4.))
+        if support<.78 and x>=120.:
+            # A coloured cube can cover the floor at the crop. Require actual
+            # tape up to the crop and an exposed inner edge at the junction.
+            xx=np.rint(np.linspace(*xs,21)).astype(int)
+            yy=np.rint(y+(xx-x)*slope).astype(int)
+            tape_y=yy[:,None]-np.arange(2,9)
+            dark=(gray[tape_y,xx[:,None]]<135)&(sat[tape_y,xx[:,None]]<95)
+            if np.mean(sat[yy+7,xx]>105)>=.60 and np.mean(dark.sum(axis=1)>=2)>=.80:
+                corner_xy=np.array([x,y])
+                support=_stripe(corner_xy,corner_xy-80.*np.array([1.,slope]),[0.,1.],gray,sat)
         if support>=.78:
             candidates.append(dict(corner,direction=direction,screen_side='left' if direction==1 else 'right',
                                    edge_support=support))
@@ -835,6 +1045,100 @@ def warehouse_track_leg(a,previous,sign):
     if any(w>=best[0]*.74 and abs(x-best[1])>11. for w,x,_ in candidates):
         return None
     return dict(cx=float(best[1]),bottom=y0,side_slope=float(best[2]))
+
+
+def track_warehouse_tape(frame,previous,direction,camera,tilt):
+    """Measure the two inner corners of one floor after a straight pulse.
+
+    History constrains the search. Neither corner is copied or extrapolated.
+    A short side must physically reach the image crop.
+    """
+    if not isinstance(frame,np.ndarray) or frame.shape!=(360,640,3) or direction not in (-1,1):
+        return None
+    prior=np.asarray(previous,float)
+    if prior.shape!=(2,2) or not np.isfinite(prior).all() or not 125<=prior[1,0]-prior[0,0]<=490:
+        return None
+    gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    sat=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)[:,:,1]
+    evidence=_reflected_tape_mask(frame,gray,sat)
+    candidates=[]
+    for level in (115,135,155):
+        floor=np.uint8((gray>=level)&(sat<95))
+        for contour in cv2.findContours(floor,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[-2]:
+            if cv2.contourArea(contour)<12000:
+                continue
+            poly=cv2.approxPolyDP(cv2.convexHull(contour),3.,True).reshape(-1,2).astype(float)
+            if len(poly)<4:
+                continue
+            for i,left in enumerate(poly):
+                right=poly[(i+1)%len(poly)]
+                anchors=np.array([left,right])
+                width,rise=right-left
+                if not (125<=width<=490 and abs(rise)<=.20*width and
+                        np.all((anchors[:,1]>=100)&(anchors[:,1]<=WAREHOUSE_MAX_Y_PX))):
+                    continue
+                shifts=direction*(anchors[:,0]-prior[:,0])
+                if (shifts.min() < -6. or shifts.max()>90. or abs(shifts[1]-shifts[0])>32.
+                        or np.max(abs(anchors[:,1]-prior[:,1]))>24.):
+                    continue
+                ends=np.array([poly[i-1],poly[(i+2)%len(poly)]])
+                legs=ends-anchors
+                if (legs[:,1].min()<12 or legs[:,1].max()<45 or
+                        (legs[0,1]<40 and ends[0,0]>2) or (legs[1,1]<40 and ends[1,0]<637)):
+                    continue
+                rays=legs/legs[:,1:]
+                geom=(anchors,rays,True)
+                if (rays[1,0]-rays[0,0]<.23 or np.max(abs(rays[:,0]))>1.55
+                        or not floor_outline_consistent(geom,camera,tilt)):
+                    continue
+                # The cube can cover part of the rear stripe, never both legs.
+                scores=[_stripe(p,p+ray*min(70.,length),[sign,0.],gray,evidence,floor_sat=sat)
+                        for p,ray,length,sign in zip(anchors,rays,legs[:,1],(1.,-1.))]
+                if min(scores)<.69 or _stripe(left,right,[0.,1.],gray,evidence,floor_sat=sat)<.46:
+                    continue
+                candidates.append((level,geom,scores))
+    if len({item[0] for item in candidates})<2:
+        return None
+    positions=np.array([item[1][0] for item in candidates])
+    if np.max(np.ptp(positions,axis=0))>8.:
+        return None
+    center=np.median(positions,axis=0)
+    _,geom,scores=min(candidates,key=lambda item:np.linalg.norm(item[1][0]-center))
+    return dict(geom=geom,anchors=geom[0].tolist(),method='tracked_inner_tape',
+                side_support=scores,side_shift_px=(geom[0][:,0]-prior[:,0]).round(2).tolist(),
+                stability_coordinates=warehouse_alignment_coordinates(geom))
+
+
+def track_warehouse_panel(frame,previous,direction,camera,tilt):
+    """Remeasure both inner borders after one straight chassis pulse."""
+    if not isinstance(previous,WarehousePanel) or direction not in (-1,1):
+        return None
+    if not isinstance(frame,np.ndarray) or frame.shape!=(360,640,3):
+        return None
+    anchors=previous.anchors.astype(float).copy()
+    sides=previous.sides.astype(float).copy()
+    for i,((x,y),ray) in enumerate(zip(previous.anchors,previous.sides)):
+        hint=dict(side=i,cx=x,bottom=y,side_slope=ray[0]/ray[1])
+        leg=warehouse_track_leg(frame,hint,direction)
+        if leg is None:
+            return None
+        anchors[i,0]=leg['cx']
+        sides[i]=(leg['side_slope'],1.)
+    # Compare the measured shifts at a common depth. A single stripe
+    # or two unrelated lines cannot establish the panel's new position.
+    updated=WarehousePanel(anchors,sides,True)
+    shifts=(warehouse_alignment_coordinates(updated)-
+            warehouse_alignment_coordinates(previous)).reshape(2,2)
+    if (np.max(np.abs(shifts[:,0]-shifts[:,1]))>18. or
+            np.max(np.abs(sides[:,0]-previous.sides[:,0]))>.22 or
+            not 210<=anchors[1,0]-anchors[0,0]<=490 or
+            not floor_outline_consistent(updated,camera,tilt)):
+        return None
+    support=warehouse_side_support(frame,updated)
+    if min(support)<.58:
+        return None
+    return dict(geom=updated,anchors=anchors.tolist(),method='tracked_panel_sides',
+                side_support=list(support),side_shift_px=shifts[1].round(2).tolist())
 
 
 def _loading_wall_candidates(gray,level):
@@ -1745,8 +2049,162 @@ def warehouse_top_yaw(top,camera,tilt):
     return top_yaw(top,camera,warehouse_basis(tilt),length_ratio_limit=1.6,angle_spread_limit_deg=15.)
 
 
+def _cube_mask(frame,box):
+    x,y,w,h=[int(box[k]) for k in ('x','y','width','height')]
+    crop=frame[y:y+h,x:x+w]
+    hue,sat,val=cv2.split(cv2.cvtColor(crop,cv2.COLOR_BGR2HSV))
+    chroma=crop[:,:,2].astype(np.float32)-crop[:,:,:2].max(axis=2)
+    # Relative colour strength rejects red reflections on black tape.
+    mask=((hue<12)|(hue>=169))&(sat>=90)&(val>=max(32.,.56*np.percentile(val,75)))
+    mask&=chroma>=max(14.,.53*np.percentile(chroma,80))
+    mask=cv2.morphologyEx(mask.astype(np.uint8),cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    contours=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[-2]
+    large=[co for co in contours if cv2.contourArea(co)>.06*w*h]
+    if len(large)!=1:
+        return None
+    co=large[0]
+    hull=cv2.convexHull(co)
+    if cv2.contourArea(co)<max(.50*w*h,.90*cv2.contourArea(hull)):
+        return None
+    return mask,hull.reshape(-1,2)+[x,y]
+
+
+def _fit_cube_envelope(hull, box, camera, tilt):
+    """Fit position and yaw to support lines of an upright 30 mm cube."""
+    k,d=(np.asarray(camera[key],float) for key in ('intrinsics','distortion'))
+    basis=warehouse_basis(tilt)
+    angles=np.arange(48)*np.pi/24.
+    directions=np.stack((np.cos(angles),np.sin(angles)))
+    observed=(hull@directions).max(axis=0)
+    # Corners run from near left to far left, far right and near right.
+    square=np.array([[-15.,15.],[-15.,-15.],[15.,-15.],[15.,15.]])
+    def project(params):
+        x,y,z,angle=params.T
+        c,s=np.cos(angle),np.sin(angle)
+        corners=np.empty((len(x),8,3))
+        corners[:,:4,0]=x[:,None]+np.outer(c,square[:,0])-np.outer(s,square[:,1])
+        corners[:,:4,1]=y[:,None]+np.outer(s,square[:,0])+np.outer(c,square[:,1])
+        corners[:,4:,:2]=corners[:,:4,:2]
+        corners[:,:4,2]=z[:,None]-30.
+        corners[:,4:,2]=z[:,None]
+        points=(corners@basis.T).reshape(-1,3)
+        return cv2.projectPoints(points,np.zeros(3),np.zeros(3),k,d)[0].reshape(-1,8,2)
+    centre=warehouse_planar_points([[box['cx'],box['y']+.5*box['height']]],camera,tilt,15.)[0]
+    params=np.array([[*centre,86.81,np.deg2rad(turn)] for turn in (-32,-16,0,16,32)])
+    step=np.array([.08,.08,.08,.002])
+    for _ in range(8):
+        grid=np.concatenate([params[:,None,:],params[:,None,:]+np.diag(step)],axis=1)
+        projected=project(grid.reshape(-1,4)).reshape(len(params),5,8,2)
+        lines=(projected@directions).max(axis=2)
+        residual=observed-lines[:,0]
+        # Huber weights suppress a few tape reflections and rounded corners.
+        jac=((lines[:,1:]-lines[:,:1])/step[None,:,None]).transpose(0,2,1)
+        w=1./np.maximum(1.,np.abs(residual)/2.5)
+        jt=jac.transpose(0,2,1)*w[:,None,:]
+        delta=np.linalg.solve(jt@jac+np.eye(4)*.001,jt@residual[:,:,None])[:,:,0]
+        params+=np.clip(delta,[-6.,-6.,-6.,-.14],[6.,6.,6.,.14])
+        params[:,2]=np.clip(params[:,2],70.,102.)
+        params[:,3]=np.clip(params[:,3],-.75,.75)
+    uv=project(params)
+    rms=np.sqrt(np.mean(((uv@directions).max(axis=1)-observed)**2,axis=1))
+    best=int(np.argmin(rms))
+    ambiguous=(rms<=rms[best]+.35)&(np.abs(params[:,3]-params[best,3])>np.deg2rad(6.))
+    if (not np.isfinite(rms).all() or rms[best]>2.6 or ambiguous.any()
+            or not 70.<params[best,2]<102. or abs(params[best,3])>=.75):
+        return None
+    return uv[best],float(rms[best])
+
+
+def _observed_cube_edges(frame,box,mask,uv):
+    """Check the internal fold and the floor against independent pixel samples."""
+    x,y,w,h=(int(box[key]) for key in ('x','y','width','height'))
+    crop=frame[y:y+h,x:x+w]
+    local=uv-[x,y]
+    # A grid line can have high local contrast. A fold must extend across
+    # the face at the depth and slope implied by the outer silhouette.
+    lab=cv2.cvtColor(cv2.GaussianBlur(crop,(5,5),0),cv2.COLOR_BGR2LAB).astype(np.float32)
+    left,right=local[[0,3]]
+    if right[0]-left[0]<.50*w:
+        return None
+    samples=left+np.linspace(.10,.90,33)[:,None]*(right-left)
+    offsets=np.arange(-max(4,round(.08*h)),max(4,round(.08*h))+1)
+    xs,ys=np.rint(samples).astype(int).T
+    rows=ys+offsets[:,None]
+    if xs.min()<0 or xs.max()>=w or rows.min()<5 or rows.max()>=h-5:
+        return None
+    delta=sum(lab[rows-j,xs]-lab[rows+j,xs] for j in (2,3,4))/3.
+    strength=np.linalg.norm(np.median(delta,axis=1),axis=1)
+    score=strength-.18*np.abs(offsets)
+    best=int(np.argmax(score))
+    # Only the measured, colour-supported lower edge can supply floor position.
+    l,r=local[[4,7]]
+    if r[0]-l[0]<.48*w:
+        return None
+    cols=np.rint(np.linspace(l[0]+.06*(r[0]-l[0]),r[0]-.06*(r[0]-l[0]),37)).astype(int)
+    if cols.min()<0 or cols.max()>=w:
+        return None
+    yy=h-1-np.argmax(mask[::-1,cols],axis=0)
+    expected=l[1]+(r[1]-l[1])*(cols-l[0])/(r[0]-l[0])
+    good=(np.abs(yy-expected)<=max(5.,.045*h))&(mask[yy,cols]!=0)&(mask[np.maximum(0,yy-3),cols]!=0)
+    if good.sum()<26:
+        return None
+    line=np.polyfit(cols[good],yy[good]+.5,1)
+    err=np.median(np.abs(np.polyval(line,cols[good])-yy[good]-.5))
+    edge=np.column_stack(([l[0],r[0]],np.polyval(line,[l[0],r[0]])))+[x,y]
+    if (err>1.5 or strength[best]<1. or
+            strength[best]-np.median(strength)<1. or
+            abs(np.median(yy[good]-expected[good]))>4.):
+        return None
+    top=uv[:4].copy()
+    top[[0,3],1]+=offsets[best]
+    return top,edge
+
+
+
+def warehouse_joint_edges(frame,box,camera,tilt):
+    """Independent, local fallback for one unobstructed cube in a pick view."""
+    if (not 611<=tilt<=646 or not isinstance(frame,np.ndarray)
+            or any(box.get(k) for k in ('clipped','partitioned','occluded','unresolved','split'))
+            or not all(k in box for k in ('x','y','width','height','cx','bottom'))
+            or not camera or 'intrinsics' not in camera or 'distortion' not in camera):
+        return None
+    x,y,w,h=(box[k] for k in ('x','y','width','height'))
+    if min(w,h)<55 or min(x,y)<3 or x+w>=frame.shape[1]-2 or y+h>=frame.shape[0]-2:
+        return None
+    outline=_cube_mask(frame,box)
+    if outline is None:
+        return None
+    mask,hull=outline
+    try:
+        fit=_fit_cube_envelope(hull,box,camera,tilt)
+        if fit is None:
+            return None
+        uv,rms=fit
+        observed=_observed_cube_edges(frame,box,mask,uv)
+        if observed is None:
+            return None
+        top,edge=observed
+        result=dict(top_corners_px=top.tolist(),floor_edge_px=edge.tolist(),outline_rms_px=rms)
+        yaw=warehouse_top_yaw(result,camera,tilt)
+        xy=warehouse_planar_points(edge,camera,tilt)
+        direction=xy[1]-xy[0]
+        bearing=math.atan2(direction[1],direction[0])
+        if yaw is None or abs(yaw-math.degrees(bearing))>4.:
+            return None
+        return result
+    except (ValueError,cv2.error,np.linalg.LinAlgError):
+        return None
+
+
+def warehouse_top_face(frame,box,camera,tilt):
+    top=top_face(frame,box)
+    if top is not None:
+        return top
+    return warehouse_joint_edges(frame,box,camera,tilt)
+
+
 def warehouse_yaw(a,b,camera,tilt=618):
-    top=top_face(a,b)
+    top=warehouse_top_face(a,b,camera,tilt)
     if top is not None:
         yaw=warehouse_top_yaw(top,camera,tilt)
         if yaw is not None:
@@ -1796,7 +2254,7 @@ def warehouse_cube_profile(corners,camera,tilt,top_visible=False):
     basis=warehouse_basis(tilt)
     rotation=basis.T@cv2.Rodrigues(r)[0]
     origin=basis.T@t.ravel()
-    if error>2.8 or rotation[2,2]<.50:
+    if error>WAREHOUSE_CUBE_REPROJECTION_MAX_PX or rotation[2,2]<.50:
         return None
     lower=np.array([[x,y,0.] for y in (0.,-30.) for x in (-15.,15.)])@rotation.T+origin
     centre=origin+rotation@np.array([0.,-15.,0.])
@@ -1823,9 +2281,9 @@ def _open_tip_templates(alternate=False):
 
 def warehouse_floor_front(a,b,camera,tilt,yaw,wide_yaw=False,*,diagnostics=None):
     """Find the lower edge of the front face, excluding the receding side."""
-    if b['clipped'] or (yaw is None and not wide_yaw) or (yaw is not None and abs(yaw)>(43. if wide_yaw else 15.)):
+    if b['clipped'] or (yaw is None and not wide_yaw) or (yaw is not None and abs(yaw)>(43. if wide_yaw else WAREHOUSE_CUBE_YAW_MAX_DEG)):
         if diagnostics is not None:
-            yaw_limit=43. if wide_yaw else 15.
+            yaw_limit=43. if wide_yaw else WAREHOUSE_CUBE_YAW_MAX_DEG
             diagnostics.update(reason='floor_search_outside_window',clipped=b['clipped'],actual_yaw_deg=yaw,
                                limit_yaw_deg=yaw_limit,excess_yaw_deg=None if yaw is None else max(0.,abs(yaw)-yaw_limit))
         return None
@@ -2091,7 +2549,7 @@ def warehouse_jaw_points(matches,camera,tilt,jaw_tick,*,diagnostics=None):
 def warehouse_open_midface(a,b,camera,tilt,jaw_tick,yaw,wide_yaw=False,probe=False,
                            mid_near=False):
     """Legacy floor-relative measurement, also used for deliberate squaring."""
-    if not (611<=tilt<=627 and (wide_yaw or (yaw is not None and abs(yaw)<=15.))):
+    if not (611<=tilt<=627 and (wide_yaw or (yaw is not None and abs(yaw)<=WAREHOUSE_CUBE_YAW_MAX_DEG))):
         return None
     if not mid_near and b['bottom']>282:
         return None
@@ -2127,11 +2585,11 @@ def _check_near_cube_depth(depth_error):
 
 
 def _check_near_cube_fit(rms,bottom_px,apparent_error,depth_error,yaw):
-    if rms>NEAR_CUBE_OUTLINE_RMS_MAX_PX or apparent_error>6.0 or abs(yaw)>15.:
+    if rms>NEAR_CUBE_OUTLINE_RMS_MAX_PX or apparent_error>6.0 or abs(yaw)>WAREHOUSE_CUBE_YAW_MAX_DEG:
         raise ValueError('Cube outline RMS {:.3f}px (max {:.1f}px), bottom residual {:.1f}px, '
                          'apparent error {:.3f}mm (max 6mm), depth residual {:.3f}mm, '
-                         'yaw {:.2f}deg (max +/-15deg)'.format(
-                             rms,NEAR_CUBE_OUTLINE_RMS_MAX_PX,bottom_px,apparent_error,depth_error,yaw))
+                         'yaw {:.2f}deg (max +/-{:.1f}deg)'.format(
+                             rms,NEAR_CUBE_OUTLINE_RMS_MAX_PX,bottom_px,apparent_error,depth_error,yaw,WAREHOUSE_CUBE_YAW_MAX_DEG))
     _check_near_cube_depth(depth_error)
 
 

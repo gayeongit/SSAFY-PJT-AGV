@@ -35,6 +35,15 @@ from cube_transfer_jobs import CubeTransferJobs
 from collector_bridge_api import environment, valid_cube, valid_job
 
 
+# These routes are for external clients. Peer restrictions apply only to
+# dashboard controls. Listen and the command token are checked on real calls.
+EXTERNAL_METHODS = {
+    '/api/place-cube': 'POST',
+    '/api/place-cube/stop': 'POST',
+    '/api/place-cube/status': 'GET',
+}
+
+
 def detect_blue(frame):
     """Compatibility for callers expecting the first blue detection."""
     return next((item for item in detect_cubes(frame) if item['color'] == 'blue'), None)
@@ -256,8 +265,11 @@ def require_jog_clearance():
 
 
 def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, look=None, shoulder=None, cube_jobs=None,
-                 *, bridge_token='', dashboard_ips=()):
+                 *, bridge_token='', dashboard_ips=(), screen_token_ips=()):
     dashboard_hosts={'127.0.0.1','::1'}.union(dashboard_ips)
+    # Legacy controllers read the current key from the home page. Register
+    # the socket peer separately so this never grants local motor controls.
+    screen_token_hosts=frozenset(screen_token_ips)
     ready=threading.Event()
     def initialized():
         if cube_jobs is None:
@@ -288,10 +300,27 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
     # Serialize admission only; stop and heartbeat requests always bypass it.
     admission = threading.Lock()
     class Handler(BaseHTTPRequestHandler):
+        def external_path(self):
+            path = self.path.partition('?')[0].rstrip('/')
+            return path if path in EXTERNAL_METHODS else None
+
+        def do_OPTIONS(self):
+            path = self.external_path()
+            if not path:
+                return self.send_error(404)
+            self.send_body(204, b'')
+
         def send_body(self, status, body, content_type='application/json; charset=utf-8'):
             self.send_response(status)
+            external = self.external_path()
+            if external and self.command in ('OPTIONS', EXTERNAL_METHODS[external]):
+                self.send_header('Access-Control-Allow-Origin', '*')
+                if self.command == 'OPTIONS':
+                    self.send_header('Access-Control-Allow-Methods', EXTERNAL_METHODS[external])
+                    self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Cube-Control')
             self.send_header('Content-Type', content_type)
-            self.send_header('Content-Length', str(len(body)))
+            if status != 204:
+                self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.end_headers()
@@ -301,23 +330,37 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                 pass
 
         def send_json(self, status, data):
+            path=self.external_path()
+            public_query=(self.command=='GET' and path=='/api/place-cube/status'
+                          and self.client_address[0] not in ('127.0.0.1','::1'))
+            if cube_jobs is not None and (public_query or
+                    (self.command=='POST' and EXTERNAL_METHODS.get(path)=='POST')):
+                try:
+                    cube_jobs.record_external(self.client_address[0],self.command,path,status,data,
+                                              getattr(self,'requested_cube',None))
+                except Exception as error:
+                    # A diagnostic failure must not alter a command's HTTP receipt.
+                    print('Listen monitor:',type(error).__name__,flush=True)
             self.send_body(status, json.dumps(data, ensure_ascii=False).encode('utf-8'))
 
         def do_GET(self):
             path = self.path.split('?', 1)[0]
-            if path=='/api/place-cube/status':
+            if self.external_path()=='/api/place-cube/status':
                 if not initialized():
                     self.send_json(503,{'error':'젯봇 초기화 중입니다.'})
-                elif self.client_address[0] not in dashboard_hosts and not cube_jobs.dashboard_status()['listen']:
+                elif (self.client_address[0] not in dashboard_hosts or self.headers.get('Origin')) and not cube_jobs.dashboard_status()['listen']:
                     self.send_json(403,{'error':'Listen이 꺼져 있습니다.'})
                 else:
                     self.send_json(200,cube_jobs.bridge_status())
                 return
+            if path in ('/', '/index.html') and self.client_address[0] in screen_token_hosts:
+                return self.send_body(200,index,'text/html; charset=utf-8')
             if self.client_address[0] not in dashboard_hosts:
                 self.send_json(403,{'error':'등록된 관제 기기에서만 사용할 수 있습니다.'})
                 return
             if path=='/api/local/place-cube/status' and cube_jobs is not None:
-                self.send_json(200,dict(cube_jobs.dashboard_status(),configured=bool(bridge_token)))
+                status=cube_jobs.dashboard_status(include_activity=self.path.endswith('?activity=1'))
+                self.send_json(200,dict(status,configured=bool(bridge_token)))
                 return
             if path == '/api/frame':
                 body = json.dumps(worker.snapshot(), ensure_ascii=False).encode('utf-8')
@@ -360,8 +403,10 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
             return bool(token and len(provided)==1 and
                         secrets.compare_digest(provided[0].encode('utf-8'),token.encode('utf-8')))
 
-        def bridge_post(self):
-            if not self.authenticated(bridge_token):
+        def bridge_post(self, path):
+            self.requested_cube=None
+            if not (self.authenticated(bridge_token) or
+                    (self.client_address[0] in screen_token_hosts and self.authenticated(control_token))):
                 return self.send_json(403,{'error':'외부 제어 인증에 실패했습니다.'})
             if cube_jobs is None:
                 return self.send_json(503,{'error':'젯봇 초기화 중입니다.'})
@@ -369,13 +414,14 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                 return self.send_json(403,{'error':'Listen이 꺼져 있습니다.'})
             try:
                 body=self.read_json()
-                if self.path.endswith('/stop'):
+                if path.endswith('/stop'):
                     if not valid_job(body):
                         raise ValueError('job_id 문자열이 필요합니다.')
                     result=cube_jobs.stop_external(body)
                 else:
                     if not valid_cube(body):
                         raise ValueError('color는 red, green, blue 중 하나, zone과 layer는 1~3 정수여야 합니다.')
+                    self.requested_cube=body
                     if not initialized():
                         return self.send_json(503,{'error':'젯봇 초기화 중입니다.'})
                     if not admission.acquire(blocking=False):
@@ -400,8 +446,9 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                 self.send_json(503,{'error':'장비와 작업 상태를 확인하세요.'})
 
         def do_POST(self):
-            if self.path in ('/api/place-cube','/api/place-cube/stop'):
-                return self.bridge_post()
+            external = self.external_path()
+            if EXTERNAL_METHODS.get(external)=='POST':
+                return self.bridge_post(external)
             if self.client_address[0] not in dashboard_hosts or not self.authenticated(control_token):
                 return self.send_json(403,{'error':'등록된 관제 기기에서 화면을 새로고침하세요.'})
             grasp_actions = {'/api/object-detection':'object_detection',
@@ -424,12 +471,23 @@ def make_handler(worker, index, gripper, control_token, grasp=None, drive=None, 
                           '/api/local/listen':'listen','/api/local/confirm-exit':'confirm_exit',
                           '/api/loading-zone/approach':'loading_approach','/api/loading-zone/approach/stop':'stop',
                           '/api/warehouse-view':'warehouse_view','/api/warehouse-view/stop':'stop'}
+            if self.client_address[0]=='127.0.0.1':
+                cube_actions['/api/local/resume-lift']='resume_lift'
             cube_action=cube_actions.get(self.path) if cube_jobs is not None else None
             if not any((action, grasp_action, drive_action, look_action, shoulder_step, shoulder_stop, cube_action)):
                 self.send_json(404, {'error': '지원하지 않는 API입니다.'})
                 return
             try:
                 payload=self.read_json()
+                if cube_action=='resume_lift':
+                    with admission:
+                        if not bridge_token or not initialized():
+                            return self.send_json(503,{'error':'관제 연결 상태를 확인하세요.'})
+                        available()
+                        result=cube_jobs.resume_lift(payload)
+                        if look is not None:
+                            look.chassis_moved()
+                    return self.send_json(202,result)
                 if cube_action in ('listen','confirm_exit'):
                     with admission:
                         if cube_action=='listen':
@@ -598,11 +656,12 @@ def main():
     grasp.warehouse_provider = look.status
     grasp.warehouse_reference_provider = previous_warehouse_reference
     grasp.on_base_motion = look.chassis_moved
-    bridge_token,dashboard_ips=environment()
+    bridge_token,dashboard_ips,screen_token_ips=environment()
     cube_jobs = CubeTransferJobs(Path(__file__).resolve().parent)
     server = DashboardServer((args.host, args.port),
                              make_handler(worker, index, gripper, control_token, grasp, drive, look, shoulder, cube_jobs,
-                                          bridge_token=bridge_token,dashboard_ips=dashboard_ips))
+                                          bridge_token=bridge_token,dashboard_ips=dashboard_ips,
+                                          screen_token_ips=screen_token_ips))
     worker.thread.start()
     def stop_server(signum, frame):
         raise KeyboardInterrupt

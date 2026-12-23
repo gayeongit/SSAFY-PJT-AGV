@@ -156,7 +156,7 @@ class FirstFloorDescent:
                     q=(*q[:4],fixed_tilt)
                 p=self.check_hold()
                 px,pz=check(p)
-                drift=max(abs(a-b) for a,b in zip(p,q))
+                drift=max(abs(p[i]-q[i]) for i in (0,1,2,4))
                 self.emit('floor_release_check',zone=zone,pose=p,**measurements(p),
                           pose_delta_ticks=drift,pose_limit_ticks=2,
                           native_bottom_px=reading.get('native_bottom',reading['bottom']),
@@ -197,14 +197,15 @@ class FirstFloorDescent:
                     return None
                 # Select from live feedback, never wait on an intermediate height.
                 threshold=s+2
-                if not approach_only and previous is not None and previous[0]==(s,e):
+                stalled=(previous is not None and max(abs(x-y) for x,y in zip(previous[0],(s,e)))<=1)
+                if stalled:
                     # A small intermediate command can sit inside the servo deadband.
                     # Advance the waypoint, keeping the same step and swept-path checks.
                     threshold=max(threshold,previous[1])
                     self.emit('floor_waypoint_replanned',zone=zone,pose=q,previous_goal=previous[1:],
                               release=seat,remaining_height_mm=z-sz)
                 u,v=next(((a,h) for a,h in route if a>threshold),route[-1])
-                u=min(s+8,max(s,u))
+                u=min(s+(10 if stalled and previous[1]>=s+8 else 8),max(s,u))
                 # If the elbow lagged, take up its dead band with shoulder fixed.
                 # Brake at the measured elbow position, not at the lead command.
                 lead=x<self.floor_depth-1.7 and e<v-1
@@ -228,6 +229,8 @@ class FirstFloorDescent:
                     for k in range(min(want+5,route[-1][1],elbow_max),want-1,-1):
                         if a==s and want==e:
                             break
+                        if stalled and a<=previous[1] and k<=previous[2]:
+                            continue
                         rejected=rejection(q,a,k)
                         if rejected is None:
                             command=(a,k,want)

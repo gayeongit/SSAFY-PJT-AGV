@@ -12,6 +12,7 @@ REFERENCE_X = {1: (202., 493.), 2: (201., 477.), 3: (206., 459.)}
 FLOOR_TILT_COMMAND = 626
 FLOOR_TILT_RANGE = (617, 630)
 COARSE_TOLERANCE_PX = 23.
+MAX_BORDER_ERRORS = 2
 
 # The JetBot's OpenCV build lacks cv2.aruco. Keep the full DICT_4X4_50
 # codebook, including unused IDs, so a different tag cannot be read as ours.
@@ -32,20 +33,88 @@ def _decode(code):
     return closest
 
 
-def detect_floor_tags(frame):
-    """Return unambiguous, fully visible IDs and centers in the calibrated image."""
+def _bottom_border_tag(gray, contour):
+    """Recover only the outside border. All sixteen code cells must be in frame."""
+    hull = cv2.convexHull(contour)
+    quad = cv2.approxPolyDP(hull, .035 * cv2.arcLength(hull, True), True)
+    if len(quad) != 4:
+        return None
+    p = quad[:, 0].astype(np.float32)
+    p = p[np.argsort(p[:, 1])]
+    top = p[:2][np.argsort(p[:2, 0])]
+    base = p[2:][np.argsort(p[2:, 0])]
+    width = top[1, 0] - top[0, 0]
+    sides = base - top
+    if (not 30 <= width <= 110 or base[:, 1].min() < gray.shape[0]-4
+            or sides[:, 1].min() < .48*width or sides[:, 1].max() > 1.2*width
+            or abs(top[1, 1]-top[0, 1]) > .25*width
+            or np.max(np.abs(sides[:, 0])) > .6*width
+            or p[:, 0].min() < 3 or p[:, 0].max() > 636):
+        return None
+    # Extrapolate along the measured sides. Search at most one border cell.
+    matches = {}
+    for extra in range(0, int(width/6)+1, 2):
+        height = sides[:, 1].max()+extra
+        bottom = top + sides*(height/sides[:, 1:2])
+        corners = np.vstack((top, bottom[::-1]))
+        mapping = cv2.getPerspectiveTransform(_CANONICAL_CORNERS, corners)
+        last = cv2.perspectiveTransform(np.float32([[[13,46],[46,46]]]), mapping)
+        if last[:, :, 1].max() >= gray.shape[0]-1:
+            break
+        square = cv2.warpPerspective(gray, mapping, (60,60),
+                                     flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        # Ignore the cropped border row entirely, including any warp padding.
+        cells = np.median(square.reshape(6,10,6,10)[:5,3:7,:,3:7], axis=(1,3))
+        rim = np.r_[cells[0], cells[1:,0], cells[1:,-1]]
+        core = cells[1:,1:-1]
+        contrast = core.max()-np.median(rim)
+        threshold = core.max()-contrast/2
+        if (contrast < 35 or np.count_nonzero(rim >= threshold) > MAX_BORDER_ERRORS
+                or np.min(abs(core-threshold)) < .15*contrast):
+            continue
+        bits = (core > threshold).astype(np.uint8)
+        ident = _decode(tuple(bits.ravel()))
+        if ident not in _TAG_ORDER or not any(np.array_equal(np.rot90(bits,k).ravel(), _CODEBOOK[ident])
+                                              for k in range(4)):
+            continue
+        matches.setdefault(ident, []).append(corners.mean(axis=0))
+    if len(matches) != 1:
+        return None
+    ident, centers = next(iter(matches.items()))
+    return ident, np.median(centers, axis=0)
+
+
+def detect_floor_tags(frame, *, zone=None, at_release=False):
+    """Keep the primary readings and retry a missing bay pair on the same frame."""
     if frame is None or frame.shape != (360, 640, 3):
         return {}
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    masks = (cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                  cv2.THRESH_BINARY_INV, 31, 9),
-             cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1])
+    def adaptive(size):
+        return cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                     cv2.THRESH_BINARY_INV, size, 9)
     hits = {}
     ambiguous = set()
+    clipped = []
+    masks = (adaptive(31), cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1])
+    _read_masks(gray, masks, hits, ambiguous, clipped)
+    primary = _resolve_tags(gray, hits, ambiguous, clipped, at_release)
+    pairs = (ZONE_TAGS[zone],) if zone is not None else ZONE_TAGS.values()
+    if any(left in primary and right in primary for left, right in pairs):
+        return primary
+
+    # Keep the original full-tag centers. A conflicting ID remains ambiguous,
+    # and a clipped border still needs an independently decoded neighbor.
+    _read_masks(gray, (adaptive(21),), hits, ambiguous, clipped)
+    return _resolve_tags(gray, hits, ambiguous, clipped, at_release)
+
+
+def _read_masks(gray, masks, hits, ambiguous, clipped):
     for mask in masks:
         for contour in cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[-2]:
             if not 380 <= cv2.contourArea(contour) <= 24000:
                 continue
+            if contour[:, 0, 1].max() >= gray.shape[0]-3:
+                clipped.append(contour)
             approx = cv2.approxPolyDP(contour, .035 * cv2.arcLength(contour, True), True)
             if len(approx) != 4 or not cv2.isContourConvex(approx):
                 continue
@@ -64,7 +133,7 @@ def detect_floor_tags(frame):
             if hi - lo < 35:
                 continue
             bits = (cells > (hi + lo) / 2).astype(np.uint8)
-            if bits.sum() - bits[1:-1, 1:-1].sum() > 1:
+            if bits.sum() - bits[1:-1, 1:-1].sum() > MAX_BORDER_ERRORS:
                 continue
             ident = _decode(tuple(bits[1:-1, 1:-1].ravel()))
             if ident not in _TAG_ORDER:
@@ -72,7 +141,37 @@ def detect_floor_tags(frame):
             if ident in hits and np.linalg.norm(center - hits[ident]) >= 13:
                 ambiguous.add(ident)
             hits.setdefault(ident, center)
-    return {ident: tuple(map(float, center)) for ident, center in hits.items() if ident not in ambiguous}
+
+
+def _resolve_tags(gray, hits, ambiguous, clipped, at_release):
+    full = {ident: tuple(map(float, center)) for ident, center in hits.items() if ident not in ambiguous}
+    if not full:
+        return {}
+    recovered = {}
+    for contour in clipped:
+        decoded = _bottom_border_tag(gray, contour)
+        if decoded is None:
+            continue
+        ident, center = decoded
+        if ident in hits or ident in ambiguous:
+            continue
+        candidate = dict(full)
+        candidate[ident] = tuple(map(float, center))
+        for zone, pair in ZONE_TAGS.items():
+            if ident not in pair or not all(i in candidate for i in pair):
+                continue
+            observation = bay_observation(candidate, zone)
+            # Only use a reconstructed border for navigation near a known
+            # alignment. At the seat, the board/guide check owns alignment.
+            if not at_release and any(abs(candidate[i][0]-x) > 10.
+                                      for i,x in zip(pair,REFERENCE_X[zone])):
+                continue
+            if observation and observation['zone'] == zone:
+                if ident in recovered and np.linalg.norm(center-recovered[ident]) >= 13:
+                    ambiguous.add(ident)
+                recovered.setdefault(ident, candidate[ident])
+    full.update((i, xy) for i, xy in recovered.items() if i not in ambiguous)
+    return full
 
 
 def bay_observation(tags, target):
@@ -123,7 +222,7 @@ def bay_observation(tags, target):
 
 
 def confirm_bay(frame, target):
-    tags = detect_floor_tags(frame)
+    tags = detect_floor_tags(frame, zone=target)
     observation = bay_observation(tags, target)
     return dict(ids=sorted(tags), expected=list(ZONE_TAGS[target]),
                 matched=bool(observation and observation['zone'] == target and

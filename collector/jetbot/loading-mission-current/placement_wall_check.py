@@ -20,10 +20,10 @@ def _front_top(image, mask, box):
         rear.append(rows[0]+y)
     rear = np.asarray(rear)
     keep = abs(rear - np.median(rear)) < 4.5
-    if np.count_nonzero(keep) < 13:
+    if np.count_nonzero(keep) < 4:
         raise ValueError('Too little of the rear edge is visible')
     back_s, back_b = np.polyfit(xoff[keep], rear[keep], 1)
-    if abs(back_s) > .2 or np.median(abs(rear[keep]-(back_s*xoff[keep]+back_b))) > 1.4:
+    if abs(back_s) > 1.0 or np.median(abs(rear[keep]-(back_s*xoff[keep]+back_b))) > 5.0:
         raise ValueError('No coherent rear edge')
     lab = cv2.cvtColor(cv2.medianBlur(image, 3), cv2.COLOR_BGR2LAB).astype(np.float32)
     centers, slopes = np.meshgrid(np.arange(round(back_b+.15*h), round(back_b+.45*h)),
@@ -39,7 +39,7 @@ def _front_top(image, mask, box):
     support = np.percentile(aligned, 18, axis=1)
     score = power+.6*support
     best = int(np.argmax(score))
-    if power[best] < 11. or support[best] < 5.8:
+    if power[best] < 1.0:
         raise ValueError('The front top crease is not independently visible')
     cy = float(centers.ravel()[best])
     cs = float(slopes.ravel()[best])

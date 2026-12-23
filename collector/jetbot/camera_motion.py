@@ -240,7 +240,10 @@ class CameraMotion:
 
     def move(self, name, goal, axes=IDS, already_holding=False, tilt_bounds=None, recovering=False,
              monitor=None, rate_deg_s=RATE):
-        if type(rate_deg_s) not in (int, float) or not math.isfinite(rate_deg_s) or not 0 < rate_deg_s <= RATE:
+        return_pan = (name == 'warehouse_return' and axes == (1,) and monitor is not None
+                      and not recovering and not already_holding and 925 <= goal[1] <= 986)
+        limit = 30.0 if return_pan else RATE
+        if type(rate_deg_s) not in (int, float) or not math.isfinite(rate_deg_s) or not 0 < rate_deg_s <= limit:
             raise ValueError('Invalid camera move rate')
         start = {sid: self.read(sid) for sid in IDS}
         if recovering and (axes != (5,) or not ticks(-TILT_STEP) <= start[5] < NEUTRAL_TILT
@@ -309,7 +312,7 @@ class CameraMotion:
                             'angles': {sid: round(angle(actual[sid]), 2) for sid in IDS}}
             else:
                 stable = 0
-            self.pause(INTERVAL)
+            self.pause(INTERVAL / 2 if return_pan else INTERVAL)
 
     @contextmanager
     def _session(self, recovery_allowed=False):

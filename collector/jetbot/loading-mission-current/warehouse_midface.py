@@ -11,6 +11,7 @@ import numpy as np
 import jaw_contour
 
 from cube_instances import _red_mask
+from loading_vision import warehouse_top_face, WAREHOUSE_CUBE_REPROJECTION_MAX_PX, WAREHOUSE_CUBE_YAW_MAX_DEG
 from loading_vision import (warehouse_cube_in_view, WAREHOUSE_PICK_TOLERANCE_PX, projected_tilt_pixels, top_face, warehouse_basis, warehouse_cube_profile,
                             warehouse_floor_front, warehouse_yaw,
                             jaw_spacing_mm, warehouse_jaw_contour, warehouse_jaw_pixels, warehouse_jaw_points, warehouse_paired_fasteners,
@@ -25,8 +26,9 @@ GRIP_POSITION_LIMIT_MM = 6.0
 # Same cube, previous floor edge vs. current floor edge during grip verification.
 FLOOR_RECHECK_POSITION_LIMIT_MM = 10.0
 FLOOR_BOX_CENTER_LIMIT_PX = 20.0
+FLOOR_BOX_EDGE_LIMIT_PX = 10.0
 FLOOR_RECHECK_YAW_LIMIT_DEG = 10.0
-CUBE_FACE_ABSOLUTE_YAW_LIMIT_DEG = 20.0
+CUBE_FACE_ABSOLUTE_YAW_LIMIT_DEG = WAREHOUSE_CUBE_YAW_MAX_DEG
 NEAR_PAIRED_LATERAL_MM = 4.0
 OPEN_SIDE_CLEARANCE_MM = 0.1
 STALL_FACE_LIMIT_MM = 20.0
@@ -130,9 +132,9 @@ def ruler_grip_probe_ready(observation):
             and o['open_clearance_mm']>=1.5)
 
 
-def pose(corners, camera, tilt, max_yaw=13.):
+def pose(corners, camera, tilt, max_yaw=WAREHOUSE_CUBE_YAW_MAX_DEG):
     fit=warehouse_cube_profile(corners,camera,tilt,top_visible=True)
-    if fit is None or fit['rms_px']>2.6 or fit['tilt_deg']>9. or abs(fit['yaw_deg'])>max_yaw:
+    if fit is None or fit['rms_px']>WAREHOUSE_CUBE_REPROJECTION_MAX_PX or fit['tilt_deg']>9. or abs(fit['yaw_deg'])>max_yaw:
         return None
     return fit
 
@@ -202,7 +204,7 @@ def _face_from_outline(red, box, front, back, camera, tilt):
 
 def landmarks(frame, box, camera, tilt):
     """Fit both the top and the visible front-bottom edge of the same cube."""
-    top=top_face(frame,box)
+    top=warehouse_top_face(frame,box,camera,tilt)
     hsv=cv2.cvtColor(frame,cv2.COLOR_BGR2HSV)
     h,s,v=cv2.split(hsv)
     red=((h<11)|(h>=171))&(s>=100)&(v>=54)
@@ -439,7 +441,7 @@ def isolated_face_landmarks(frame,box,camera,tilt):
         return None
     uv=np.float64(top['top_corners_px'])
     inferred=warehouse_yaw(frame,box,camera,tilt)
-    if inferred is None or abs(inferred)>17.:
+    if inferred is None or abs(inferred)>WAREHOUSE_CUBE_YAW_MAX_DEG:
         return None
     try:
         ft=warehouse_floor_front(frame,box,camera,tilt,inferred,wide_yaw=True)
@@ -479,7 +481,7 @@ def isolated_face_landmarks(frame,box,camera,tilt):
         if np.mean((red[rows-3,cols]!=0)&(red[rows+4,cols]==0))<.76:
             continue
         marks=np.float64([*uv[near],right,left,*uv[far]])
-        fit=pose(marks,camera,tilt,max_yaw=15.5)
+        fit=pose(marks,camera,tilt)
         if (fit is None or fit['tilt_deg']>7.5 or
                 abs(fit['yaw_deg']-np.degrees(ft[1]))>4.):
             continue
@@ -510,7 +512,7 @@ def centered(observation,isolated_faces=False,*,limit_mm=3.5):
     # opposite directions by about 4 mm. Verify both measured contacts,
     # not the angle alone, with a stricter lateral and clearance check.
     floor_contacts=bool(o.get('floor_relative'))
-    return (isolated_faces and abs(o['yaw_deg'])<=15.5
+    return (isolated_faces and abs(o['yaw_deg'])<=WAREHOUSE_CUBE_YAW_MAX_DEG
             and abs(o['lateral_mm'])<=(1.9 if floor_contacts else 1.5)
             and max(map(abs,offsets))<=(4.5 if floor_contacts else 4.25)
             and abs(np.mean(offsets))<=1.1
@@ -543,7 +545,7 @@ def stationary_lateral_trim_allowed(o, *, clearance_mm, lateral_mm):
 def floor_reach_extension(o,available_mm):
     """Predict an open-jaw forward translation in the measured cube frame."""
     if (not o.get('floor_relative') or not 3.<=o['cx']<=12. or
-            abs(o['yaw_deg'])>15.5 or abs(o['lateral_mm'])>4.8 or
+            abs(o['yaw_deg'])>WAREHOUSE_CUBE_YAW_MAX_DEG or abs(o['lateral_mm'])>4.8 or
             max(map(abs,o['height_mm']))>3.5):
         return None
     theta=np.deg2rad(o['yaw_deg'])
@@ -644,7 +646,7 @@ def warehouse_reach_reserve(nominal,current,z,o,*,far=False):
     return min(maximum,nominal+20.,current+needed+1.25)
 
 
-MAX_PROBE_YAW_DEG = 20.0
+MAX_PROBE_YAW_DEG = WAREHOUSE_CUBE_YAW_MAX_DEG
 MAX_PROBE_TIP_DEPTH_MM = 20.0
 MAX_PROBE_MEAN_DEPTH_MM = MAX_PROBE_TIP_DEPTH_MM
 MAX_PROBE_TIP_HEIGHT_MM = GRIP_POSITION_LIMIT_MM
@@ -1673,7 +1675,7 @@ def verify_reframed_yaw(frame,sample,camera,previous_edge,yaw_readings,miss):
         return miss('floor_edge_missing')
     point,bearing=ref.floor_edge
     yaw=warehouse_yaw(frame,sample['box'],camera,ref.tilt)
-    yaw_limit=15.5 if ref.fit.get('isolated_faces') else 15.
+    yaw_limit=WAREHOUSE_CUBE_YAW_MAX_DEG
     yaw_readings.clear()
     yaw_readings.update(top_deg=None if yaw is None or not np.isfinite(yaw) else float(yaw),
                         floor_deg=float(np.degrees(bearing)),limit_deg=yaw_limit)
@@ -1697,7 +1699,7 @@ def anchored_floor_reference(frame,box,camera,tilt,*,angled=False):
     if (not 611<=tilt<=646 or not warehouse_cube_in_view(box['cx']) or not (208 if angled else 245)<=box['bottom']<=(352 if angled else 340)
             or box['clipped'] or box.get('partitioned') or box.get('occluded') or box.get('unresolved')):
         return None
-    top=top_face(frame,box)
+    top=warehouse_top_face(frame,box,camera,tilt)
     if top is None:
         from cube_instances import _red_mask
         from placement_wall_check import _front_top
@@ -1706,7 +1708,7 @@ def anchored_floor_reference(frame,box,camera,tilt,*,angled=False):
         except (ValueError,IndexError):
             return None
     yaw=warehouse_yaw(frame,box,camera,tilt)
-    if yaw is None or not (15.<abs(yaw)<=43. if angled else abs(yaw)<=13.):
+    if yaw is None or not (15.<abs(yaw)<=43. if angled else abs(yaw)<=WAREHOUSE_CUBE_YAW_MAX_DEG):
         return None
     try:
         top_xy=warehouse_planar_points(top['top_corners_px'],camera,tilt,30.)
@@ -1720,6 +1722,51 @@ def anchored_floor_reference(frame,box,camera,tilt,*,angled=False):
         return None
     try:
         return FloorReference(frame,box,None,dict(yaw_deg=yaw,floor_only=True,angled=angled),tilt,camera=camera)
+    except ValueError:
+        return None
+
+
+def green_outline_edge(frame,box,camera,tilt):
+    """Use the selected green footprint, independent of any top-face crease."""
+    from cube_instances import _pickup_footprint
+    if (not _pickup_footprint(box) or any(box.get(k) for k in
+            ('clipped','partitioned','occluded')) or not 611<=tilt<=646):
+        return None
+    x,y,w,h=(box[k] for k in ('x','y','width','height'))
+    if x<0 or y<0 or x+w>frame.shape[1] or y+h>=frame.shape[0]:
+        return None
+    # tracking_view maps only the requested colour to the common tracking mask.
+    mask=_red_mask(frame[y:y+h,x:x+w])
+    if cv2.countNonZero(mask)<max(1550,.30*w*h):
+        return None
+    edge=warehouse_floor_front(frame,box,camera,tilt,None,wide_yaw=True)
+    if edge is not None:
+        return edge,False
+    # A broken bottom line still gives the front depth from the silhouette.
+    # Use the closing axis as the approach direction, not a measured yaw.
+    cols=np.flatnonzero(mask.any(axis=0))
+    mid=cols[(cols>=.25*w)&(cols<=.75*w)]
+    if len(mid)<.25*w:
+        return None
+    rows=y+h-1-np.argmax(mask[::-1,mid],axis=0)
+    bottom=float(np.median(rows))
+    if bottom<y+.70*h:
+        return None
+    front=warehouse_planar_points([[box['cx'],bottom]],camera,tilt)[0]
+    if np.all(np.isfinite(front)):
+        return (front,0.),True
+
+
+def green_outline_reference(frame,box,camera,tilt):
+    try:
+        found=green_outline_edge(frame,box,camera,tilt)
+        if found is None:
+            return None
+        edge,estimated=found
+        yaw=float(np.degrees(edge[1]))
+        fit=dict(green_outline=True,floor_only=True,yaw_deg=yaw,
+                 yaw_estimated=estimated,angled=abs(yaw)>15.)
+        return FloorReference(frame,box,None,fit,tilt,camera=camera)
     except ValueError:
         return None
 
@@ -1753,7 +1800,13 @@ class FloorReference:
         yaw=self.fit['yaw_deg'] if reference_yaw is None else reference_yaw
         try:
             options={} if diagnostics is None else dict(diagnostics=diagnostics)
-            match=warehouse_floor_front(frame,box,self.floor_camera,self.tilt,yaw,wide_yaw=True,**options)
+            if self.fit.get('green_outline'):
+                found=green_outline_edge(frame,box,self.floor_camera,self.tilt)
+                match=found[0] if found is not None else None
+                if match is None and diagnostics is not None:
+                    diagnostics.update(reason='green_outline_missing')
+            else:
+                match=warehouse_floor_front(frame,box,self.floor_camera,self.tilt,yaw,wide_yaw=True,**options)
         except ValueError:
             if diagnostics is not None:
                 diagnostics.update(reason='floor_edge_projection_failed',tilt_tick=self.tilt)
@@ -1763,7 +1816,7 @@ class FloorReference:
             absolute_limit=43. if self.fit.get('angled') else CUBE_FACE_ABSOLUTE_YAW_LIMIT_DEG
             if abs(measured)<=absolute_limit and abs(measured-yaw)<=yaw_limit_deg:
                 return match
-            if reference_yaw is None and abs(measured)<=12. and abs(measured-yaw)<=7.5:
+            if reference_yaw is None and abs(measured)<=WAREHOUSE_CUBE_YAW_MAX_DEG and abs(measured-yaw)<=7.5:
                 # The separate top and floor rays can agree even when the
                 # fit to all six points estimates a slightly different yaw.
                 top=warehouse_yaw(frame,box,self.floor_camera,self.tilt)
@@ -1784,11 +1837,14 @@ class FloorReference:
         # independently checked by floor_reacquire.
         width_tolerance=max(10.,min(18.,.20*old['width'])) if reacquire else 10.
         center_tolerance=FLOOR_BOX_CENTER_LIMIT_PX
-        visible=warehouse_instances(frame)
+        visible=warehouse_instances(frame,single_cube=True)
+        # This is a recheck of an already measured cube. Shape uncertainty
+        # alone does not invalidate a unique match to its measured footprint.
+        excluded=('clipped','partitioned','occluded')
         boxes=[b for b in visible
-               if not (b['clipped'] or b.get('partitioned') or b.get('unresolved') or b.get('occluded'))
-               and abs(b['cx']-old['cx'])<=center_tolerance and abs(b['y']-old['y'])<=5.
-               and abs(b['bottom']-old['bottom'])<=5.
+               if not any(b.get(key) for key in excluded)
+               and abs(b['cx']-old['cx'])<=center_tolerance and abs(b['y']-old['y'])<=FLOOR_BOX_EDGE_LIMIT_PX
+               and abs(b['bottom']-old['bottom'])<=FLOOR_BOX_EDGE_LIMIT_PX
                and (abs(b['width']-self.initial_width)<=10. or
                     -10.<=b['width']-old['width']<=width_tolerance)]
         if len(boxes)==1:
@@ -1798,12 +1854,13 @@ class FloorReference:
             for b in sorted(visible,key=lambda b:abs(b['cx']-old['cx'])+abs(b['bottom']-old['bottom']))[:3]:
                 candidates.append(dict(
                     center=pick_reference_measurement(b['cx'],old['cx'],center_tolerance),
-                    top=pick_reference_measurement(b['y'],old['y'],5.),
-                    bottom=pick_reference_measurement(b['bottom'],old['bottom'],5.),
+                    top=pick_reference_measurement(b['y'],old['y'],FLOOR_BOX_EDGE_LIMIT_PX),
+                    bottom=pick_reference_measurement(b['bottom'],old['bottom'],FLOOR_BOX_EDGE_LIMIT_PX),
                     width_from_initial=pick_reference_measurement(b['width'],self.initial_width,10.),
                     width_from_reference=pick_reference_measurement(b['width'],old['width'],
                                                                      width_tolerance if b['width']>=old['width'] else 10.),
-                    excluded_flags=[key for key in ('clipped','partitioned','unresolved','occluded') if b.get(key)]))
+                    unresolved=bool(b.get('unresolved')),
+                    excluded_flags=[key for key in excluded if b.get(key)]))
             diagnostics.update(reason=('cube_candidates_missing' if not visible else
                                        'cube_candidates_ambiguous' if boxes else 'cube_candidate_outside_window'),
                                actual_matching_candidates=len(boxes),required_candidates=1,
@@ -1856,6 +1913,14 @@ class FloorReference:
         options={} if diagnostics is None else dict(diagnostics=diagnostics)
         box=self._nearby_floor_box(frame,reacquire=True,**options)
         if box is None:
+            return None
+        if self.fit.get('green_outline'):
+            edge=self._floor_edge(frame,box,np.degrees(self.floor_edge[1]),
+                                  yaw_limit_deg=FLOOR_RECHECK_YAW_LIMIT_DEG,**options)
+            if edge is not None and self._check_floor_reference_delta(
+                    edge,FLOOR_RECHECK_POSITION_LIMIT_MM,FLOOR_RECHECK_YAW_LIMIT_DEG,
+                    depth_limit=2.2,diagnostics=diagnostics):
+                return box,edge
             return None
         top_yaw=warehouse_yaw(frame,box,self.floor_camera,self.tilt)
         top_limit=43. if self.fit.get('angled') else CUBE_FACE_ABSOLUTE_YAW_LIMIT_DEG

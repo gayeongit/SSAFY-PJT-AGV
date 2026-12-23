@@ -29,6 +29,7 @@ def package():
     contents={n:(HERE/n).read_bytes() for n in FILES}
     contents.update({n:(root/n).read_bytes() for n in EXTRAS})
     drivers=HERE.parent
+    contents['warehouse_edge.py']=(drivers/'warehouse_edge.py').read_bytes()
     originals={}
     for name in DRIVERS:
         data=(drivers/name).read_bytes()

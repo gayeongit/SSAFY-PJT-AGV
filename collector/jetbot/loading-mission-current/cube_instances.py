@@ -5,7 +5,7 @@ import numpy as np
 from cube_detector import COLORS, HUE_RANGES
 
 
-def tracking_view(frame, color, hsv=None):
+def tracking_view(frame, color, hsv=None, *, warehouse_green=False):
     """Reuse the measured cube geometry without letting another color take its place."""
     if color == 'red':
         return frame
@@ -14,7 +14,23 @@ def tracking_view(frame, color, hsv=None):
     selected = np.zeros_like(h, dtype=bool)
     for lo, hi in HUE_RANGES[color]:
         selected |= (lo <= h) & (h <= hi)
-    selected &= (s >= 85) & (v >= 52)
+    hue_match = selected
+    selected = hue_match & (s >= 85) & (v >= 52)
+    _restore_muted_face(selected, hue_match, s, v)
+    if warehouse_green and color=='green':
+        # A shaded green side can be muted across its entire width. Grow
+        # only a cube-sized green component, not a fixed halo around the top.
+        weak=np.uint8(hue_match & (s>=40) & (v>=57))
+        connected=cv2.morphologyEx(weak,cv2.MORPH_CLOSE,np.ones((5,5),np.uint8))
+        _,labels,stats,_=cv2.connectedComponentsWithStats(connected)
+        for idx,(x,y,w,h,area) in enumerate(stats[1:],1):
+            if area<1550 or not _pickup_footprint(dict(width=w,height=h)):
+                continue
+            roi=np.s_[y:y+h,x:x+w]
+            face=(labels[roi]==idx) & (weak[roi]!=0)
+            if np.count_nonzero(face)<.35*w*h or np.count_nonzero(face & (s[roi]>=55))<.10*w*h:
+                continue
+            selected[roi] |= face
     other = ((h < 11) | (h >= 170)) & (s >= 90)
     hsv[:, :, 1][other] = 12
     hsv[:, :, 0][selected] = 1
@@ -25,9 +41,24 @@ def tracking_view(frame, color, hsv=None):
     return out
 
 
-def _red_mask(a):
+def _red_mask(a, *, min_saturation=107):
     h,s,v = cv2.split(cv2.cvtColor(a, cv2.COLOR_BGR2HSV))
-    mask = (((h<11)|(h>=171)) & (s>=107) & (v>=57)).astype(np.uint8)
+    vivid=(s>=min_saturation)&(v>=57)
+    core=((h<=5)|(h>=171))&vivid
+    # Warm highlights on a red face and the orange floor both reach H=6..10.
+    # Keep the fringe only near a red body, before closing can join the two.
+    fringe=(h>=6)&(h<=10)&vivid
+    mask=core.astype(np.uint8)
+    if fringe.any():
+        def count_nearby(pixels):
+            return cv2.boxFilter(pixels,cv2.CV_16U,(9,9),normalize=False,borderType=cv2.BORDER_CONSTANT)
+        # Thin color bleed along the floor tape is not a cube face.
+        supported=count_nearby(mask)>=30
+        orange=count_nearby(np.uint8((h>=6)&(h<=20)&vivid))>=20
+        # Suppress isolated red noise embedded in orange without eroding
+        # thin red edges against a neutral background.
+        mask[orange & ~supported]=0
+        mask[fringe & supported]=1
     return cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3,3), np.uint8))
 
 
@@ -35,6 +66,40 @@ def _red_box(x,y,w,h,shape):
     height,width=shape
     return dict(x=int(x),y=int(y),width=int(w),height=int(h),cx=x+w/2.,bottom=int(y+h),
                 clipped=bool(x<=2 or x+w>=width-2 or y+h>=height-2),color='red')
+
+
+def cube_body_span(group):
+    """Return the supported horizontal span without thin, attached tape pixels."""
+    h,w=group.shape
+    # A side of a cube spans many rows. A few rows at the tape boundary
+    # can connect dozens of distant pixels after the 3x3 colour closing.
+    support=np.count_nonzero(group,axis=0)
+    columns=np.flatnonzero(support>=.10*h)
+    if not len(columns):
+        return 0,w
+    left,right=int(columns[0]),int(columns[-1])+1
+    width=right-left
+    if (max(left,w-right)<3 or not 39<=width<=172 or
+            not .68*width<=h<=1.63*width or h>178):
+        return 0,w
+    area=int(support.sum())
+    core=int(support[left:right].sum())
+    # Only trim a dense, single body. Leave large neighbours, separated
+    # columns and genuine occlusions to the rim/seam splitter.
+    if (core<.97*area or core<.78*width*h or len(columns)<.95*width
+            or core<1550):
+        return 0,w
+    # Ignore the two transition columns at the real face. Beyond them,
+    # require a narrow strip, not a tapered side of a rotated cube.
+    wings=np.concatenate((support[:max(0,left-2)],support[right+2:]))
+    if wings.mean()>max(3.,.035*h):
+        return 0,w
+    rows=np.flatnonzero(group[:,:max(0,left-2)].any(axis=1) | group[:,right+2:].any(axis=1))
+    if not len(rows) or rows[-1]-rows[0]>.25*h:
+        return 0,w
+    if rows[-1]>.25*h and max(left,w-right)<.08*h:
+        return 0,w
+    return left,right
 
 
 def _warehouse_markers(group, count=None):
@@ -192,9 +257,7 @@ def _three_depth_rim(group, patch):
 
 
 def _highlight_mask(frame):
-    hue,sat,value=cv2.split(cv2.cvtColor(frame,cv2.COLOR_BGR2HSV))
-    mask=np.uint8(((hue<11)|(hue>=171))&(sat>=96)&(value>=57))
-    return cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    return _red_mask(frame,min_saturation=96)
 
 
 def _connect_glossy_faces(mask,frame,stats,labels):
@@ -236,7 +299,39 @@ def _single_face_highlight(group,patch,relaxed=None):
             np.count_nonzero(group & outline)>=.98*np.count_nonzero(group))
 
 
-def warehouse_instances(a, rim_segments=None):
+def _restore_muted_face(selected,hue_match,saturation,value):
+    """Recover weak color inside a strong blue/green detection before remapping."""
+    # After conversion the original hue is lost, so the red highlight pass
+    # alone cannot recover a low-saturation top face of a green or blue cube.
+    if np.count_nonzero(selected)<1550:
+        return
+    kernel=np.ones((3,3),np.uint8)
+    strong=cv2.morphologyEx(np.uint8(selected & (value>=57)),cv2.MORPH_CLOSE,kernel)
+    contours=cv2.findContours(strong,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[-2]
+    for contour in contours:
+        x,y,w,h=cv2.boundingRect(contour)
+        if (not 39<=w<=172 or not 44<=h<=178 or not .85*w<=h<=1.48*w
+                or x<=2 or y<=2 or x+w>=strong.shape[1]-2 or y+h>=strong.shape[0]-2):
+            continue
+        roi=np.s_[y:y+h,x:x+w]
+        group=strong[roi]
+        if cv2.countNonZero(group)<max(3800,.60*w*h):
+            continue
+        hull=cv2.contourArea(cv2.convexHull(contour))
+        if cv2.contourArea(contour)>=.90*hull:
+            continue
+        weak=hue_match[roi] & (saturation[roi]>=65) & (value[roi]>=57)
+        relaxed=cv2.morphologyEx(np.uint8(weak),cv2.MORPH_CLOSE,kernel)
+        if _single_face_highlight(group,None,relaxed):
+            selected[roi] |= weak
+
+
+def _pickup_footprint(box):
+    width=box['width']
+    return 65<=width<=166 and .68<=box['height']/width<=1.76
+
+
+def warehouse_instances(a, rim_segments=None, *, single_cube=False):
     """Instance proposals only. A split boundary is never proof of grasp clearance."""
     mask=_red_mask(a)
     n,labels,stats,_=cv2.connectedComponentsWithStats(mask)
@@ -248,8 +343,18 @@ def warehouse_instances(a, rim_segments=None):
         x,y,w,h,area=map(int,stats[j])
         if w<39 or h<44 or area<1550:
             continue
-        parent=_red_box(x,y,w,h,mask.shape)
         group=np.uint8(labels[y:y+h,x:x+w]==j)
+        if x>2 and x+w<mask.shape[1]-2:
+            left,right=cube_body_span(group)
+            if left or right<w:
+                group=group[:,left:right]
+                x,w,area=x+left,right-left,cv2.countNonZero(group)
+        parent=_red_box(x,y,w,h,mask.shape)
+        # The pickup bay holds at most one cube. Keep its measured extent
+        # through alignment even when a shaded face looks like a seam.
+        if single_cube and _pickup_footprint(parent):
+            result.append(parent)
+            continue
         contours=cv2.findContours(group,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[-2]
         outline=max(contours,key=cv2.contourArea)
         solidity=cv2.contourArea(outline)/max(1.,cv2.contourArea(cv2.convexHull(outline)))
@@ -338,6 +443,8 @@ def detect_dashboard_cubes(frame):
             continue
         view=tracking_view(frame,color,hsv=hsv)
         rows=warehouse_instances(view)
+        if len(rows)==1 and _pickup_footprint(rows[0]):
+            rows[0].pop('unresolved',None)
         for b in sorted(rows,key=lambda box:-(box['width']*box['height'])):
             caption=label+(' · 겹침, 개수 미확인' if b.get('unresolved') else
                            ' · 일부 가림' if b.get('occluded') else '')

@@ -1,8 +1,53 @@
 """State for the collector bridge. The dashboard job lock serializes all writes."""
+from collections import deque
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
+
+
+class ListenActivity:
+    """In-memory dashboard history. The owner holds the job lock for all access."""
+    def __init__(self):
+        self.commands = deque(maxlen=30)
+        self.queries = deque(maxlen=12)
+        self.counts = dict(accepted=0, rejected=0, queries=0)
+        self.started = int(time.time()*1000)
+
+    def record(self, ip, method, path, status, reply, cube):
+        now = int(time.time()*1000)
+        entry = dict(ip=ip, method=method, path=path, http=status, at=now, count=1)
+        if status >= 400:
+            entry['error'] = str(reply.get('error') or '요청 거절')[:200]
+        if method == 'GET':
+            # Keep polling clients from displacing commands.
+            self.counts['queries'] += 1
+            prior = next((r for r in self.queries if r['ip']==ip and r['http']==status), None)
+            if prior is not None:
+                self.queries.remove(prior)
+                entry['count'] += prior['count']
+            self.queries.appendleft(entry)
+            return
+        self.counts['accepted' if status==202 else 'rejected'] += 1
+        if cube is not None:
+            entry.update({k:cube[k] for k in ('color','zone','layer')})
+        if status==202:
+            entry['job_id'] = reply['job_id']
+        self.commands.appendleft(entry)
+
+    def update_job(self, job):
+        if not job.get('job_id'):
+            return
+        for row in self.commands:
+            if row.get('job_id')==job['job_id']:
+                row.update(status=job['status'], stage=job.get('stage'),
+                           reason=(job.get('reason') or '')[:240], review=bool(job.get('review')))
+
+    def snapshot(self):
+        return dict(started=self.started, counts=dict(self.counts),
+                    rows=sorted((dict(r) for r in (*self.commands,*self.queries)),
+                                key=lambda r:r['at'],reverse=True))
 
 
 def valid_cube(body):
@@ -24,10 +69,12 @@ def environment():
             raise RuntimeError('bridge.env 소유자와 접근 권한(600)을 확인하세요.')
         for line in path.read_text(encoding='utf-8').splitlines():
             key,sep,value=line.partition('=')
-            if sep and key in ('CUBE_CONTROL_TOKEN','CUBE_DASHBOARD_IPS'):
+            if sep and key in ('CUBE_CONTROL_TOKEN','CUBE_DASHBOARD_IPS','CUBE_SCREEN_TOKEN_IPS'):
                 os.environ.setdefault(key,value)
-    return os.environ.get('CUBE_CONTROL_TOKEN',''),set(
-        ip.strip() for ip in os.environ.get('CUBE_DASHBOARD_IPS','').split(',') if ip.strip())
+    def addresses(key):
+        return {ip.strip() for ip in os.environ.get(key,'').split(',') if ip.strip()}
+    return (os.environ.get('CUBE_CONTROL_TOKEN',''),addresses('CUBE_DASHBOARD_IPS'),
+            addresses('CUBE_SCREEN_TOKEN_IPS'))
 
 
 class BridgeState:
@@ -74,9 +121,16 @@ class BridgeState:
             self.state['released']=True
         elif name=='post_placement_lift_verified' and self.state.get('released'):
             self.state['withdrawn']=True
+        elif name=='warehouse_shoulder_lead_verified' and self.state['event'] is None:
+            # A measured rise with matching cube motion is the first pickup
+            # proof. Contact, jaw closure and an unverified rise do not count.
+            self.save(dict(self.state,empty_high=False,event='lift_verified',initial_lift_only=True))
         elif name=='lift_verified' and row.get('source')=='warehouse':
-            self.state['empty_high']=False
-            self.save(dict(self.state,event='lift_verified'))
+            # The direct route can reach its first proof at transport height.
+            # Preserve one public event for the entire job on either route.
+            state=dict(self.state,empty_high=False,event='lift_verified')
+            state.pop('initial_lift_only',None)
+            self.save(state)
         if stage and not self.state.get('stopping'):
             self.state['stage']=stage
 
