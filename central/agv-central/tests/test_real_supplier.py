@@ -605,3 +605,21 @@ def test_photo_upload_is_checked(tmp_path):
     assert up('9.jpg',JPEG,event='run-start-none')==409            # no such record
     big=b'\xff\xd8\xff'+b'x'*(1_000_001)
     assert up('9.jpg',big)==413
+
+
+def test_supplier_bridge_recovers_state_with_a_tail(tmp_path):
+    # 12/23: two bridges wrote the state file at once
+    path=tmp_path/'real-supplier.json'
+    path.write_text('{"session": "a", "seq": 42881, "cycle": null, "carry_left": []}": []}')
+    bridge=SupplierBridge(None,None,path,'orange')
+    assert bridge.state==dict(session='a',seq=42881,cycle=None,carry_left=[])
+    assert (tmp_path/'real-supplier.broken.json').exists()
+
+
+def test_only_one_supplier_bridge(tmp_path):
+    from dispatch.client import single_instance
+    first=single_instance(tmp_path/'x.lock')
+    with pytest.raises(SystemExit):
+        single_instance(tmp_path/'x.lock')
+    first.close()
+    single_instance(tmp_path/'x.lock').close()
